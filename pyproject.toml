@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bayesian-pocketknife"
+version = "0.1.0"
+description = "A small, configurable toolkit for emulator-based Bayesian inference."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "gabriellguimaraes" }]
+keywords = ["Bayesian inference", "emulator", "Gaussian process", "PCA", "MCMC", "emcee", "heavy-ion physics"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.1",
+    "scikit-learn>=1.4",
+    "emcee>=3.1",
+    "h5py>=3.9",
+    "pyyaml>=6.0",
+    "pydantic>=2.5",
+    "matplotlib>=3.8",
+    "corner>=2.2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+bpk = "bayesian_pocketknife.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/gabriellguimaraes/BayesianPocketknife"
+Repository = "https://github.com/gabriellguimaraes/BayesianPocketknife"
+Issues = "https://github.com/gabriellguimaraes/BayesianPocketknife/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bayesian_pocketknife"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: longer end-to-end tests"]

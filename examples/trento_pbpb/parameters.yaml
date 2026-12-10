@@ -1,0 +1,51 @@
+schema_version: 1
+parameters:
+  - name: R_p
+    label: Pb proton radius R_p
+    unit: fm
+    prior:
+      distribution: uniform
+      minimum: 6.4
+      maximum: 6.9
+  - name: a_p
+    label: Pb proton diffuseness a_p
+    unit: fm
+    prior:
+      distribution: uniform
+      minimum: 0.4
+      maximum: 0.55
+  - name: R_n
+    label: Pb neutron radius R_n
+    unit: fm
+    prior:
+      distribution: uniform
+      minimum: 6.4
+      maximum: 7.2
+  - name: a_n
+    label: Pb neutron diffuseness a_n
+    unit: fm
+    prior:
+      distribution: uniform
+      minimum: 0.45
+      maximum: 0.7
+  - name: p
+    label: Reduced thickness p
+    unit: dimensionless
+    prior:
+      distribution: uniform
+      minimum: -1
+      maximum: 1
+  - name: w
+    label: Nucleon width w
+    unit: fm
+    prior:
+      distribution: uniform
+      minimum: 0.4
+      maximum: 1
+  - name: k
+    label: Fluctuation shape k
+    unit: dimensionless
+    prior:
+      distribution: uniform
+      minimum: 0.5
+      maximum: 2

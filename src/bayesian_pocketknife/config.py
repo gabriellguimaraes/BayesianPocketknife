@@ -1,0 +1,256 @@
+"""Analysis configuration: schema, validation, defaults and path resolution.
+
+Every section forbids unknown keys and every option that has only one
+supported value is still spelled out, so that an unsupported choice fails with
+a clear message instead of being ignored.  ``Config.resolved()`` returns the
+full configuration including all defaults; it is saved with every run.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+
+from ._yaml import load_yaml
+from .errors import ConfigError
+
+SCHEMA_VERSION = 1
+
+NonNegInt = Annotated[int, Field(ge=0)]
+PosInt = Annotated[int, Field(ge=1)]
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RunConfig(_Section):
+    name: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")]
+    seed: NonNegInt
+    output_root: str = "results"
+
+
+class InputsConfig(_Section):
+    parameters: str
+    design: str
+    observables: str
+    simulations: str
+    measurements: str
+    measurement_covariance: str | None = None
+    simulation_correlation: str | None = None
+    truth: str | None = None
+
+
+class PCAGPSettings(_Section):
+    input_scaling: Literal["training_bounds"] = "training_bounds"
+    output_scaling: Literal["standard"] = "standard"
+    pca_components: PosInt
+    kernel: Literal["matern52"] = "matern52"
+    optimizer_restarts: NonNegInt = 3
+    training_noise: Literal[
+        "deterministic", "independent_standard_errors", "correlated_standard_errors"
+    ] = "deterministic"
+    truncation_error: Literal["training_residual"] = "training_residual"
+    jitter: Annotated[float, Field(gt=0.0, lt=1.0)] = 1.0e-8
+
+
+class EmulatorConfig(_Section):
+    backend: Literal["sklearn"] = "sklearn"
+    method: Literal["pca_gp"] = "pca_gp"
+    settings: PCAGPSettings
+
+
+class ValidationConfig(_Section):
+    method: Literal["holdout"] = "holdout"
+    fraction: Annotated[float, Field(gt=0.0, lt=1.0)]
+    seed: NonNegInt
+    refit_on_all_data: bool = True
+
+
+class LikelihoodConfig(_Section):
+    family: Literal["gaussian"] = "gaussian"
+    measurement_covariance: Literal["diagonal_from_standard_errors", "full"]
+    emulator_uncertainty: bool = True
+    discrepancy: Literal["none"] = "none"
+
+
+class OptimizationSettings(_Section):
+    """Walker initialization by multi-start optimization (``initialization: optimized``)."""
+
+    #: Prior draws scored by the log posterior.
+    candidates: PosInt = 4096
+    #: Best-scoring candidates refined by bounded L-BFGS-B.
+    starts: PosInt = 16
+    #: Log-posterior window (nats): optima this close to the best one seed walkers, and every walker
+    #: starts within this distance of the best log posterior.
+    window: Annotated[float, Field(gt=0.0)] = 20.0
+    #: Standard deviation of the initial ball, as a fraction of each prior width; halved (up to
+    #: six times) until enough walkers fall inside the window.
+    initial_scale: Annotated[float, Field(gt=0.0, le=0.5)] = 0.02
+
+    @model_validator(mode="after")
+    def _check_starts(self) -> OptimizationSettings:
+        if self.starts > self.candidates:
+            raise ValueError(f"starts ({self.starts}) cannot exceed candidates ({self.candidates})")
+        return self
+
+
+class EmceeSettings(_Section):
+    nwalkers: Annotated[int, Field(ge=2)]
+    nsteps: PosInt
+    discard: NonNegInt
+    thin: PosInt = 1
+    initialization: Literal["prior", "optimized"] = "prior"
+    optimization: OptimizationSettings | None = None
+    on_diagnostic_flags: Literal["warn", "fail"] = "warn"
+
+    @model_validator(mode="after")
+    def _check_budget(self) -> EmceeSettings:
+        if self.discard >= self.nsteps:
+            raise ValueError(f"discard ({self.discard}) must be smaller than nsteps ({self.nsteps})")
+        if self.initialization == "optimized" and self.optimization is None:
+            self.optimization = OptimizationSettings()
+        if self.initialization == "prior" and self.optimization is not None:
+            raise ValueError(
+                "optimization settings are only used with initialization: optimized; "
+                "set initialization: optimized or remove the optimization entry"
+            )
+        return self
+
+
+class InferenceConfig(_Section):
+    engine: Literal["direct"] = "direct"
+    sampler: Literal["emcee"] = "emcee"
+    settings: EmceeSettings
+
+
+class PredictionsConfig(_Section):
+    posterior_draws: PosInt = 500
+
+
+class Config(_Section):
+    schema_version: Literal[1]
+    run: RunConfig
+    inputs: InputsConfig
+    emulator: EmulatorConfig
+    validation: ValidationConfig
+    likelihood: LikelihoodConfig
+    inference: InferenceConfig
+    predictions: PredictionsConfig = Field(default_factory=PredictionsConfig)
+
+    _path: Path | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _check_covariance_inputs(self) -> Config:
+        mode = self.likelihood.measurement_covariance
+        has_file = self.inputs.measurement_covariance is not None
+        if mode == "full" and not has_file:
+            raise ValueError(
+                "likelihood.measurement_covariance is 'full' but inputs.measurement_covariance "
+                "is not given; supply the covariance file"
+            )
+        if mode != "full" and has_file:
+            raise ValueError(
+                f"inputs.measurement_covariance is given but likelihood.measurement_covariance is "
+                f"{mode!r}; set it to 'full' to use the file, or remove the file entry"
+            )
+        noise = self.emulator.settings.training_noise
+        has_correlation = self.inputs.simulation_correlation is not None
+        if noise == "correlated_standard_errors" and not has_correlation:
+            raise ValueError(
+                "emulator.settings.training_noise is 'correlated_standard_errors' but "
+                "inputs.simulation_correlation is not given; supply the correlation file"
+            )
+        if noise != "correlated_standard_errors" and has_correlation:
+            raise ValueError(
+                f"inputs.simulation_correlation is given but emulator.settings.training_noise is {noise!r}; "
+                "set it to 'correlated_standard_errors' to use the file, or remove the file entry"
+            )
+        return self
+
+    # -- paths ---------------------------------------------------------------
+
+    @property
+    def path(self) -> Path | None:
+        """Absolute path of the configuration file, if loaded from disk."""
+        return self._path
+
+    @property
+    def base_dir(self) -> Path:
+        """Directory against which relative paths are resolved."""
+        return self._path.parent if self._path is not None else Path.cwd()
+
+    def resolve_path(self, value: str) -> Path:
+        path = Path(value).expanduser()
+        return path if path.is_absolute() else (self.base_dir / path).resolve()
+
+    def input_paths(self) -> dict[str, Path]:
+        """Absolute paths of all given input files, keyed by role."""
+        return {
+            role: self.resolve_path(value)
+            for role, value in self.inputs.model_dump().items()
+            if value is not None
+        }
+
+    @property
+    def output_root(self) -> Path:
+        return self.resolve_path(self.run.output_root)
+
+    def resolved(self) -> dict[str, Any]:
+        """Plain mapping of the configuration including every default value."""
+        return self.model_dump(mode="json")
+
+
+def _format_validation_error(error: ValidationError) -> str:
+    lines = []
+    for item in error.errors():
+        location = ".".join(str(part) for part in item["loc"]) or "(top level)"
+        message = item["msg"]
+        if item["type"] == "extra_forbidden":
+            message = "unknown key (not part of the configuration schema)"
+        elif item["type"] == "literal_error":
+            message += "; other values are not supported in this version"
+        elif item["type"] == "missing":
+            message = "required key is missing"
+        lines.append(f"  {location}: {message}")
+    return "\n".join(lines)
+
+
+def config_from_mapping(data: Any, path: Path | None = None) -> Config:
+    """Validate a configuration mapping.  Relative paths resolve against ``path``'s folder."""
+    source = str(path) if path is not None else "configuration"
+    if not isinstance(data, dict):
+        raise ConfigError(f"{source}: expected a mapping at the top level")
+    version = data.get("schema_version")
+    if version != SCHEMA_VERSION:
+        raise ConfigError(
+            f"{source}: schema_version must be {SCHEMA_VERSION} (found {version!r})"
+        )
+    try:
+        config = Config.model_validate(data)
+    except ValidationError as error:
+        raise ConfigError(f"{source} is invalid:\n{_format_validation_error(error)}") from None
+    if path is not None:
+        config._path = Path(path).resolve()
+    return config
+
+
+def load_config(path: str | Path, output_root: str | Path | None = None) -> Config:
+    """Load and validate a configuration file.
+
+    ``output_root`` overrides ``run.output_root``; a relative override is
+    interpreted relative to the current working directory.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise ConfigError(f"configuration file not found: {path}")
+    try:
+        data = load_yaml(path)
+    except yaml.YAMLError as error:
+        raise ConfigError(f"{path}: cannot parse YAML: {error}") from None
+    if output_root is not None and isinstance(data, dict) and isinstance(data.get("run"), dict):
+        data["run"]["output_root"] = str(Path(output_root).expanduser().resolve())
+    return config_from_mapping(data, path)

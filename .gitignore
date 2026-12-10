@@ -1,0 +1,12 @@
+.venv/
+results/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Local development notes (not published)
+BayesianPocketknife.md
+docs/

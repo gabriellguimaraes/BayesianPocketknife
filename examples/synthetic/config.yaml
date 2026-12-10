@@ -1,0 +1,47 @@
+# Synthetic closure example: diagonal measurement covariance.
+# Paths are relative to this file.
+schema_version: 1
+
+run:
+  name: synthetic_example
+  seed: 12345
+  output_root: results
+
+inputs:
+  parameters: parameters.yaml
+  design: design.csv
+  observables: observables.csv
+  simulations: simulations.csv
+  measurements: measurements.csv
+  truth: truth.yaml
+
+emulator:
+  backend: sklearn
+  method: pca_gp
+  settings:
+    input_scaling: training_bounds
+    output_scaling: standard
+    pca_components: 3
+    kernel: matern52
+    optimizer_restarts: 3
+    training_noise: deterministic
+    truncation_error: training_residual
+
+validation:
+  method: holdout
+  fraction: 0.2
+  seed: 24680
+
+likelihood:
+  family: gaussian
+  measurement_covariance: diagonal_from_standard_errors
+  emulator_uncertainty: true
+  discrepancy: none
+
+inference:
+  engine: direct
+  sampler: emcee
+  settings:
+    nwalkers: 32
+    nsteps: 5000
+    discard: 1000

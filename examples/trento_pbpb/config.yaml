@@ -1,0 +1,50 @@
+# TRENTo Pb-Pb closure example: finite-statistics training data with correlated noise.
+# Data: generate.py (TRENTo 2.0 with split proton/neutron Woods-Saxon densities).
+# Paths are relative to this file.
+schema_version: 1
+
+run:
+  name: trento_pbpb
+  seed: 5021
+  output_root: results
+
+inputs:
+  parameters: parameters.yaml
+  design: design.csv
+  observables: observables.csv
+  simulations: simulations.csv
+  simulation_correlation: simulation_correlation.csv
+  measurements: measurements.csv
+  measurement_covariance: measurement_covariance.csv
+  truth: truth.yaml
+
+emulator:
+  backend: sklearn
+  method: pca_gp
+  settings:
+    input_scaling: training_bounds
+    output_scaling: standard
+    pca_components: 7
+    kernel: matern52
+    optimizer_restarts: 3
+    training_noise: correlated_standard_errors
+    truncation_error: training_residual
+
+validation:
+  method: holdout
+  fraction: 0.2
+  seed: 1357
+
+likelihood:
+  family: gaussian
+  measurement_covariance: full
+  emulator_uncertainty: true
+  discrepancy: none
+
+inference:
+  engine: direct
+  sampler: emcee
+  settings:
+    nwalkers: 64
+    nsteps: 10000
+    discard: 2000

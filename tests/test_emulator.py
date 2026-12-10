@@ -1,0 +1,158 @@
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.decomposition import PCA
+
+from bayesian_pocketknife.config import PCAGPSettings, load_config
+from bayesian_pocketknife.data import TrainingData, load_dataset
+from bayesian_pocketknife.emulator import PCAGPEmulator
+from bayesian_pocketknife.errors import ConfigError
+
+from .conftest import EXAMPLE
+
+
+@pytest.fixture(scope="module")
+def dataset():
+    return load_dataset(load_config(EXAMPLE / "config.yaml"))
+
+
+@pytest.fixture(scope="module")
+def fitted(dataset):
+    training = dataset.training_data()
+    train = training.subset(training.design_ids[:40])
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = PCAGPEmulator(settings, seed=7).fit(train)
+    return emulator, train
+
+
+def test_prediction_shapes_and_symmetry(fitted, dataset):
+    emulator, _ = fitted
+    points = dataset.design[:5]
+    pred = emulator.predict(points)
+    assert pred.mean.shape == (5, 9)
+    assert pred.cov.shape == (5, 9, 9)
+    assert pred.observable_ids == dataset.observable_ids
+    np.testing.assert_array_equal(pred.cov, np.swapaxes(pred.cov, 1, 2))
+    assert np.all(np.linalg.eigvalsh(pred.cov) > -1e-12 * pred.cov.max())
+    single = emulator.predict(points[0])
+    assert single.mean.shape == (1, 9) and single.cov.shape == (1, 9, 9)
+    # Batch shape changes BLAS rounding; with large fitted GP amplitudes the cancellation in
+    # K^-1 y amplifies it to ~1e-8 relative (far below any emulator uncertainty).
+    np.testing.assert_allclose(single.mean[0], pred.mean[0], rtol=1e-6)
+    frame = pd.DataFrame(points[:, ::-1], columns=["theta_2", "theta_1"])
+    np.testing.assert_array_equal(emulator.predict(frame).mean, pred.mean)
+
+
+def test_mean_matches_sklearn_inverse_transforms(fitted, dataset):
+    emulator, _ = fitted
+    points = dataset.design[40:]
+    u, _ = emulator.predict_components(points)
+    y_mean, y_scale = emulator.output_scaling
+    independent = y_mean + y_scale * emulator.pca.inverse_transform(u)
+    np.testing.assert_allclose(emulator.predict(points).mean, independent, rtol=1e-12, atol=1e-12)
+
+
+def test_covariance_reconstruction_matches_monte_carlo(fitted, dataset):
+    """Sample component values, reconstruct with sklearn, compare moments with the analytic covariance."""
+    emulator, _ = fitted
+    rng = np.random.default_rng(0)
+    points = np.array([[0.35, 1.2], [0.9, 0.2], [0.05, 1.95]])  # interior and near corners
+    pred = emulator.predict(points)
+    y_mean, y_scale = emulator.output_scaling
+    n_draw = 200_000
+    for i in range(len(points)):
+        u, v = pred.component_mean[i], pred.component_var[i]
+        draws = u + np.sqrt(v) * rng.standard_normal((n_draw, len(u)))
+        outputs = y_mean + y_scale * emulator.pca.inverse_transform(draws)
+        gp_cov = pred.cov[i] - emulator.truncation_cov
+        sd = np.sqrt(np.diag(gp_cov))
+        np.testing.assert_allclose(outputs.mean(axis=0), pred.mean[i], atol=5 * sd.max() / np.sqrt(n_draw))
+        empirical = np.cov(outputs, rowvar=False)
+        # Compare in correlation-normalized units: MC error ~ sqrt(2/n_draw).
+        np.testing.assert_allclose(empirical / np.outer(sd, sd), gp_cov / np.outer(sd, sd), atol=0.02)
+
+
+def test_truncation_covariance_equals_discarded_eigencomponents(fitted):
+    emulator, train = fitted
+    y_mean, y_scale = emulator.output_scaling
+    Z = (train.outputs - y_mean) / y_scale
+    full = PCA(svd_solver="full").fit(Z)
+    k = emulator.settings.pca_components
+    W, lam = full.components_[k:], full.explained_variance_[k:]
+    expected = (W.T * lam) @ W
+    np.testing.assert_allclose(emulator.truncation_cov_standardized, expected, atol=1e-12)
+    assert np.trace(expected) > 0  # the example really discards variance
+
+
+def test_full_rank_pca_has_no_truncation_error():
+    rng = np.random.default_rng(1)
+    X = rng.uniform(size=(20, 2))
+    Y = np.column_stack([np.sin(3 * X[:, 0]), X[:, 1] ** 2, X.sum(axis=1), np.cos(X[:, 0] * X[:, 1])])
+    Y = Y + 0.05 * rng.standard_normal(Y.shape)
+    training = TrainingData(tuple(f"p{i:02d}" for i in range(20)), ("a", "b"), ("o1", "o2", "o3", "o4"), X, Y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = PCAGPEmulator(PCAGPSettings(pca_components=4, optimizer_restarts=0), seed=0).fit(training)
+    assert np.abs(emulator.truncation_cov).max() < 1e-12
+
+
+def test_components_interpolate_training_points(fitted):
+    emulator, train = fitted
+    scores, _ = emulator.transform_outputs(train.outputs)
+    u, v = emulator.predict_components(train.design)
+    np.testing.assert_allclose(u, scores, atol=1e-3 * scores.std())
+    assert v.max() < 1e-4 * scores.var(axis=0).min()
+
+
+def test_save_load_preserves_predictions(fitted, dataset, tmp_path):
+    emulator, _ = fitted
+    emulator.save(tmp_path / "emulator")
+    assert (tmp_path / "emulator" / "metadata.json").is_file()
+    loaded = PCAGPEmulator.load(tmp_path / "emulator")
+    points = dataset.design
+    a, b = emulator.predict(points), loaded.predict(points)
+    np.testing.assert_array_equal(a.mean, b.mean)
+    np.testing.assert_array_equal(a.cov, b.cov)
+    assert loaded.parameter_names == emulator.parameter_names
+    assert loaded.observable_ids == emulator.observable_ids
+    with pytest.raises(Exception, match="refusing to overwrite"):
+        emulator.save(tmp_path / "emulator")
+
+
+def test_fit_is_reproducible(dataset):
+    training = dataset.training_data()
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        a = PCAGPEmulator(settings, seed=11).fit(training).predict(dataset.design[:3])
+        b = PCAGPEmulator(settings, seed=11).fit(training).predict(dataset.design[:3])
+    np.testing.assert_array_equal(a.mean, b.mean)
+    np.testing.assert_array_equal(a.cov, b.cov)
+
+
+def test_invalid_component_counts(dataset):
+    training = dataset.training_data()
+    small = training.subset(training.design_ids[:4])
+    with pytest.raises(ConfigError, match="too large"):
+        PCAGPEmulator(PCAGPSettings(pca_components=4), seed=0).fit(small)
+    # The toy model's outputs span fewer than 9 directions: the 9th carries no variance.
+    with pytest.raises(ConfigError, match="carries no variance"):
+        PCAGPEmulator(PCAGPSettings(pca_components=9), seed=0).fit(training)
+
+
+def test_metadata_records_scaling_and_semantics(fitted):
+    emulator, train = fitted
+    meta = emulator.metadata()
+    assert meta["parameter_names"] == ["theta_1", "theta_2"]
+    assert meta["training_design_ids"] == list(train.design_ids)
+    assert meta["input_scaling"]["lower"] == train.design.min(axis=0).tolist()
+    assert meta["truncation"]["method"] == "training_residual"
+    assert "jitter" in meta and "not a training-noise model" in meta["jitter"]["meaning"]
+    assert len(meta["gaussian_processes"]) == 3
+    assert "Measurement noise is not included" in meta["uncertainty_semantics"]

@@ -1,0 +1,544 @@
+"""Figures and the Markdown run summary."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import corner  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from scipy import stats  # noqa: E402
+
+if TYPE_CHECKING:
+    from .runner import RunRecord
+
+DETERMINISTIC_ASSUMPTION = (
+    "Simulator outputs are deterministic (no training noise); the GP jitter is numerical regularization only."
+)
+_NOISY_COMMON = (
+    "The projected noise variance is fixed per-point GP observation noise of each retained component "
+    "(cross-component noise correlation neglected); its expected contribution is subtracted from the "
+    "truncation covariance. The emulator predicts the latent mean."
+)
+NOISY_ASSUMPTIONS = {
+    "independent_standard_errors": (
+        "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors, "
+        "treated as known and independent between observables and design points (correlations between "
+        "observables computed from the same simulated events are neglected). " + _NOISY_COMMON
+    ),
+    "correlated_standard_errors": (
+        "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors and "
+        "the supplied correlation between observables, treated as known; the correlation matrix is shared "
+        "by all design points (its variation across the design is neglected); noise is independent between "
+        "design points. " + _NOISY_COMMON
+    ),
+}
+ASSUMPTIONS = [
+    "Independent uniform priors on finite intervals.",
+    DETERMINISTIC_ASSUMPTION,
+    "Emulator: per-observable standardization, PCA truncated to k components, one independent GP per "
+    "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters.",
+    "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
+    "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample).",
+    "Gaussian likelihood with C_total(theta) = C_measurement + C_emulator(theta): measurement and "
+    "emulator errors are assumed independent; no model discrepancy term.",
+    "Inference uses the emulator refit on all design points unless validation.refit_on_all_data is false; "
+    "the holdout validation describes the emulator fitted on the training subset.",
+    "emcee walkers of one ensemble are not independent chains; convergence is judged from integrated "
+    "autocorrelation times and acceptance fractions with heuristic thresholds.",
+]
+
+
+def assumptions(record: RunRecord) -> list[str]:
+    mode = record.config.emulator.settings.training_noise
+    noisy = NOISY_ASSUMPTIONS.get(mode)
+    return [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
+
+
+def _label(parameter) -> str:
+    return f"{parameter.label} [{parameter.unit}]" if parameter.unit else parameter.label
+
+
+def _save(fig, path: Path) -> str:
+    fig.savefig(path, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    return path.name
+
+
+# --------------------------------------------------------------------------- figures
+
+
+def plot_design(record: RunRecord, path: Path) -> str:
+    dataset = record.dataset
+    p = dataset.n_parameter
+    test = set(record.validation.test.design_ids) if record.validation else set()
+    is_test = np.array([d in test for d in dataset.design_ids])
+    truth = dataset.truth_vector()
+    size = max(p - 1, 1)
+    fig, axes = plt.subplots(size, size, figsize=(3.2 * size + 0.8, 3.2 * size), squeeze=False)
+    if p == 1:
+        ax = axes[0, 0]
+        x = dataset.design[:, 0]
+        ax.plot(x[~is_test], np.zeros((~is_test).sum()), "o", ms=4, label="training")
+        ax.plot(x[is_test], np.zeros(is_test.sum()), "x", ms=6, label="held out")
+        ax.axvspan(dataset.parameters[0].lower, dataset.parameters[0].upper, color="0.9", zorder=0, label="prior")
+        if truth is not None:
+            ax.axvline(truth[0], color="C3", label="truth")
+        ax.set_yticks([])
+        ax.set_xlabel(_label(dataset.parameters[0]))
+        ax.legend(fontsize=8)
+        return _save(fig, path)
+    for i in range(1, p):
+        for j in range(p - 1):
+            ax = axes[i - 1, j]
+            if j >= i:
+                ax.axis("off")
+                continue
+            px, py = dataset.parameters[j], dataset.parameters[i]
+            ax.add_patch(plt.Rectangle((px.lower, py.lower), px.width, py.width, fill=False, ls="--",
+                                       color="0.5", label="prior support"))
+            ax.plot(dataset.design[~is_test, j], dataset.design[~is_test, i], "o", ms=3, label="training")
+            ax.plot(dataset.design[is_test, j], dataset.design[is_test, i], "x", ms=6, label="held out")
+            if truth is not None:
+                ax.plot(truth[j], truth[i], "*", color="C3", ms=12, label="truth")
+            if i == p - 1:
+                ax.set_xlabel(_label(px))
+            if j == 0:
+                ax.set_ylabel(_label(py))
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, fontsize=8, loc="center left", bbox_to_anchor=(1.0, 0.5))
+    fig.suptitle("Design points and prior support")
+    return _save(fig, path)
+
+
+def plot_validation(record: RunRecord, path: Path) -> str:
+    result = record.validation
+    labels = dict(zip(record.dataset.observables["observable_id"], record.dataset.observables["label"]))
+    m = len(result.test.observable_ids)
+    ncols = math.ceil(math.sqrt(m + 1))
+    nrows = math.ceil((m + 1) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 2.6 * nrows), squeeze=False)
+    flat = axes.ravel()
+    sd, se = result.prediction.sd, result.target_se
+    noisy = result.test.output_se is not None
+    for j, obs in enumerate(result.test.observable_ids):
+        ax = flat[j]
+        truth, mean = result.test.outputs[:, j], result.prediction.mean[:, j]
+        ax.errorbar(truth, mean, yerr=2 * sd[:, j], xerr=2 * se[:, j] if noisy else None,
+                    fmt="o", ms=3, lw=1, capsize=2)
+        low, high = min(truth.min(), mean.min()), max(truth.max(), mean.max())
+        ax.plot([low, high], [low, high], color="0.5", lw=0.8)
+        ax.set_title(labels.get(obs) or obs, fontsize=8)
+        ax.tick_params(labelsize=7)
+    z = ((result.test.outputs - result.prediction.mean) / result.comparison_sd).ravel()
+    ax = flat[m]
+    ax.hist(z, bins=int(np.clip(np.sqrt(z.size), 5, 30)), density=True, color="C1", alpha=0.7)
+    grid = np.linspace(min(-4, z.min()), max(4, z.max()), 200)
+    ax.plot(grid, stats.norm.pdf(grid), color="k", lw=1)
+    ax.set_title("standardized errors z", fontsize=8)
+    for ax in flat[m + 1 :]:
+        ax.axis("off")
+    fig.suptitle(
+        "Held-out emulator predictions (±2 sd) vs simulator outputs"
+        + (" (±2 standard errors); z includes both" if noisy else "")
+    )
+    fig.supxlabel("simulated", fontsize=9)
+    fig.supylabel("predicted", fontsize=9)
+    fig.tight_layout()
+    return _save(fig, path)
+
+
+def plot_trace(record: RunRecord, path: Path) -> str:
+    result, dataset = record.inference, record.dataset
+    p = dataset.n_parameter
+    fig, axes = plt.subplots(p + 1, 1, figsize=(8, 1.8 * (p + 1)), sharex=True, squeeze=False)
+    for j, parameter in enumerate(dataset.parameters):
+        ax = axes[j, 0]
+        ax.plot(result.chain[:, :, j], color="k", alpha=0.15, lw=0.4)
+        ax.axvline(result.discard, color="C3", lw=1)
+        ax.set_ylabel(parameter.name)
+    log_prob = result.log_prob
+    finite = np.isfinite(log_prob)
+    axes[p, 0].plot(np.where(finite, log_prob, np.nan), color="k", alpha=0.15, lw=0.4)
+    axes[p, 0].axvline(result.discard, color="C3", lw=1)
+    post = log_prob[result.discard :][finite[result.discard :]]
+    if post.size:
+        low, high = np.percentile(post, [0.5, 100.0])
+        pad = 0.15 * max(high - low, 1e-9)
+        axes[p, 0].set_ylim(low - pad, high + pad)
+    axes[p, 0].set_ylabel("log posterior\n(post-burn-in range)")
+    axes[p, 0].set_xlabel("step (red line: end of discarded burn-in)")
+    fig.suptitle("emcee walker traces")
+    return _save(fig, path)
+
+
+def plot_corner(record: RunRecord, path: Path) -> str:
+    dataset = record.dataset
+    samples = record.inference.flat_samples()
+    size = 2.8 * dataset.n_parameter + 1.2
+    fig = corner.corner(
+        samples,
+        fig=plt.figure(figsize=(size, size)),
+        title_kwargs={"fontsize": 9},
+        label_kwargs={"fontsize": 9},
+        labels=[_label(p) for p in dataset.parameters],
+        titles=list(dataset.parameter_names),  # short names: long labels overlap neighbouring panels
+        truths=dataset.truth_vector(),
+        truth_color="C3",
+        quantiles=[0.16, 0.5, 0.84],
+        show_titles=True,
+        title_fmt=".3g",
+    )
+    fig.suptitle("Posterior" + (" (red: truth)" if dataset.truth else ""), y=1.04)
+    return _save(fig, path)
+
+
+def plot_model_vs_measurement(record: RunRecord, path: Path) -> str:
+    table = record.predictive.summary_table()
+    observables = record.dataset.observables
+    group_of = [g if g else "(ungrouped)" for g in observables["group"]]
+    groups = list(dict.fromkeys(group_of))
+    members = {g: [o for o, h in zip(observables["observable_id"], group_of) if h == g] for g in groups}
+    if len(groups) <= 4:
+        ratios = [max(len(members[g]), 2) for g in groups]
+        fig, axes = plt.subplots(1, len(groups), figsize=(min(0.6 * sum(ratios) + 2.5, 24), 4.0),
+                                 gridspec_kw={"width_ratios": ratios}, squeeze=False)
+    else:
+        ncols = 3
+        nrows = math.ceil(len(groups) / ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(15, 3.8 * nrows), squeeze=False)
+    levels = {lv: table[table["level"] == lv].set_index("observable_id") for lv in
+              ("emulator_mean", "latent", "replicate")}
+    for ax, group in zip(axes.ravel(), groups):
+        ids = members[group]
+        x = np.arange(len(ids))
+        rep, lat, mean = (levels[lv].loc[ids] for lv in ("replicate", "latent", "emulator_mean"))
+        ax.vlines(x, rep["q050"], rep["q950"], lw=12, color="C0", alpha=0.2, label="new measurement, 90%")
+        ax.vlines(x, lat["q050"], lat["q950"], lw=6, color="C0", alpha=0.6, label="simulator output, 90%")
+        ax.plot(x, mean["q500"], "_", color="C0", ms=14, mew=2, label="emulator mean, median")
+        ax.errorbar(x + 0.25, lat["measured"], yerr=lat["measurement_sd"], fmt="o", color="k", ms=4,
+                    capsize=2, label="measurement ±1 sd")
+        ax.set_xlim(-0.6, len(ids) - 0.3)
+        ax.set_xticks(x, ids, rotation=60, ha="right", fontsize=7)
+        ax.set_title(group, fontsize=9)
+    for ax in axes.ravel()[len(groups) :]:
+        ax.axis("off")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, fontsize=8, loc="upper center", ncol=4, bbox_to_anchor=(0.5, 0.0))
+    fig.suptitle("Posterior predictive vs measurement")
+    fig.tight_layout()
+    return _save(fig, path)
+
+
+def make_figures(record: RunRecord) -> list[str]:
+    directory = record.run_dir / "figures"
+    directory.mkdir(exist_ok=True)
+    return [
+        plot_design(record, directory / "design_coverage.png"),
+        plot_validation(record, directory / "validation.png"),
+        plot_trace(record, directory / "trace.png"),
+        plot_corner(record, directory / "corner.png"),
+        plot_model_vs_measurement(record, directory / "model_vs_measurement.png"),
+    ]
+
+
+# --------------------------------------------------------------------------- summary
+
+
+def _fmt(value: Any, digits: int = 4) -> str:
+    if isinstance(value, (bool, np.bool_)):
+        return "yes" if value else "no"
+    if isinstance(value, (int, np.integer)):
+        return str(value)
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return str(value)
+        return f"{value:.{digits}g}"
+    return str(value)
+
+
+def markdown_table(frame: pd.DataFrame, digits: int = 4) -> str:
+    header = "| " + " | ".join(str(c) for c in frame.columns) + " |"
+    rule = "| " + " | ".join("---" for _ in frame.columns) + " |"
+    rows = ["| " + " | ".join(_fmt(v, digits) for v in row) + " |" for row in frame.itertuples(index=False)]
+    return "\n".join([header, rule, *rows])
+
+
+def _section_inputs(record: RunRecord) -> list[str]:
+    d, pre = record.dataset, record.preflight
+    lines = ["## Inputs", ""]
+    lines.append(
+        f"{d.n_parameter} parameters, {d.n_observable} observables, {d.n_design} design points "
+        f"({pre['n_train']} training / {pre['n_test']} held out). Measurement covariance: "
+        f"`{d.measurement_cov_mode}`. Training noise: `{pre.get('training_noise', 'deterministic')}`."
+    )
+    if "simulation_se_over_measurement_sd" in pre:
+        r = pre["simulation_se_over_measurement_sd"]
+        lines.append("")
+        lines.append(
+            f"Simulation standard error / measurement sd (median over design points, per observable): "
+            f"median {_fmt(r['median_over_observables'], 3)} over observables, largest "
+            f"{_fmt(r['max'], 3)} (`{r['max_observable']}`)."
+        )
+    lines.append("")
+    lines.append(f"Parameter order: {', '.join(d.parameter_names)}.")
+    obs = list(d.observable_ids)
+    shown = ", ".join(obs[:30]) + (f", ... ({len(obs)} in total)" if len(obs) > 30 else "")
+    lines.append(f"Observable order: {shown}.")
+    extra = [c for c in d.observables.columns if c not in ("observable_id", "label", "unit", "group")]
+    if extra:
+        lines.append(f"Observable metadata columns carried through: {', '.join(extra)}.")
+    if record.provenance.get("inputs"):
+        lines += ["", "| input | stored as | sha256 (first 16) |", "| --- | --- | --- |"]
+        for role, info in record.provenance["inputs"].items():
+            lines.append(f"| {role} | `{info['stored_as']}` | `{info['sha256'][:16]}` |")
+    return lines + [""]
+
+
+def _section_coverage(record: RunRecord) -> list[str]:
+    if record.coverage is None:
+        return []
+    c = record.coverage
+    rows = [
+        {
+            "parameter": name,
+            "prior": f"[{_fmt(v['prior'][0])}, {_fmt(v['prior'][1])}]",
+            "design range": f"[{_fmt(v['design_range'][0])}, {_fmt(v['design_range'][1])}]",
+            "prior fraction uncovered": v["prior_fraction_below_design"] + v["prior_fraction_above_design"],
+        }
+        for name, v in c["per_parameter"].items()
+    ]
+    lines = ["## Prior support vs design coverage", "", markdown_table(pd.DataFrame(rows), 3), ""]
+    lines.append(
+        f"Fraction of prior volume farther than 2x the median design spacing ({_fmt(c['median_design_spacing'], 3)}, "
+        f"prior-scaled units) from any design point: {_fmt(c['prior_fraction_far_from_design'], 3)}."
+    )
+    if record.posterior_coverage is not None:
+        pc = record.posterior_coverage
+        lines.append(
+            f"Posterior samples outside the emulator training bounds: "
+            f"{_fmt(pc['fraction_outside_training_bounds'], 3)}."
+        )
+    return lines + [""]
+
+
+def _section_emulator(record: RunRecord) -> list[str]:
+    if record.emulator is None:
+        return []
+    meta = record.emulator.metadata()
+    pca, trunc = meta["pca"], meta["truncation"]
+    lines = ["## Emulator", ""]
+    lines.append(
+        f"scikit-learn PCA-GP fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
+        f"{_fmt(pca['retained_variance_fraction'], 6)} of the standardized output variance. "
+        f"Truncation covariance (training residuals): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
+        f"rank {trunc['rank']}. GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
+    )
+    noise = meta["training_noise"]
+    if noise["mode"] != "deterministic":
+        lines.append("")
+        lines.append(
+            f"Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise "
+            f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
+            f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
+            f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
+            f"contribution ({_fmt(noise['truncation_noise_trace_removed'], 3)})."
+        )
+    rows, notes = [], []
+    for gp in meta["gaussian_processes"]:
+        row = {"component": gp["component"], "signal variance (normalized)": gp["signal_variance_normalized"]}
+        if "training_noise_fraction_of_score_variance" in gp:
+            row["noise / score variance"] = gp["training_noise_fraction_of_score_variance"]
+        row.update({f"length scale {k}": v for k, v in gp["length_scales_unit_inputs"].items()})
+        row["log marginal likelihood"] = gp["log_marginal_likelihood"]
+        row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
+        rows.append(row)
+        notes += gp.get("notes", [])
+    lines += ["", markdown_table(pd.DataFrame(rows), 4), ""]
+    lines += [f"- Note: {note}." for note in notes]
+    return lines + ([""] if notes else [])
+
+
+def _section_validation(record: RunRecord) -> list[str]:
+    if record.validation is None:
+        return []
+    v = record.validation.metrics
+    marginal, retained, trunc = v["marginal"], v["retained_components"], v["truncation"]
+    lines = ["## Emulator validation (holdout)", ""]
+    lines.append(
+        f"Fitted on {v['n_train']} training points, evaluated on {v['n_test']} held-out simulator runs."
+        + (
+            " The held-out values are noisy: every comparison adds their own noise variance to the "
+            "predicted one."
+            if v.get("training_noise", "deterministic") != "deterministic"
+            else ""
+        )
+    )
+    lines.append("")
+    lines.append(
+        f"- Marginal standardized errors: RMS z = {_fmt(marginal['rms_z'], 3)}; within 1 sd "
+        f"{_fmt(marginal['fraction_within_1sd'], 3)}, within 2 sd {_fmt(marginal['fraction_within_2sd'], 3)} "
+        f"of {marginal['n_values']} values (correlated)."
+    )
+    lines.append(
+        f"- Retained components: chi2/dof = {_fmt(retained['ratio'], 3)} (dof {retained['dof']}, 95% band "
+        f"{_fmt(retained['band_95'][0], 3)}-{_fmt(retained['band_95'][1], 3)}): {retained['verdict']}."
+    )
+    if trunc["energy_ratio"] is not None:
+        lines.append(
+            f"- PCA truncation: held-out / predicted residual energy = {_fmt(trunc['energy_ratio'], 3)}; "
+            f"held-out residual outside the covariance range: {_fmt(trunc['heldout_energy_fraction_outside_covariance_range'], 3)}."
+        )
+    if "error_vs_measurement" in v:
+        evm = v["error_vs_measurement"]
+        lines.append(
+            f"- Emulator mean error relative to measurement covariance: mean chi2 per observable = "
+            f"{_fmt(evm['mean_chi2_per_observable'], 3)}"
+            + (
+                f" ({_fmt(evm['expected_from_target_noise'], 3)} expected from the held-out targets' own noise)."
+                if "expected_from_target_noise" in evm
+                else "."
+            )
+        )
+    for note in v.get("notes", []):
+        lines.append(f"- Note: {note}.")
+    columns = ["observable_id", "rmse_over_training_sd", "rms_z", "within_2sd", "n_test",
+               "truncation_heldout_over_predicted"]
+    if "rmse_over_measurement_sd" in record.validation.by_observable:
+        columns.insert(2, "rmse_over_measurement_sd")
+    lines += ["", markdown_table(record.validation.by_observable[columns], 3), ""]
+    return lines
+
+
+def _describe_initialization(info: dict[str, Any]) -> str:
+    if info.get("method") != "optimized":
+        return "walkers started from independent prior draws."
+    settings = info["settings"]
+    text = (
+        f"walkers started near the best posterior optimum (log posterior {_fmt(info['best_log_posterior'], 6)}), "
+        f"found by L-BFGS-B from the best {len(info['optima'])} of {settings['candidates']} prior draws; initial "
+        f"ball sd {info['initial_scale_used']:.3g} x prior width around {info['centers']} connected optimum/optima, "
+        f"every walker within {settings['window']:g} nats of the best."
+    )
+    if info["optima_far_below_window"]:
+        text += (
+            f" {info['optima_far_below_window']} optimizer run(s) ended in local optima more than "
+            f"{settings['window']:g} nats below the best; no walker started there."
+        )
+    return text
+
+
+def _section_inference(record: RunRecord) -> list[str]:
+    if record.inference is None:
+        return []
+    s, diag = record.inference.settings, record.inference.diagnostics
+    acc = diag["acceptance_fraction"]
+    lines = ["## Inference (emcee)", ""]
+    lines.append(
+        f"{s['nwalkers']} walkers x {s['nsteps']} steps, discard {s['discard']}, thin {s['thin']}; "
+        f"{_describe_initialization(diag.get('initialization', {'method': 'prior'}))} Mean acceptance "
+        f"{_fmt(acc['mean'], 3)} (min {_fmt(acc['min'], 3)}, max {_fmt(acc['max'], 3)})."
+    )
+    rows = pd.DataFrame(
+        {
+            "parameter": record.inference.parameter_names,
+            "autocorrelation time": diag["autocorrelation_time"],
+            "effective sample size": diag["effective_sample_size"],
+        }
+    )
+    lines += ["", markdown_table(rows, 4), ""]
+    if diag["flags"]:
+        lines.append("Diagnostic flags:")
+        lines += [f"- {flag}" for flag in diag["flags"]]
+    else:
+        lines.append("No sampler diagnostic flags (thresholds in `inference/diagnostics.json`).")
+    lines.append("")
+    if record.failed_stage == "inference":
+        lines += ["**The sampler checks failed (`on_diagnostic_flags: fail`). The posterior below comes from "
+                  "that chain and is shown for diagnosis only.**", ""]
+    summary = record.inference.summary_table(record.dataset.truth)
+    columns = ["parameter", "mean", "sd", "q025", "q500", "q975"]
+    if record.dataset.truth is not None:
+        columns += ["truth", "truth_percentile", "truth_in_68", "truth_in_95"]
+    lines += ["### Posterior", "", markdown_table(summary[columns], 4), ""]
+    if record.closure is not None:
+        level = record.closure["hpd_level_of_truth"]
+        verdict = "consistent" if record.closure["inside_95_hpd"] else "**not consistent**"
+        lines.append(
+            f"Closure check: the generating parameters lie on the {level:.1%} highest-posterior-density "
+            f"contour (joint; {verdict} at the 95% level). Marginal percentiles of the truth: "
+            + ", ".join(f"{n} {p:.3f}" for n, p in zip(summary["parameter"], summary["truth_percentile"]))
+            + ". One closure point with one noise realization is a single check, not calibration."
+        )
+        lines.append("")
+    return lines
+
+
+def _section_predictive(record: RunRecord) -> list[str]:
+    if record.predictive is None:
+        return []
+    table = record.predictive.summary_table()
+    latent = table[table["level"] == "latent"].set_index("observable_id")
+    replicate = table[table["level"] == "replicate"].set_index("observable_id")
+    rows = pd.DataFrame(
+        {
+            "observable": latent.index,
+            "measured": latent["measured"].to_numpy(),
+            "measurement sd": latent["measurement_sd"].to_numpy(),
+            "simulator output median": latent["q500"].to_numpy(),
+            "simulator output 90%": [f"[{_fmt(a)}, {_fmt(b)}]" for a, b in zip(latent["q050"], latent["q950"])],
+            "new measurement 90%": [f"[{_fmt(a)}, {_fmt(b)}]" for a, b in zip(replicate["q050"], replicate["q950"])],
+        }
+    )
+    lines = ["## Posterior predictive", ""]
+    lines.append(
+        f"{len(record.predictive.parameters)} posterior draws. 'Simulator output' includes parameter and emulator "
+        "uncertainty (latent simulator output); 'new measurement' adds the measurement covariance."
+    )
+    lines += ["", markdown_table(rows, 4), ""]
+    return lines
+
+
+def write_summary(record: RunRecord) -> Path:
+    lines = [f"# Run summary: {record.config.run.name}", ""]
+    status = record.status if record.status != "failed" else "**failed**"
+    lines.append(f"- Status: {status}")
+    lines.append(f"- Run directory: `{record.run_dir}`")
+    lines.append(f"- Started: {record.started}; finished: {record.finished or 'n/a'}")
+    if record.error:
+        lines.append(f"- Failed stage: `{record.failed_stage}`; error: `{record.error}` (see `run.log`)")
+    revision = record.provenance.get("code_revision", {})
+    if revision:
+        if revision.get("available"):
+            dirty = " (with uncommitted changes)" if revision.get("uncommitted_changes") else ""
+            lines.append(f"- Code revision: `{revision['commit'][:12]}`{dirty}")
+        else:
+            lines.append(f"- Code revision: unavailable ({revision.get('reason')})")
+    if record.timings:
+        lines.append("- Timings (s): " + ", ".join(f"{k} {v:.2f}" for k, v in record.timings.items()))
+    lines.append("")
+    lines.append("## Warnings")
+    lines.append("")
+    if record.warnings:
+        lines += [f"- [{w['stage']}] {w['message']}" for w in record.warnings]
+    else:
+        lines.append("None.")
+    lines.append("")
+    for section in (_section_inputs, _section_coverage, _section_emulator, _section_validation,
+                    _section_inference, _section_predictive):
+        try:
+            lines += section(record)
+        except Exception as error:  # noqa: BLE001 - keep the summary usable if one section fails
+            lines += [f"(section {section.__name__} unavailable: {error})", ""]
+    lines += ["## Statistical assumptions", ""] + [f"- {a}" for a in assumptions(record)] + [""]
+    if record.figures:
+        lines += ["## Figures", ""] + [f"![{name}](figures/{name})" for name in record.figures] + [""]
+    path = record.run_dir / "summary.md"
+    path.write_text("\n".join(lines))
+    return path

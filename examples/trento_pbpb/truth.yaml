@@ -1,0 +1,9 @@
+schema_version: 1
+parameters:
+  R_p: 6.68
+  a_p: 0.447
+  R_n: 6.69
+  a_n: 0.56
+  p: 0
+  w: 0.6
+  k: 1.2

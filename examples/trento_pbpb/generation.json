@@ -1,0 +1,109 @@
+{
+  "description": "TRENTo Pb-Pb example; see generate.py and README.md",
+  "trento": {
+    "executable": "trento",
+    "version": "trento 2.0",
+    "sha256": "01a88edfa94d2c974c65d5133ec377d6e0f0d5b4b664a5cf1f686a819ce2c1e7"
+  },
+  "projectiles": [
+    "Pb",
+    "Pb"
+  ],
+  "fixed_options": {
+    "--cross-section": "7.0",
+    "--normalization": "1.0",
+    "--nucleon-min-dist": "0",
+    "--constit-number": "1",
+    "--b-min": "0",
+    "--grid-max": "10.0",
+    "--grid-step": "0.2"
+  },
+  "parameter_options": {
+    "R_p": "--pb-proton-radius",
+    "a_p": "--pb-proton-diffuseness",
+    "R_n": "--pb-neutron-radius",
+    "a_n": "--pb-neutron-diffuseness",
+    "p": "--reduced-thickness",
+    "w": "--nucleon-width",
+    "k": "--fluctuation"
+  },
+  "design": {
+    "points": 200,
+    "method": "Latin hypercube, random-cd optimization",
+    "seed": 7177
+  },
+  "events_per_design_point": 10000,
+  "truth_events": 200000,
+  "truth_chunks": "20 x 10000 events",
+  "seeds": {
+    "event_seed": 914,
+    "streams": "TRENTo --random-seed from SeedSequence(event_seed, spawn_key): (0, i) design point i, (1, c) truth chunk c; bootstrap rng (2, i) design point i, (3,) truth",
+    "measurement_noise_seed": 2718
+  },
+  "cross_section_cache": "isolated per TRENTo run (fresh XDG_DATA_HOME): the partonic cross section is always computed, never read back rounded from a shared cache, so runs are seed-reproducible",
+  "centrality": "classes of each run's own events ordered by entropy (mult); class [lo, hi) % = events with rank in [lo*N//100, hi*N//100)",
+  "statistical_uncertainty": {
+    "method": "bootstrap over events, 400 replicates, centrality edges recomputed per replicate",
+    "relative_standard_error_range": [
+      0.004788089111213823,
+      0.03976247430055102
+    ],
+    "relative_standard_error_median_by_observable": {
+      "mean_S_00_10": 0.00715,
+      "mean_S_10_20": 0.01311,
+      "mean_S_20_30": 0.01712,
+      "mean_S_30_40": 0.02086,
+      "mean_S_40_50": 0.02491,
+      "mean_S_50_60": 0.02899,
+      "mean_S_60_70": 0.03358,
+      "eps2_00_10": 0.02056,
+      "eps2_10_20": 0.01667,
+      "eps2_20_30": 0.01327,
+      "eps2_30_40": 0.01117,
+      "eps2_40_50": 0.01048,
+      "eps2_50_60": 0.00981,
+      "eps2_60_70": 0.00996,
+      "eps3_00_10": 0.01719,
+      "eps3_10_20": 0.01742,
+      "eps3_20_30": 0.01737,
+      "eps3_30_40": 0.01728,
+      "eps3_40_50": 0.01679,
+      "eps3_50_60": 0.01573,
+      "eps3_60_70": 0.01518,
+      "eps4_00_10": 0.01763,
+      "eps4_10_20": 0.01793,
+      "eps4_20_30": 0.01681,
+      "eps4_30_40": 0.01505,
+      "eps4_40_50": 0.01428,
+      "eps4_50_60": 0.01336,
+      "eps4_60_70": 0.01349,
+      "eps5_00_10": 0.01724,
+      "eps5_10_20": 0.01737,
+      "eps5_20_30": 0.01726,
+      "eps5_30_40": 0.01674,
+      "eps5_40_50": 0.01607,
+      "eps5_50_60": 0.01546,
+      "eps5_60_70": 0.01582
+    },
+    "shared_correlation": "mean of the per-design-point bootstrap correlation matrices",
+    "shared_correlation_max_abs_offdiagonal": 0.8772895539862716,
+    "per_point_max_abs_deviation_from_shared": {
+      "median": 0.31632238265072327,
+      "max": 0.6167397659478512,
+      "note": "includes bootstrap sampling noise of each correlation estimate (~1/sqrt(replicates) = 0.050 per entry)"
+    },
+    "truth_run_max_abs_deviation_from_shared": 0.18825959728683747
+  },
+  "measurement": {
+    "relative_error": 0.03,
+    "covariance": "diag((0.03 * truth-run value)^2) + truth-run bootstrap covariance"
+  },
+  "wall_seconds": 116.7,
+  "cpu_seconds_design_points": 2342.9,
+  "jobs": 24,
+  "generated_with": {
+    "python": "3.12.3",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1"
+  }
+}
