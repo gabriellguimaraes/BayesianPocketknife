@@ -18,6 +18,7 @@ for uniform priors (computed exactly so, which keeps uniform-prior results uncha
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -52,34 +53,45 @@ class Distribution:
                 raise ValueError("a lognormal prior needs median > 0 and sigma > 0")
             if self.lower < 0:
                 raise ValueError("a lognormal prior lives on positive values: minimum must be >= 0")
-        if not self._mass > 0:
-            raise ValueError(f"the prior has no probability mass between {self.lower} and {self.upper}")
+        if not self._usable:
+            raise ValueError(f"the prior has no probability mass between {self.lower} and {self.upper} that "
+                             "can be computed (the interval lies too far in the tail)")
 
     @classmethod
     def uniform(cls, lower: float, upper: float) -> Distribution:
         return cls("uniform", {}, float(lower), float(upper))
 
-    # -- base distribution and truncation -----------------------------------------
+    # -- the truncated normal behind both normal and lognormal priors ---------------
+    #
+    # A normal prior is a truncated normal in x; a lognormal prior is a truncated normal in
+    # y = ln x (median -> exp(loc), sigma -> scale).  scipy's truncnorm computes far-tail
+    # truncations accurately, where differences of two CDF values close to 1 would not.
 
     @cached_property
-    def _base(self):
-        if self.kind == "uniform":
-            return stats.uniform(self.lower, self.upper - self.lower)
+    def _normal(self):
         if self.kind == "normal":
-            return stats.norm(self.params["mean"], self.params["sd"])
-        return stats.lognorm(self.params["sigma"], scale=self.params["median"])
+            loc, scale, lo, hi = self.params["mean"], self.params["sd"], self.lower, self.upper
+        else:
+            loc, scale = np.log(self.params["median"]), self.params["sigma"]
+            lo = np.log(self.lower) if self.lower > 0 else -np.inf
+            hi = np.log(self.upper) if np.isfinite(self.upper) else np.inf
+        return stats.truncnorm((lo - loc) / scale, (hi - loc) / scale, loc=loc, scale=scale)
+
+    def _to_normal(self, x: np.ndarray) -> np.ndarray:
+        if self.kind == "normal":
+            return x
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.log(x)
+
+    def _from_normal(self, y: np.ndarray) -> np.ndarray:
+        return y if self.kind == "normal" else np.exp(y)
 
     @cached_property
-    def _cdf_lower(self) -> float:
-        return float(self._base.cdf(self.lower)) if np.isfinite(self.lower) else 0.0
-
-    @cached_property
-    def _cdf_upper(self) -> float:
-        return float(self._base.cdf(self.upper)) if np.isfinite(self.upper) else 1.0
-
-    @cached_property
-    def _mass(self) -> float:
-        return self._cdf_upper - self._cdf_lower
+    def _usable(self) -> bool:
+        if self.kind == "uniform":
+            return True
+        mean, sd = self._moments
+        return bool(np.isfinite(mean) and np.isfinite(sd) and sd > 0)
 
     @property
     def truncated(self) -> bool:
@@ -94,22 +106,23 @@ class Distribution:
         inside = (x >= self.lower) & (x <= self.upper)
         if self.kind == "uniform":
             return np.where(inside, -np.log(self.upper - self.lower), -np.inf)
-        with np.errstate(divide="ignore"):
-            value = self._base.logpdf(x) - np.log(self._mass)
-        return np.where(inside, value, -np.inf)
+        y = self._to_normal(np.where(inside, x, 1.0))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            value = self._normal.logpdf(y) - (0.0 if self.kind == "normal" else y)
+        return np.where(inside & np.isfinite(value), value, -np.inf)
 
     def cdf(self, x) -> np.ndarray:
         x = np.clip(np.asarray(x, dtype=float), self.lower, self.upper)
         if self.kind == "uniform":
             return (x - self.lower) / (self.upper - self.lower)
-        return np.clip((self._base.cdf(x) - self._cdf_lower) / self._mass, 0.0, 1.0)
+        return np.clip(self._normal.cdf(self._to_normal(x)), 0.0, 1.0)
 
     def ppf(self, u) -> np.ndarray:
         """Inverse CDF; ``u`` in [0, 1] maps into [lower, upper] (u kept off 0 and 1 for unbounded priors)."""
         u = np.asarray(u, dtype=float)
         if self.kind == "uniform":
             return np.clip(self.lower + u * (self.upper - self.lower), self.lower, self.upper)
-        x = self._base.ppf(self._cdf_lower + np.clip(u, UNIT_EPS, 1.0 - UNIT_EPS) * self._mass)
+        x = self._from_normal(self._normal.ppf(np.clip(u, UNIT_EPS, 1.0 - UNIT_EPS)))
         return np.clip(x, self.lower, self.upper)
 
     def sample(self, rng: np.random.Generator, n: int) -> np.ndarray:
@@ -124,17 +137,19 @@ class Distribution:
     def _moments(self) -> tuple[float, float]:
         if self.kind == "uniform":
             return 0.5 * (self.lower + self.upper), (self.upper - self.lower) / np.sqrt(12.0)
-        if not self.truncated:
-            mean, var = self._base.stats("mv")
-            return float(mean), float(np.sqrt(var))
-        if self.kind == "normal":
-            mu, sd = self.params["mean"], self.params["sd"]
-            mean, var = stats.truncnorm((self.lower - mu) / sd, (self.upper - mu) / sd, mu, sd).stats("mv")
-            return float(mean), float(np.sqrt(var))
-        lo, hi = max(self.lower, 0.0), self.upper
-        mean = float(self._base.expect(lb=lo, ub=hi, conditional=True))
-        second = float(self._base.expect(lambda x: x**2, lb=lo, ub=hi, conditional=True))
-        return mean, float(np.sqrt(max(second - mean**2, 0.0)))
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            if self.kind == "normal":
+                mean, var = self._normal.stats("mv")
+                return float(mean), float(np.sqrt(var))
+            if not self.truncated:
+                mu, sigma = np.log(self.params["median"]), self.params["sigma"]
+                mean = np.exp(mu + sigma**2 / 2)
+                return float(mean), float(mean * np.sqrt(np.expm1(sigma**2)))
+            # E[x^k] = E[exp(k y)] under the truncated normal in y
+            mean = float(self._normal.expect(np.exp))
+            second = float(self._normal.expect(lambda y: np.exp(2 * y)))
+            return mean, float(np.sqrt(max(second - mean**2, 0.0)))
 
     @property
     def mean(self) -> float:

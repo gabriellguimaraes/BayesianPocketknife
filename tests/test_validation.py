@@ -167,6 +167,18 @@ def test_too_few_points_to_cross_validate():
         check_cross_validation_feasible(5, 9, 2, 3)
 
 
+def test_commands_that_do_not_cross_validate_archive_the_configured_folds(tmp_path):
+    from bayesian_pocketknife.runner import RunRecord, _archive_inputs, preflight
+
+    config = load_config(EXAMPLE / "config.yaml")
+    dataset = load_dataset(config)
+    summary = preflight(config, dataset, cross_validation=False)
+    assert summary["cross_validation_folds"] is None and not summary["cross_validation_skipped_as_infeasible"]
+    _archive_inputs(RunRecord(run_dir=tmp_path, config=config, dataset=dataset, seeds={}, preflight=summary,
+                              started=""))
+    assert load_config(tmp_path / "config" / "resolved.yaml").validation.cross_validation_folds == 5
+
+
 def test_default_cross_validation_is_skipped_when_infeasible(tmp_path):
     """10 points, holdout 1: 9 training points allow 8 components; 5 folds leave 8 points (7 components)."""
     import shutil

@@ -85,6 +85,7 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
     cv_folds = config.validation.cross_validation_folds if cross_validation else None
+    cv_infeasible = False
     try:
         check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.pca_components)
     except ConfigError as error:
@@ -92,7 +93,7 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
             raise
         warnings.warn(f"cross-validation check skipped (default {cv_folds} folds are infeasible here): {error}",
                       PocketknifeWarning, stacklevel=2)
-        cv_folds = None
+        cv_folds, cv_infeasible = None, True
     nwalkers = config.inference.settings.nwalkers
     move_types = [m.type for m in config.inference.settings.moves]
     needed = minimum_walkers(dataset.n_parameter, move_types)
@@ -111,6 +112,7 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         "n_train": dataset.n_design - n_test,
         "n_test": n_test,
         "cross_validation_folds": cv_folds,
+        "cross_validation_skipped_as_infeasible": cv_infeasible,
         "pca_components": settings.pca_components,
         "training_noise": settings.training_noise,
         "output_scaling": settings.output_scaling,
@@ -321,10 +323,11 @@ def _archive_inputs(record: RunRecord) -> None:
             "bytes": path.stat().st_size,
         }
     resolved["run"]["output_root"] = str(config.output_root)
-    if record.preflight and "cross_validation_folds" in record.preflight:
-        # The effective value: null when the default check was skipped as infeasible, so that rerunning
-        # resolved.yaml (where every value counts as set) skips it again instead of failing.
-        resolved["validation"]["cross_validation_folds"] = record.preflight["cross_validation_folds"]
+    if record.preflight and record.preflight.get("cross_validation_skipped_as_infeasible"):
+        # The default check was skipped as infeasible: archive null, so that rerunning resolved.yaml
+        # (where every value counts as set) skips it again instead of failing.  A caller that merely
+        # does not cross-validate (bpk sensitivity) keeps the configured value.
+        resolved["validation"]["cross_validation_folds"] = None
     if config.path is not None:
         shutil.copy2(config.path, run_dir / "config" / "original.yaml")
         config_info = {"original_path": str(config.path), "sha256": _sha256(config.path)}

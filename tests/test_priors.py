@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 from scipy import integrate, stats
 
-from bayesian_pocketknife.closure import _weighted_ks, calibration_summary, prior_weights
+from bayesian_pocketknife.closure import _weighted_ks, calibration_summary, design_evenness, prior_weights
 from bayesian_pocketknife.config import load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import Prediction
@@ -25,10 +25,15 @@ LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.1}, 0.0, np.inf
 TRUNCATED_LOGNORMAL = Distribution("lognormal", {"median": 0.8, "sigma": 0.5}, 0.5, 2.0)
 
 
-@pytest.mark.parametrize("dist", [TRUNCATED_NORMAL, LOGNORMAL, TRUNCATED_LOGNORMAL,
+FAR_TAIL_NORMAL = Distribution("normal", {"mean": 0.0, "sd": 1.0}, 8.0, 10.0)
+FAR_TAIL_LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.1}, 3.0, 4.0)  # ln 3 = 11 sigma
+
+
+@pytest.mark.parametrize("dist", [TRUNCATED_NORMAL, LOGNORMAL, TRUNCATED_LOGNORMAL, FAR_TAIL_NORMAL, FAR_TAIL_LOGNORMAL,
                                   Distribution("normal", {"mean": -1.0, "sd": 2.0}), Distribution.uniform(-1, 3)])
 def test_distributions_are_normalized_and_invertible(dist):
-    lo, hi = (max(dist.lower, dist.mean - 12 * dist.sd), min(dist.upper, dist.mean + 12 * dist.sd))
+    lo = dist.lower if np.isfinite(dist.lower) else dist.mean - 12 * dist.sd
+    hi = dist.upper if np.isfinite(dist.upper) else dist.mean + 12 * dist.sd
     assert integrate.quad(lambda x: np.exp(dist.logpdf(x)), lo, hi, points=[dist.mean])[0] == pytest.approx(1, abs=1e-6)
     u = np.linspace(0.01, 0.99, 21)
     x = dist.ppf(u)
@@ -39,6 +44,15 @@ def test_distributions_are_normalized_and_invertible(dist):
     assert draws.std() == pytest.approx(dist.sd, rel=0.01)
     assert dist.logpdf(dist.lower - 1.0) == -np.inf
     assert np.all(np.isfinite(dist.ppf([0.0, 1.0])) | ~np.isfinite([dist.lower, dist.upper]))
+
+
+def test_far_tail_truncation_is_accurate():
+    """Differences of CDF values near 1 would lose the precision: normal(0, 1) on [8, 10]."""
+    reference = stats.truncnorm(8, 10)
+    assert FAR_TAIL_NORMAL.ppf(0.9) == pytest.approx(reference.ppf(0.9), rel=1e-10)  # 8.2788
+    assert FAR_TAIL_NORMAL.logpdf(8.1) == pytest.approx(reference.logpdf(8.1), rel=1e-10)  # 1.289
+    log_reference = stats.truncnorm(np.log(3) / 0.1, np.log(4) / 0.1, scale=0.1)
+    assert FAR_TAIL_LOGNORMAL.ppf(0.5) == pytest.approx(np.exp(log_reference.ppf(0.5)), rel=1e-10)
 
 
 def test_moments_of_truncated_normal_match_scipy():
@@ -194,6 +208,27 @@ def test_sobol_indices_and_responses_use_the_prior_variances(example_dir):
     np.testing.assert_allclose(got.to_numpy(), emulator.B * np.sqrt(var)[None, :] / sigma[:, None], rtol=1e-6)
 
 
+def test_derivatives_stay_finite_near_zero_for_negative_powers(example_dir):
+    """A wide lognormal scale prior with power -1: the step must not reach 0 (0 ** -1 = inf)."""
+    from bayesian_pocketknife.sensitivity import _jacobian, observable_groups
+
+    from .test_sensitivity import _linear
+
+    _non_uniform(example_dir)
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][2].update(
+        prior={"distribution": "lognormal", "median": 1.0, "sigma": 2.0}, scales=[{"group": "curve", "power": -1}]))
+    data = load_dataset(load_config(example_dir / "config.yaml"))
+    lam = np.array([1e-3, 0.01, 1.0, 50.0])
+    points = np.column_stack([data.design[:4], lam])
+    emulator = _linear(data)
+    J = _jacobian(data, emulator, points)
+    assert np.isfinite(J).all()
+    # d(y / lam)/d lam = -y / lam^2 for the curve observables
+    curve = np.array([g == "curve" for g in observable_groups(data)])
+    y, _ = emulator.predict_marginal(data.design[:4])
+    np.testing.assert_allclose(J[:, curve, 2], -y[:, curve] / lam[:, None] ** 2, rtol=1e-6)
+
+
 # ----------------------------------------------------------------------------- closure weighting
 
 
@@ -229,6 +264,24 @@ def test_weighted_calibration_equals_replicated_mocks():
         replicated["quantities"]["a"]["mean_standardized_bias"])
     assert weighted["effective_mocks"] == pytest.approx(counts.sum() ** 2 / np.sum(counts**2))
     assert weighted["weighting"] is not None and replicated["weighting"] is None
+
+
+def test_a_design_drawn_from_the_prior_is_flagged(example_dir):
+    """The weights assume an evenly spread design: a Latin hypercube passes, prior draws do not."""
+    import dataclasses
+
+    data = load_dataset(load_config(_non_uniform(example_dir, scale=False)))
+    assert min(design_evenness(data).values()) > 1e-3  # the example's Latin hypercube
+    drawn = Prior.from_parameters(data.parameters).sample(np.random.default_rng(0), 200)
+    from_prior = dataclasses.replace(data, design=drawn, design_ids=tuple(f"p{i}" for i in range(200)))
+    p_values = design_evenness(from_prior)
+    assert p_values["theta_1"] < 1e-3
+    rng = np.random.default_rng(1)
+    mocks = _mocks(rng, 40, lambda r, n: r.uniform(size=n)).assign(prior_weight=rng.uniform(0.5, 2, 40))
+    flags = calibration_summary(mocks, ("a",), p_values)["flags"]
+    assert any("not spread evenly" in f and "theta_1" in f for f in flags)
+    unweighted = calibration_summary(mocks.drop(columns="prior_weight"), ("a",), p_values)
+    assert not any("not spread evenly" in f for f in unweighted["flags"])  # uniform priors: no assumption
 
 
 def test_weighted_ks_corrects_a_non_uniform_sample():
@@ -279,4 +332,5 @@ def test_run_and_closure_with_non_uniform_priors(example_dir, tmp_path):
     assert mocks["prior_weight"].std() > 0 and mocks["prior_weight"].mean() == pytest.approx(1)
     calibration = json.loads((closure.run_dir / "closure" / "calibration.json").read_text())
     assert calibration["effective_mocks"] < 8 and calibration["weighting"] is not None
-    assert "Prior weighting" in (closure.run_dir / "summary.md").read_text()
+    assert calibration["weighting"]["uneven_parameters"] == []
+    assert "spread evenly over the prior's range" in (closure.run_dir / "summary.md").read_text()

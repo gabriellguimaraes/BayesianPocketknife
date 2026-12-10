@@ -58,6 +58,8 @@ from .runner import (
 LEVELS = (0.5, 0.68, 0.9, 0.95)
 #: Family-wise significance of the uniformity tests (Bonferroni over parameters + joint).
 UNIFORMITY_ALPHA = 0.01
+#: KS p-value below which the design is taken to be unevenly spread (the prior weights assume it is even).
+DESIGN_EVENNESS_P_MIN = 1e-3
 DEFAULT_MOCKS = 100
 
 
@@ -257,6 +259,23 @@ def prior_weights(dataset: Dataset, truths: np.ndarray) -> np.ndarray:
     return w / w.mean()
 
 
+def design_evenness(dataset: Dataset) -> dict[str, float]:
+    """KS p-value, per emulated parameter, that the design points inside the prior are spread evenly
+    between their smallest and largest value.
+
+    The prior weights assume an evenly spread design (Latin hypercube or similar).  A design drawn
+    from a non-uniform prior fails this test; then the weights would count the prior twice.
+    """
+    inside = _inside_prior(dataset)
+    design = dataset.design[inside]
+    out = {}
+    for j, name in enumerate(dataset.emulated_names):
+        x = design[:, j]
+        span = x.max() - x.min()
+        out[name] = 1.0 if span <= 0 or len(x) < 3 else float(stats.kstest((x - x.min()) / span, "uniform").pvalue)
+    return out
+
+
 def _weights(mocks: pd.DataFrame) -> tuple[np.ndarray | None, float]:
     """The mock weights (None when all equal) and the effective number of mocks."""
     if "prior_weight" not in mocks or np.ptp(mocks["prior_weight"].to_numpy()) == 0:
@@ -274,8 +293,13 @@ def _weighted_ks(x: np.ndarray, w: np.ndarray, n_eff: float) -> float:
     return float(stats.kstwo.sf(statistic, max(1, round(n_eff))))
 
 
-def calibration_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -> dict[str, Any]:
-    """Coverage, uniformity tests and bias over the mocks (prior-weighted if ``prior_weight`` varies)."""
+def calibration_summary(
+    mocks: pd.DataFrame, parameter_names: tuple[str, ...], design_evenness_p: dict[str, float] | None = None
+) -> dict[str, Any]:
+    """Coverage, uniformity tests and bias over the mocks (prior-weighted if ``prior_weight`` varies).
+
+    ``design_evenness_p`` (from :func:`design_evenness`) is checked when the mocks are weighted.
+    """
     n = len(mocks)
     w, n_eff = _weights(mocks)
     n_band = n if w is None else max(1, round(n_eff))
@@ -323,10 +347,22 @@ def calibration_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -
     if w is not None and n_eff < n / 3:
         flags.append(f"the prior weights leave {n_eff:.0f} effective mocks of {n}: the design covers the prior's "
                      "bulk sparsely, so only gross miscalibration is detectable there")
+    uneven = []
+    if w is not None and design_evenness_p:
+        uneven = [name for name, p in design_evenness_p.items() if p < DESIGN_EVENNESS_P_MIN]
+        if uneven:
+            flags.append(
+                f"the design points of {', '.join(uneven)} are not spread evenly (KS p < {DESIGN_EVENNESS_P_MIN:g}); "
+                "the prior weights assume an evenly spread design (Latin hypercube or similar), so the weighted "
+                "calibration may be wrong (a design drawn from the prior itself would be counted twice)"
+            )
     weighting = None if w is None else {
         "method": "each mock weighted by the prior density of its emulated truth (truths are design points, not "
                   "prior draws); coverage, bias and rank tests are weighted, bands and tests use the effective "
                   "number of mocks",
+        "assumption": "the design points are spread evenly over the prior's range (Latin hypercube or similar)",
+        "design_evenness_p_values": design_evenness_p,
+        "uneven_parameters": uneven,
         "effective_mocks": n_eff,
         "max_weight": float(w.max()),
     }
@@ -449,7 +485,7 @@ def _execute(record: ClosureRecord) -> None:
         record.mocks.to_csv(run_dir / "closure" / "mocks.csv", index=False)
 
     with _stage(record, "calibration"):
-        record.calibration = calibration_summary(record.mocks, dataset.parameter_names)
+        record.calibration = calibration_summary(record.mocks, dataset.parameter_names, design_evenness(dataset))
         _write_json(run_dir / "closure" / "calibration.json", record.calibration)
         for flag in record.calibration["flags"]:
             warnings.warn(f"closure: {flag}", PocketknifeWarning, stacklevel=1)
@@ -565,7 +601,10 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     if cal.get("weighting"):
         lines += ["", f"Prior weighting: the priors of the emulated parameters are not uniform, so each mock is "
                   f"weighted by the prior density at its truth; {cal['effective_mocks']:.1f} effective mocks "
-                  f"(largest weight {cal['weighting']['max_weight']:.2f} x the mean)."]
+                  f"(largest weight {cal['weighting']['max_weight']:.2f} x the mean). This assumes the design "
+                  "points are spread evenly over the prior's range (Latin hypercube or similar)"
+                  + (f"; they are not for {', '.join(cal['weighting']['uneven_parameters'])}, see the flags."
+                     if cal["weighting"].get("uneven_parameters") else ".")]
     lines += ["", "## Calibration", ""]
     rows = []
     for name, info in cal["quantities"].items():

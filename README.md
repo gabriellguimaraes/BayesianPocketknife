@@ -605,6 +605,11 @@ Limits and advice:
   at its truth (`prior_weight` in `mocks.csv`), and coverage, bias and the rank tests are
   weighted. Bands and tests use the effective number of mocks, which is reported and flagged
   when below a third of the mocks. Uniform priors give equal weights.
+  - The weights assume the design is spread evenly over the prior's range, as a Latin
+    hypercube or similar space-filling design is. A design drawn from the prior itself
+    would be counted twice.
+  - The study checks this assumption for each emulated parameter (a Kolmogorov–Smirnov test
+    of evenness) and flags a clearly uneven design.
 - **Sampler flags.** Mocks whose sampler raised flags are counted and reported; stranded
   walkers make posteriors too wide. For sharply constrained problems, set
   `closure.inference: {initialization: optimized}`. DE moves make the mocks about 3× cheaper.

@@ -300,6 +300,14 @@ def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
                                                     "error": "sampler checks failed"}))
     with pytest.raises(ConfigError, match="failed in its 'inference' stage"):
         run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
+    # killed after its inference (e.g. out of memory in the sensitivity stage): usable, with a warning
+    (broken / "status.json").write_text(json.dumps({**status, "status": "running", "failed_stage": None}))
+    retried = run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
+    assert retried.status == "completed"
+    assert any("interrupted after its inference" in w["message"] for w in retried.warnings)
+    (broken / "inference" / "extrapolation.json").unlink()
+    with pytest.raises(ConfigError, match="inference stage did not finish"):
+        run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
     (broken / "status.json").write_text(json.dumps({**status, "status": "failed", "failed_stage": "sensitivity"}))
     (broken / "inference" / "posterior_samples.csv").unlink()
     with pytest.raises(ConfigError, match="no inference/posterior_samples.csv"):

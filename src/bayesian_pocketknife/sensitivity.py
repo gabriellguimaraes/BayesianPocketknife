@@ -50,7 +50,7 @@ import pandas as pd
 
 from .config import Config, SensitivityConfig, load_config
 from .data import Dataset, load_dataset
-from .errors import ConfigError
+from .errors import ConfigError, PocketknifeWarning
 
 logger = logging.getLogger("bayesian_pocketknife")
 
@@ -306,12 +306,20 @@ def _jacobian(dataset: Dataset, emulator, theta: np.ndarray) -> np.ndarray:
     upper = np.array([p.upper for p in dataset.parameters])
     n, D = theta.shape
     width = upper - lower
-    h = FD_STEP * np.where(np.isfinite(width), width, np.sqrt(12.0) * _prior_sd(dataset))
+    h = np.broadcast_to(FD_STEP * np.where(np.isfinite(width), width, np.sqrt(12.0) * _prior_sd(dataset)), (n, D))
+    # Lognormal priors reaching down to 0: step in proportion to the value (a fixed step in ln theta,
+    # sized like the uniform case: FD_STEP x sqrt(12) x sigma), and never to 0 or below, where
+    # value ** (negative power) is infinite.
+    open_at_zero = np.array([p.prior.positive and p.lower <= 0 for p in dataset.parameters])
+    log_step = np.array([FD_STEP * np.sqrt(12.0) * p.prior.params["sigma"] if open else 0.0
+                         for p, open in zip(dataset.parameters, open_at_zero)])
+    h = np.where(open_at_zero[None, :], log_step[None, :] * theta, h)
+    floor = np.where(open_at_zero[None, :], 0.5 * theta, lower[None, :])
     plus = np.repeat(theta[:, None, :], D, axis=1)
     minus = plus.copy()
     idx = np.arange(D)
     plus[:, idx, idx] = np.minimum(theta + h, upper)
-    minus[:, idx, idx] = np.maximum(theta - h, lower)
+    minus[:, idx, idx] = np.maximum(theta - h, floor)
     step = plus[:, idx, idx] - minus[:, idx, idx]  # (n, D)
     f_plus, _ = _model_mean(dataset, emulator, plus.reshape(-1, D))
     f_minus, _ = _model_mean(dataset, emulator, minus.reshape(-1, D))
@@ -877,10 +885,16 @@ def _check_source_run(run_dir: Path) -> None:
             f"{run_dir} failed in its {stage!r} stage ({status.get('error') or 'see its status.json'}); "
             "its posterior samples are not valid for a sensitivity analysis"
         )
-    if state not in ("completed", "failed"):
-        raise ConfigError(f"{run_dir} has not completed (status {state!r} in status.json)")
     if not (run_dir / "inference" / "posterior_samples.csv").is_file():
         raise ConfigError(f"{run_dir} has no inference/posterior_samples.csv")
+    if state not in ("completed", "failed"):
+        # Killed (out of memory, a batch time limit) before status.json was finalized.  The inference
+        # stage writes extrapolation.json last, after its sampler checks passed: then the posterior is valid.
+        if not (run_dir / "inference" / "extrapolation.json").is_file():
+            raise ConfigError(f"{run_dir} has not completed (status {state!r} in status.json) and its inference "
+                              "stage did not finish")
+        warnings.warn(f"{run_dir} was interrupted after its inference (status {state!r} in status.json); "
+                      "using its posterior, which passed the sampler checks", PocketknifeWarning, stacklevel=3)
     if not (run_dir / "emulator").is_dir():
         raise ConfigError(f"{run_dir} has no emulator/ directory")
 
