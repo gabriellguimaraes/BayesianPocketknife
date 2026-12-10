@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ._yaml import load_yaml
 from .errors import InputError, PocketknifeWarning
+from .priors import Distribution
 
 if TYPE_CHECKING:
     from .config import Config
@@ -71,7 +72,10 @@ class ScaleTerm:
 
 @dataclass(frozen=True)
 class Parameter:
-    """A model parameter with an independent uniform prior on [lower, upper].
+    """A model parameter with an independent prior (``prior``), whose support is [lower, upper].
+
+    The prior defaults to uniform on [lower, upper].  ``lower``/``upper`` may be infinite for
+    a scale parameter with an untruncated normal or lognormal prior.
 
     An *emulated* parameter is an input of the simulator (a column of the design).  A *scale*
     parameter (non-empty ``scales``) is not emulated: it multiplies selected observables of the
@@ -84,6 +88,13 @@ class Parameter:
     lower: float
     upper: float
     scales: tuple[ScaleTerm, ...] = ()
+    prior: Distribution | None = None
+
+    def __post_init__(self) -> None:
+        if self.prior is None:
+            object.__setattr__(self, "prior", Distribution.uniform(self.lower, self.upper))
+        elif (self.prior.lower, self.prior.upper) != (self.lower, self.upper):
+            raise ValueError(f"parameter {self.name!r}: lower/upper must equal the prior's support")
 
     @property
     def width(self) -> float:
@@ -264,10 +275,29 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class _PriorSpec(_Strict):
+class _UniformSpec(_Strict):
     distribution: Literal["uniform"]
     minimum: float
     maximum: float
+
+
+class _NormalSpec(_Strict):
+    distribution: Literal["normal"]
+    mean: float
+    sd: float
+    minimum: float | None = None
+    maximum: float | None = None
+
+
+class _LognormalSpec(_Strict):
+    distribution: Literal["lognormal"]
+    median: float
+    sigma: float
+    minimum: float | None = None
+    maximum: float | None = None
+
+
+_PriorSpec = Annotated[_UniformSpec | _NormalSpec | _LognormalSpec, Field(discriminator="distribution")]
 
 
 class _ScaleSpec(_Strict):
@@ -435,7 +465,7 @@ def _warn(message: str) -> None:
 
 
 def load_parameters(path: Path) -> tuple[Parameter, ...]:
-    """Read ``parameters.yaml``: names, labels, units and uniform prior bounds."""
+    """Read ``parameters.yaml``: names, labels, units, priors and scale terms."""
     spec = _validate_yaml_file(Path(path), _ParameterFile, "parameters")
     names = [p.name for p in spec.parameters]
     _require_unique(names, path, "parameter name(s)")
@@ -444,16 +474,11 @@ def load_parameters(path: Path) -> tuple[Parameter, ...]:
         raise InputError(f"{path}: reserved parameter name(s) {_preview(reserved)}")
     parameters = []
     for p in spec.parameters:
-        lo, hi = p.prior.minimum, p.prior.maximum
-        if not (np.isfinite(lo) and np.isfinite(hi)):
-            raise InputError(f"{path}: parameter {p.name!r}: prior bounds must be finite")
-        if not lo < hi:
-            raise InputError(
-                f"{path}: parameter {p.name!r}: prior minimum ({lo}) must be below maximum ({hi})"
-            )
+        prior = _parse_prior(p.prior, p.name, is_scale=p.scales is not None, path=path)
+        lo, hi = prior.lower, prior.upper
         scales = ()
         if p.scales is not None:
-            if lo <= 0:
+            if not prior.positive:
                 raise InputError(
                     f"{path}: scale parameter {p.name!r}: the prior must be positive (minimum {lo} <= 0), "
                     "because it multiplies observables as value ** power"
@@ -467,11 +492,42 @@ def load_parameters(path: Path) -> tuple[Parameter, ...]:
                 for t in p.scales
             )
         parameters.append(
-            Parameter(name=p.name, label=p.label or p.name, unit=p.unit or "", lower=lo, upper=hi, scales=scales)
+            Parameter(name=p.name, label=p.label or p.name, unit=p.unit or "", lower=lo, upper=hi, scales=scales,
+                      prior=prior)
         )
     if all(p.is_scale for p in parameters):
         raise InputError(f"{path}: at least one parameter must be emulated (have no 'scales' entry)")
     return tuple(parameters)
+
+
+def _parse_prior(spec, name: str, is_scale: bool, path: Path) -> Distribution:
+    """The prior of one parameter; emulated parameters need a finite minimum and maximum."""
+    where = f"{path}: parameter {name!r}"
+    for key in ("minimum", "maximum", "mean", "sd", "median", "sigma"):
+        value = getattr(spec, key, None)
+        if value is not None and not np.isfinite(value):
+            raise InputError(f"{where}: prior {key} must be finite")
+    if spec.distribution != "uniform" and not is_scale and (spec.minimum is None or spec.maximum is None):
+        raise InputError(
+            f"{where}: a {spec.distribution} prior of an emulated parameter needs 'minimum' and 'maximum' "
+            "(it is truncated to them), so the emulator is never used far outside its design"
+        )
+    lower = -np.inf if spec.minimum is None else float(spec.minimum)
+    upper = np.inf if spec.maximum is None else float(spec.maximum)
+    if spec.distribution == "lognormal" and spec.minimum is None:
+        lower = 0.0
+    if not lower < upper:
+        raise InputError(f"{where}: prior minimum ({lower}) must be below maximum ({upper})")
+    if spec.distribution == "uniform":
+        return Distribution.uniform(lower, upper)
+    if spec.distribution == "normal":
+        params = {"mean": float(spec.mean), "sd": float(spec.sd)}
+    else:
+        params = {"median": float(spec.median), "sigma": float(spec.sigma)}
+    try:
+        return Distribution(spec.distribution, params, lower, upper)
+    except ValueError as error:
+        raise InputError(f"{where}: {error}") from None
 
 
 def resolve_scale_powers(

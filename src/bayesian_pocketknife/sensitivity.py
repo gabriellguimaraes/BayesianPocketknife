@@ -4,7 +4,11 @@ the parameters.
 **Sobol indices** (variance-based global sensitivity, computed with SALib):
 
 - The inputs are all parameters, emulated and scale, drawn from their priors.  The emulated
-  parameters are clipped to the emulator's training bounds, so the emulator never extrapolates.
+  parameters are restricted to the emulator's training bounds (the prior truncated there), so
+  the emulator never extrapolates.
+- SALib samples the prior-quantile cube u_j = F_j(theta_j), mapped to the parameters by the
+  inverse prior CDFs.  Sobol indices are unchanged by such per-parameter monotone maps, so this
+  gives the indices under the (non-uniform) priors themselves.
 - The model is the emulator mean times the scale factors.
 - For every observable and every retained principal component, the first-order index S1 is
   the variance share of a parameter alone, and the total index ST includes its interactions.
@@ -22,7 +26,7 @@ the parameters.
   of the model mean and C(theta) = C_meas + F C_emu F the likelihood covariance, the information
   of a set S of observables is I_S = mean over points of J_S^T C_SS^-1 J_S.  The points are
   posterior draws (after inference) or prior draws (before any data).
-- The approximate posterior covariance is (I_S + P)^-1, with P the prior precision (uniform:
+- The approximate posterior covariance is (I_S + P)^-1, with P = diag(1 / prior variance) (uniform:
   12 / width^2).  It ignores the parameter dependence of C and is accurate when the posterior is
   close to Gaussian.
 - *exact*: the MCMC rerun with each observable group left out (needs a posterior).
@@ -81,7 +85,11 @@ def scale_factors(dataset: Dataset, theta: np.ndarray) -> np.ndarray:
 
 
 def sobol_bounds(dataset: Dataset, emulator) -> pd.DataFrame:
-    """Ranges sampled for the Sobol analysis: the prior, clipped to the training bounds."""
+    """Ranges sampled for the Sobol analysis: the prior, truncated to the training bounds.
+
+    ``unit_lower``/``unit_upper`` are the same range in prior-quantile units (what SALib samples);
+    ``clipped_fraction`` is the prior probability removed.
+    """
     lower, upper = emulator.training_bounds
     rows, k = [], 0
     for parameter in dataset.parameters:
@@ -89,10 +97,17 @@ def sobol_bounds(dataset: Dataset, emulator) -> pd.DataFrame:
         if not parameter.is_scale:
             lo, hi = max(lo, float(lower[k])), min(hi, float(upper[k]))
             k += 1
+        u_lo, u_hi = float(parameter.prior.cdf(lo)), float(parameter.prior.cdf(hi))
         rows.append({"parameter": parameter.name, "kind": "scale" if parameter.is_scale else "emulated",
+                     "prior": parameter.prior.describe(),
                      "prior_lower": parameter.lower, "prior_upper": parameter.upper, "lower": lo, "upper": hi,
-                     "clipped_fraction": 1 - (hi - lo) / (parameter.upper - parameter.lower)})
+                     "unit_lower": u_lo, "unit_upper": u_hi, "clipped_fraction": 1 - (u_hi - u_lo)})
     return pd.DataFrame(rows)
+
+
+def _from_unit(dataset: Dataset, unit: np.ndarray) -> np.ndarray:
+    """Parameter points from prior-quantile points (columns in parameters.yaml order)."""
+    return np.column_stack([p.prior.ppf(unit[:, j]) for j, p in enumerate(dataset.parameters)])
 
 
 def _model_mean(dataset: Dataset, emulator, theta: np.ndarray, batch: int = 20000):
@@ -112,7 +127,7 @@ def _model_mean(dataset: Dataset, emulator, theta: np.ndarray, batch: int = 2000
 
 def _salib_problem(bounds: pd.DataFrame) -> dict[str, Any]:
     return {"num_vars": len(bounds), "names": bounds["parameter"].tolist(),
-            "bounds": bounds[["lower", "upper"]].to_numpy().tolist()}
+            "bounds": bounds[["unit_lower", "unit_upper"]].to_numpy().tolist()}
 
 
 def _analyze(problem, Y: np.ndarray, second_order: bool, resamples: int, seed: int) -> dict[str, np.ndarray]:
@@ -181,8 +196,8 @@ def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed
     problem = _salib_problem(bounds)
     names = problem["names"]
     seeds = np.random.SeedSequence(seed).generate_state(4)
-    X = sobol_sample.sample(problem, settings.samples, calc_second_order=settings.second_order,
-                            seed=int(seeds[0]))
+    X = _from_unit(dataset, sobol_sample.sample(problem, settings.samples, calc_second_order=settings.second_order,
+                                                seed=int(seeds[0])))
     mean, var = _model_mean(dataset, emulator, X)
     components, _ = emulator.predict_components(X[:, dataset.emulated_index])
     sigma = np.sqrt(np.diag(dataset.measurement_cov))
@@ -247,7 +262,8 @@ def _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma,
     """Recompute the indices on joint GP function draws; 2.5-97.5% bands over the draws."""
     from SALib.sample import sobol as sobol_sample
 
-    X = sobol_sample.sample(problem, settings.draw_samples, calc_second_order=False, seed=int(seeds[0]))
+    X = _from_unit(dataset, sobol_sample.sample(problem, settings.draw_samples, calc_second_order=False,
+                                                seed=int(seeds[0])))
     rng = np.random.default_rng(int(seeds[1]))
     draws = emulator.sample_component_functions(X[:, dataset.emulated_index], settings.emulator_draws, rng)
     factors = scale_factors(dataset, X)
@@ -281,7 +297,7 @@ def _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma,
 
 
 def _prior_sd(dataset: Dataset) -> np.ndarray:
-    return np.array([(p.upper - p.lower) / np.sqrt(12.0) for p in dataset.parameters])
+    return np.array([p.prior.sd for p in dataset.parameters])
 
 
 def _jacobian(dataset: Dataset, emulator, theta: np.ndarray) -> np.ndarray:
@@ -289,7 +305,8 @@ def _jacobian(dataset: Dataset, emulator, theta: np.ndarray) -> np.ndarray:
     lower = np.array([p.lower for p in dataset.parameters])
     upper = np.array([p.upper for p in dataset.parameters])
     n, D = theta.shape
-    h = FD_STEP * (upper - lower)
+    width = upper - lower
+    h = FD_STEP * np.where(np.isfinite(width), width, np.sqrt(12.0) * _prior_sd(dataset))
     plus = np.repeat(theta[:, None, :], D, axis=1)
     minus = plus.copy()
     idx = np.arange(D)
@@ -396,7 +413,8 @@ def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.nd
     """
     from .config import OptimizationSettings
     from .inference import OptimizedStart, run_emcee
-    from .likelihood import Problem, UniformPrior
+    from .likelihood import Problem
+    from .priors import Prior
 
     settings = config.inference.settings
     start = OptimizedStart(**(settings.optimization or OptimizationSettings()).model_dump())
@@ -413,7 +431,7 @@ def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.nd
         if rest.size == 0:
             continue
         problem = Problem(
-            UniformPrior.from_parameters(dataset.parameters),
+            Prior.from_parameters(dataset.parameters),
             ObservableSubset(emulator, rest),
             dataset.measurement[rest],
             np.asarray(dataset.measurement_cov)[np.ix_(rest, rest)],
@@ -493,8 +511,8 @@ def analyse(
         points = samples[rng.choice(len(samples), size=min(settings.constraint_points, len(samples)), replace=False)]
     else:
         b = sobol.bounds
-        points = rng.uniform(b["lower"].to_numpy(), b["upper"].to_numpy(),
-                             size=(settings.constraint_points, len(b)))
+        points = _from_unit(dataset, rng.uniform(b["unit_lower"].to_numpy(), b["unit_upper"].to_numpy(),
+                                                 size=(settings.constraint_points, len(b))))
     tables = []
     J = _jacobian(dataset, emulator, points)
     responses = response_profiles(dataset, J)
@@ -554,7 +572,7 @@ def plot_sobol(result: SensitivityResult, path: Path) -> str:
     return _save(fig, path)
 
 
-def plot_constraints(result: SensitivityResult, path: Path) -> str:
+def plot_constraints(result: SensitivityResult, path: Path) -> str | None:
     """Two heatmaps per method: sd with the group alone / prior sd, and sd without it / sd with all."""
     import matplotlib
 
@@ -566,6 +584,8 @@ def plot_constraints(result: SensitivityResult, path: Path) -> str:
     table = result.constraints[result.constraints["kind"] == "group"]
     method = "linearized" if "linearized" in set(table["method"]) else "mcmc"
     table = table[table["method"] == method]
+    if table.empty:  # e.g. exact constraints only, with a single observable group (nothing to leave out)
+        return None
     groups = list(dict.fromkeys(table["unit"]))
     params = list(dict.fromkeys(table["parameter"]))
     only = table[table["subset"] == "only"]
@@ -841,6 +861,30 @@ def summary_lines(result: SensitivityResult, figure_dir: str = "figures") -> lis
 # --------------------------------------------------------------------------- standalone command
 
 
+#: Stages after inference: a run that failed in one of them still has a valid posterior.
+_POST_INFERENCE_STAGES = ("predictive", "sensitivity", "report")
+
+
+def _check_source_run(run_dir: Path) -> None:
+    """Refuse a run whose posterior is missing or invalid (status.json and the inference outputs)."""
+    import json
+
+    status_path = run_dir / "status.json"
+    status = json.loads(status_path.read_text()) if status_path.is_file() else {}
+    state, stage = status.get("status"), status.get("failed_stage")
+    if state == "failed" and stage not in _POST_INFERENCE_STAGES:
+        raise ConfigError(
+            f"{run_dir} failed in its {stage!r} stage ({status.get('error') or 'see its status.json'}); "
+            "its posterior samples are not valid for a sensitivity analysis"
+        )
+    if state not in ("completed", "failed"):
+        raise ConfigError(f"{run_dir} has not completed (status {state!r} in status.json)")
+    if not (run_dir / "inference" / "posterior_samples.csv").is_file():
+        raise ConfigError(f"{run_dir} has no inference/posterior_samples.csv")
+    if not (run_dir / "emulator").is_dir():
+        raise ConfigError(f"{run_dir} has no emulator/ directory")
+
+
 def _sensitivity_record_class():
     from .runner import RunRecord
 
@@ -883,6 +927,7 @@ def run_sensitivity(
             resolved = run_dir / "config" / "resolved.yaml"
             if not resolved.is_file():
                 raise ConfigError(f"{run_dir} is not a run directory (no config/resolved.yaml)")
+            _check_source_run(run_dir)
             config = load_config(resolved, output_root)
             table = pd.read_csv(run_dir / "inference" / "posterior_samples.csv")
             dataset = load_dataset(config)
@@ -890,7 +935,7 @@ def run_sensitivity(
         else:
             config = load_config(config, output_root)
             dataset = load_dataset(config)
-        summary = preflight(config, dataset)
+        summary = preflight(config, dataset, cross_validation=False)
     out_dir = create_run_directory(config.output_root / f"{config.run.name}-sensitivity")
     handler = logging.FileHandler(out_dir / "run.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))

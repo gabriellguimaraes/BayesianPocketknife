@@ -4,7 +4,7 @@ A small, configurable toolkit for emulator-based Bayesian inference.
 
 You give it four things:
 - simulation tables: simulator outputs at a set of design points;
-- parameter priors;
+- parameter priors: uniform, normal or lognormal, optionally truncated;
 - measurements;
 - a YAML configuration.
 
@@ -107,7 +107,7 @@ All paths are resolved relative to the configuration file.
 
 | File | Content |
 | --- | --- |
-| `parameters.yaml` | `schema_version: 1`; a list of parameters with `name`, `label`, `unit`, `prior: {distribution: uniform, minimum, maximum}`, and, for [scale parameters](#scale-parameters) only, `scales` |
+| `parameters.yaml` | `schema_version: 1`; a list of parameters with `name`, `label`, `unit`, `prior` (see [Priors](#priors)), and, for [scale parameters](#scale-parameters) only, `scales` |
 | `design.csv` | `design_id` plus exactly one column per emulated parameter (every parameter without `scales`) |
 | `observables.csv` | `observable_id,label,unit`, optional `group`; extra columns are kept as metadata |
 | `simulations.csv` | Long form: `design_id,observable_id,value`, plus `standard_error` when training noise is modelled. Every design × observable pair is required; no other columns |
@@ -119,10 +119,32 @@ All paths are resolved relative to the configuration file.
 Tables are joined by identifier, so their row order does not matter. Parameters follow the
 order of `parameters.yaml` and observables the order of `observables.csv`.
 
+### Priors
+
+Each parameter has an independent prior:
+
+```yaml
+    prior: {distribution: uniform, minimum: 0, maximum: 1}
+    prior: {distribution: normal, mean: 0.4, sd: 0.15, minimum: 0, maximum: 1}
+    prior: {distribution: lognormal, median: 1.0, sigma: 0.05}   # sigma: sd of ln(value)
+```
+
+- **Truncation.** `minimum` and `maximum` truncate a normal or lognormal prior, which is
+  renormalized. A lognormal prior is always positive.
+- **Emulated parameters** need both bounds, whatever the distribution, so the emulator is
+  never asked for values far outside a finite range. Ideally the design covers that range.
+- **Scale parameters** may be left unbounded, but their prior must be positive: a lognormal
+  prior, or a uniform or normal one with `minimum > 0`. A lognormal prior suits a
+  normalization known to a few percent.
+- **Where the prior shape enters.** The prior density goes into the posterior. Prior draws
+  (walker starts, Sobol sampling, scale-parameter truths of closure mocks) follow the prior's
+  shape, through its inverse cumulative distribution function.
+
 The loader rejects:
 - duplicate or unknown identifiers;
 - missing or non-finite values;
-- invalid prior bounds;
+- invalid priors (for example a normal prior on an emulated parameter without `minimum` and
+  `maximum`);
 - incomplete tables;
 - constant observables or parameters;
 - repeated design points (combine replicated runs into one value and its standard error);
@@ -189,6 +211,7 @@ inference:
     #   starts: 16            #   best candidates refined by L-BFGS-B
     #   window: 20.0          #   nats below the best optimum
     #   initial_scale: 0.02   #   initial ball sd, as a fraction of each prior width
+    #                         #   (in prior-quantile units for non-uniform priors)
     on_diagnostic_flags: warn # or: fail
     moves:                    # proposal mixture (see "Proposal moves"); default: stretch only
       - {type: stretch, weight: 1.0}   # types: stretch, de
@@ -286,7 +309,7 @@ list of `observables`, and gives their `power` (default 1):
   - name: norm
     label: Overall normalization
     unit: ""
-    prior: {distribution: uniform, minimum: 0.8, maximum: 1.2}
+    prior: {distribution: lognormal, median: 1.0, sigma: 0.05}   # or uniform, normal
     scales:
       - group: multiplicity          # every observable in this group: norm ** 1
       - observables: [ratio_a]       # explicit ids: norm ** 2
@@ -303,7 +326,7 @@ How it works:
 - **What is not scaled.** The measurement covariance stays unchanged. Design-coverage and
   extrapolation diagnostics consider only the emulated parameters.
 - **Constraints.**
-  - The prior must be positive.
+  - The prior must be positive: lognormal, or uniform or normal with `minimum > 0`.
   - Each observable gets at most one power per scale parameter.
   - Several scale parameters may act on the same observable; their factors multiply.
 
@@ -462,8 +485,9 @@ Three questions, answered at the end of every `bpk run` (`sensitivity.enabled`) 
 - **How they're computed.** [SALib](https://salib.readthedocs.io) samples the parameters
   (Sobol' sequences) and computes the indices with bootstrap confidence intervals.
   - The model is the emulator mean times the scale factors.
-  - Emulated parameters are sampled over the prior, clipped to the emulator's training
-    bounds; the clipping is reported.
+  - Parameters are drawn from their priors. Emulated parameters are restricted to the
+    emulator's training bounds (the prior truncated there); the prior probability removed
+    is reported.
 - **What's reported:**
   - indices for each observable and each principal component;
   - for each observable group and for `all`: the observables' indices, weighted by their
@@ -526,6 +550,13 @@ run writes to its `sensitivity/` directory:
 
 Observables without a `group` in `observables.csv` count as their own group.
 
+- **In `bpk run` the stage is best effort.** If it fails, the run still completes with a
+  warning, and `bpk sensitivity --run` can retry it.
+- **`--run` checks the run first.** It refuses a run that failed before its posterior was
+  valid, for example on sampler checks, or that lacks posterior samples.
+- **Only use `--run` on run directories you trust.** It loads the run's emulator with joblib
+  (pickle), which can execute code.
+
 ## Closure studies
 
 A single closure test (one truth, one noise draw) says little about whether the posteriors
@@ -569,6 +600,11 @@ Limits and advice:
 - **Where it checks calibration.** The truths are design points, not prior draws, so
   calibration is checked where the design has support. With about 100 mocks, only clear
   miscalibration is detectable.
+- **Non-uniform priors.** Calibration is defined for truths drawn from the prior, while the
+  design fills the prior box roughly uniformly. So each mock is weighted by the prior density
+  at its truth (`prior_weight` in `mocks.csv`), and coverage, bias and the rank tests are
+  weighted. Bands and tests use the effective number of mocks, which is reported and flagged
+  when below a third of the mocks. Uniform priors give equal weights.
 - **Sampler flags.** Mocks whose sampler raised flags are counted and reported; stranded
   walkers make posteriors too wide. For sharply constrained problems, set
   `closure.inference: {initialization: optimized}`. DE moves make the mocks about 3× cheaper.
@@ -613,7 +649,8 @@ diag(F) C_emulator(θ_e) diag(F). Without scale parameters, F = 1.
     r = d − F ∘ mean(θ_e),   C = C_measurement + diag(F) C_emulator(θ_e) diag(F)
 
 It is evaluated with a Cholesky factorization: no explicit inverse is formed, and the
-log-determinant is kept. Priors are independent uniform distributions.
+log-determinant is kept. Priors are independent: uniform, or normal or lognormal, optionally
+truncated (and renormalized).
 
 **Posterior predictive.** For posterior draws θ_s, three levels are reported:
 
@@ -672,7 +709,7 @@ emulator = bpk.PCAGPEmulator(settings, seed=3).fit(
 prediction = emulator.predict([[0.3, 1.0]])        # .mean (1, m), .cov (1, m, m), .semantics
 emulator.save("my_emulator")                        # bpk.PCAGPEmulator.load("my_emulator")
 
-problem = bpk.Problem(bpk.UniformPrior.from_parameters(data.parameters), emulator,
+problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
                       data.measurement, data.measurement_cov)
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5,
                        initialization="optimized", moves=[("de", 1.0)])  # moves default: stretch
@@ -707,7 +744,8 @@ The suite checks:
 
 ## Limitations
 
-- **Priors.** Only independent uniform priors are supported, scale parameters included.
+- **Priors.** Priors are independent: uniform, normal or lognormal. Correlated priors are
+  not supported.
 - **Training noise.** It is treated as known, and replicated design points are not supported.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
   is no model-discrepancy term.

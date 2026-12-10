@@ -34,7 +34,8 @@ from .data import Dataset, load_dataset
 from .emulator import PCAGPEmulator, output_scale_for
 from .errors import ConfigError, PocketknifeWarning, SamplerCheckError
 from .inference import EmceeResult, OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
-from .likelihood import Problem, UniformPrior
+from .likelihood import Problem
+from .priors import Prior
 from .predictive import PosteriorPredictive, posterior_predictive
 from .validation import (
     ValidationResult,
@@ -74,12 +75,16 @@ def derive_seeds(run_seed: int) -> dict[str, int]:
     }
 
 
-def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
-    """Cross-check configuration and data before any fitting."""
+def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -> dict[str, Any]:
+    """Cross-check configuration and data before any fitting.
+
+    ``cross_validation=False`` skips the cross-validation feasibility check (for commands that do
+    not cross-validate, such as ``bpk sensitivity --run``).
+    """
     settings = config.emulator.settings
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
-    cv_folds = config.validation.cross_validation_folds
+    cv_folds = config.validation.cross_validation_folds if cross_validation else None
     try:
         check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.pca_components)
     except ConfigError as error:
@@ -316,6 +321,10 @@ def _archive_inputs(record: RunRecord) -> None:
             "bytes": path.stat().st_size,
         }
     resolved["run"]["output_root"] = str(config.output_root)
+    if record.preflight and "cross_validation_folds" in record.preflight:
+        # The effective value: null when the default check was skipped as infeasible, so that rerunning
+        # resolved.yaml (where every value counts as set) skips it again instead of failing.
+        resolved["validation"]["cross_validation_folds"] = record.preflight["cross_validation_folds"]
     if config.path is not None:
         shutil.copy2(config.path, run_dir / "config" / "original.yaml")
         config_info = {"original_path": str(config.path), "sha256": _sha256(config.path)}
@@ -465,7 +474,7 @@ def _execute(record: RunRecord, progress: bool) -> None:
     with _stage(record, "inference"):
         emcee_settings = config.inference.settings
         record.problem = Problem(
-            UniformPrior.from_parameters(dataset.parameters),
+            Prior.from_parameters(dataset.parameters),
             record.emulator,
             dataset.measurement,
             dataset.measurement_cov,
@@ -531,10 +540,18 @@ def _execute(record: RunRecord, progress: bool) -> None:
             from .sensitivity import analyse
             from .sensitivity import make_figures as sensitivity_figures
 
-            record.sensitivity = analyse(config, dataset, record.emulator, seeds["sensitivity"],
-                                         record.inference.flat_samples())
-            record.sensitivity.save(run_dir / "sensitivity")
-            sensitivity_figures(record.sensitivity, run_dir / "figures")
+            try:
+                record.sensitivity = analyse(config, dataset, record.emulator, seeds["sensitivity"],
+                                             record.inference.flat_samples())
+                record.sensitivity.save(run_dir / "sensitivity")
+                sensitivity_figures(record.sensitivity, run_dir / "figures")
+            except Exception as error:  # best effort: a failure here must not void a valid posterior
+                logger.exception("sensitivity analysis failed")
+                record.sensitivity = None
+                warnings.warn(
+                    f"sensitivity analysis failed ({type(error).__name__}: {error}); the posterior and the other "
+                    f"outputs are unaffected. Retry with `bpk sensitivity --run {run_dir}`",
+                    PocketknifeWarning, stacklevel=1)
 
     with _stage(record, "report"):
         from .report import make_figures, write_summary

@@ -1,0 +1,282 @@
+"""Non-uniform priors: normal and lognormal, optionally truncated."""
+
+from __future__ import annotations
+
+import json
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import integrate, stats
+
+from bayesian_pocketknife.closure import _weighted_ks, calibration_summary, prior_weights
+from bayesian_pocketknife.config import load_config
+from bayesian_pocketknife.data import load_dataset
+from bayesian_pocketknife.emulator import Prediction
+from bayesian_pocketknife.inference import optimized_start, run_emcee
+from bayesian_pocketknife.likelihood import Problem
+from bayesian_pocketknife.priors import Distribution, Prior, UniformPrior
+
+from .conftest import edit_yaml
+
+TRUNCATED_NORMAL = Distribution("normal", {"mean": 0.3, "sd": 0.2}, 0.0, 1.0)
+LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.1}, 0.0, np.inf)
+TRUNCATED_LOGNORMAL = Distribution("lognormal", {"median": 0.8, "sigma": 0.5}, 0.5, 2.0)
+
+
+@pytest.mark.parametrize("dist", [TRUNCATED_NORMAL, LOGNORMAL, TRUNCATED_LOGNORMAL,
+                                  Distribution("normal", {"mean": -1.0, "sd": 2.0}), Distribution.uniform(-1, 3)])
+def test_distributions_are_normalized_and_invertible(dist):
+    lo, hi = (max(dist.lower, dist.mean - 12 * dist.sd), min(dist.upper, dist.mean + 12 * dist.sd))
+    assert integrate.quad(lambda x: np.exp(dist.logpdf(x)), lo, hi, points=[dist.mean])[0] == pytest.approx(1, abs=1e-6)
+    u = np.linspace(0.01, 0.99, 21)
+    x = dist.ppf(u)
+    assert np.all((x >= dist.lower) & (x <= dist.upper)) and np.all(np.diff(x) > 0)
+    np.testing.assert_allclose(dist.cdf(x), u, atol=1e-10)
+    draws = dist.sample(np.random.default_rng(0), 200_000)
+    assert draws.mean() == pytest.approx(dist.mean, abs=5 * dist.sd / np.sqrt(len(draws)))
+    assert draws.std() == pytest.approx(dist.sd, rel=0.01)
+    assert dist.logpdf(dist.lower - 1.0) == -np.inf
+    assert np.all(np.isfinite(dist.ppf([0.0, 1.0])) | ~np.isfinite([dist.lower, dist.upper]))
+
+
+def test_moments_of_truncated_normal_match_scipy():
+    a, b = (0.0 - 0.3) / 0.2, (1.0 - 0.3) / 0.2
+    mean, var = stats.truncnorm(a, b, 0.3, 0.2).stats("mv")
+    assert TRUNCATED_NORMAL.mean == pytest.approx(float(mean)) and TRUNCATED_NORMAL.sd == pytest.approx(np.sqrt(var))
+    assert Distribution.uniform(0, 2).sd == pytest.approx(2 / np.sqrt(12))
+    assert LOGNORMAL.sd == pytest.approx(float(stats.lognorm(0.1).std()))
+
+
+def test_uniform_prior_transform_is_the_affine_map():
+    """Uniform priors keep the exact lower + u * width arithmetic (old results reproduce bit for bit)."""
+    lower, upper = np.array([0.0, -1.0]), np.array([2.0, 3.0])
+    prior = UniformPrior(["a", "b"], lower, upper)
+    u = np.random.default_rng(0).uniform(size=(100, 2))
+    assert np.array_equal(prior.prior_transform(u), lower + u * (upper - lower))
+    assert np.array_equal(prior.sample(np.random.default_rng(1), 50),
+                          np.random.default_rng(1).uniform(lower, upper, size=(50, 2)))
+
+
+def test_prior_log_prob_is_the_sum_of_the_marginals():
+    prior = Prior(["a", "b", "c"], [TRUNCATED_NORMAL, LOGNORMAL, Distribution.uniform(0, 2)])
+    theta = prior.sample(np.random.default_rng(2), 30)
+    expected = TRUNCATED_NORMAL.logpdf(theta[:, 0]) + LOGNORMAL.logpdf(theta[:, 1]) - np.log(2)
+    np.testing.assert_allclose(prior.log_prob(theta), expected)
+    np.testing.assert_allclose(prior.prior_transform(prior.to_unit(theta)), theta, rtol=1e-9)
+    assert prior.log_prob([[1.5, 1.0, 1.0]])[0] == -np.inf  # outside the truncation
+    assert prior.describe()["a"] == "normal(mean 0.3, sd 0.2) truncated to [0, 1]"
+    assert prior.describe()["b"] == "lognormal(median 1, sigma 0.1)"
+
+
+@pytest.mark.parametrize("kwargs, message", [
+    ({"kind": "normal", "params": {"mean": 0, "sd": -1}}, "sd > 0"),
+    ({"kind": "lognormal", "params": {"median": 1, "sigma": 0.1}, "lower": -1.0}, "positive values"),
+    ({"kind": "uniform", "params": {}, "lower": 0.0}, "finite"),
+    ({"kind": "normal", "params": {"mean": 50, "sd": 0.1}, "lower": 0.0, "upper": 1.0}, "no probability mass"),
+])
+def test_invalid_distributions(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        Distribution(**kwargs)
+
+
+# ----------------------------------------------------------------------------- inputs
+
+
+def _non_uniform(example_dir, scale=True):
+    def change(c):
+        c["parameters"][0]["prior"] = {"distribution": "normal", "mean": 0.4, "sd": 0.15, "minimum": 0, "maximum": 1}
+        c["parameters"][1]["prior"] = {"distribution": "lognormal", "median": 0.8, "sigma": 0.4,
+                                       "minimum": 0, "maximum": 2}
+        if scale:
+            c["parameters"].append({"name": "norm", "label": "Normalization",
+                                    "prior": {"distribution": "lognormal", "median": 1.0, "sigma": 0.05},
+                                    "scales": [{"group": "curve"}]})
+
+    edit_yaml(example_dir / "parameters.yaml", change)
+    if scale:
+        edit_yaml(example_dir / "truth.yaml", lambda c: c["parameters"].update(norm=1.0))
+    return example_dir / "config.yaml"
+
+
+def test_parameters_yaml_accepts_normal_and_lognormal(example_dir):
+    data = load_dataset(load_config(_non_uniform(example_dir)))
+    theta_1, theta_2, norm = data.parameters
+    assert (theta_1.prior.kind, theta_1.lower, theta_1.upper) == ("normal", 0.0, 1.0)
+    assert theta_2.prior.params == {"median": 0.8, "sigma": 0.4}
+    assert (norm.prior.kind, norm.lower, norm.upper, norm.is_scale) == ("lognormal", 0.0, np.inf, True)
+    with pytest.raises(ValueError, match="use Prior.from_parameters"):
+        UniformPrior.from_parameters(data.parameters)
+
+
+def test_a_normal_scale_prior_must_be_positive(example_dir):
+    _non_uniform(example_dir)
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][2].update(
+        prior={"distribution": "normal", "mean": 1.0, "sd": 0.05}))
+    from bayesian_pocketknife.errors import InputError
+
+    with pytest.raises(InputError, match="the prior must be positive"):
+        load_dataset(load_config(example_dir / "config.yaml"))
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][2]["prior"].update(minimum=0.5))
+    assert load_dataset(load_config(example_dir / "config.yaml")).parameters[2].lower == 0.5
+
+
+# ----------------------------------------------------------------------------- inference
+
+
+class Identity:
+    def predict(self, points):
+        t = np.atleast_2d(points)
+        return Prediction(mean=t[:, :1].copy(), cov=np.zeros((len(t), 1, 1)), observable_ids=("y",))
+
+
+def test_gaussian_prior_and_likelihood_give_the_conjugate_posterior():
+    """y = t, prior N(m0, s0) (truncated 8 sd away), measurement d +- s: posterior is Gaussian."""
+    m0, s0, d, s = 0.2, 0.3, 0.9, 0.2
+    prior = Prior(["t"], [Distribution("normal", {"mean": m0, "sd": s0}, m0 - 8 * s0, m0 + 8 * s0)])
+    problem = Problem(prior, Identity(), np.array([d]), np.array([[s**2]]))
+    var = 1 / (1 / s0**2 + 1 / s**2)
+    mean = var * (m0 / s0**2 + d / s**2)
+    for initialization in ("prior", "optimized"):
+        result = run_emcee(problem, nwalkers=16, nsteps=3000, discard=500, init_seed=1, sampler_seed=2,
+                           initialization=initialization)
+        x = result.flat_samples()[:, 0]
+        ess = result.diagnostics["effective_sample_size"][0]
+        assert abs(x.mean() - mean) < 4 * np.sqrt(var / ess)
+        assert x.std() == pytest.approx(np.sqrt(var), rel=0.08)
+        assert result.diagnostics["flags"] == []
+    table = result.samples_table()
+    np.testing.assert_allclose(table["log_likelihood"], problem.log_likelihood(table[["t"]].to_numpy()), rtol=1e-10)
+
+
+def test_optimized_start_works_with_an_unbounded_prior():
+    prior = Prior(["t", "lam"], [Distribution.uniform(0, 2), LOGNORMAL])
+
+    class Scaled:
+        def predict(self, points):
+            t = np.atleast_2d(points)
+            return Prediction(mean=t[:, :1].repeat(2, axis=1), cov=np.zeros((len(t), 2, 2)), observable_ids=("a", "b"))
+
+    problem = Problem(prior, Scaled(), np.array([1.0, 1.1]), np.eye(2) * 0.01,
+                      scale_powers={"lam": np.array([0.0, 1.0])})
+    positions, info = optimized_start(problem, 12, np.random.default_rng(0))
+    assert np.all(np.isfinite(problem.log_posterior(positions)))
+    # Data favour lam = 1.1 (b / a); the prior (median 1, sigma 0.1) pulls it towards 1.
+    assert positions[:, 1].min() > 0 and 1.0 < info["optima"][0]["position"]["lam"] < 1.1
+
+
+# ----------------------------------------------------------------------------- sensitivity
+
+
+def test_sobol_indices_and_responses_use_the_prior_variances(example_dir):
+    """Linear model: S1_j = B_lj^2 Var_j / sum_k B_lk^2 Var_k with the non-uniform prior variances."""
+    from bayesian_pocketknife.config import SensitivityConfig
+    from bayesian_pocketknife.sensitivity import _jacobian, response_profiles, sobol_analysis
+
+    from .test_sensitivity import _indices, _linear
+
+    data = load_dataset(load_config(_non_uniform(example_dir, scale=False)))
+    emulator = _linear(data)
+    result = sobol_analysis(data, emulator, SensitivityConfig(samples=4096, bootstrap=20), seed=3)
+    var = np.array([p.prior.sd for p in data.parameters]) ** 2
+    part = emulator.B**2 * var
+    analytic = part / part.sum(axis=1, keepdims=True)
+    for l, oid in enumerate(data.observable_ids):
+        np.testing.assert_allclose(_indices(result, "observable", oid)["S1"], analytic[l], atol=0.03)
+    sigma = np.sqrt(np.diag(data.measurement_cov))
+    np.testing.assert_allclose(result.outputs["prior_sd_over_measurement_sd"], np.sqrt(part.sum(axis=1)) / sigma,
+                               rtol=0.05)
+    points = data.design[:5]
+    table = response_profiles(data, _jacobian(data, emulator, points))
+    got = table.pivot(index="observable_id", columns="parameter", values="response").loc[
+        list(data.observable_ids), list(data.parameter_names)]
+    np.testing.assert_allclose(got.to_numpy(), emulator.B * np.sqrt(var)[None, :] / sigma[:, None], rtol=1e-6)
+
+
+# ----------------------------------------------------------------------------- closure weighting
+
+
+def test_prior_weights(example_dir):
+    data = load_dataset(load_config(_non_uniform(example_dir)))
+    truths = np.column_stack([data.design, np.ones(data.n_design)])
+    w = prior_weights(data, truths)
+    expected = np.exp(data.parameters[0].prior.logpdf(data.design[:, 0]) + data.parameters[1].prior.logpdf(data.design[:, 1]))
+    np.testing.assert_allclose(w, expected / expected.mean())
+
+
+def test_uniform_priors_give_equal_weights(example_dir):
+    data = load_dataset(load_config(example_dir / "config.yaml"))
+    assert np.array_equal(prior_weights(data, data.design), np.ones(data.n_design))
+
+
+def _mocks(rng, n, quantile_draw):
+    q = quantile_draw(rng, n)
+    return pd.DataFrame({"quantile_a": q, "truth_a": 0.0, "mean_a": rng.normal(size=n), "sd_a": 1.0,
+                         "hpd_level": quantile_draw(rng, n), "n_flags": 0})
+
+
+def test_weighted_calibration_equals_replicated_mocks():
+    rng = np.random.default_rng(0)
+    mocks = _mocks(rng, 40, lambda r, n: r.uniform(size=n))
+    counts = rng.integers(1, 4, size=40)
+    weighted = calibration_summary(mocks.assign(prior_weight=counts.astype(float)), ("a",))
+    replicated = calibration_summary(mocks.loc[mocks.index.repeat(counts)].reset_index(drop=True), ("a",))
+    for key in ("coverage",):
+        assert weighted["quantities"]["a"][key] == pytest.approx(replicated["quantities"]["a"][key])
+        assert weighted["quantities"]["joint"][key] == pytest.approx(replicated["quantities"]["joint"][key])
+    assert weighted["quantities"]["a"]["mean_standardized_bias"] == pytest.approx(
+        replicated["quantities"]["a"]["mean_standardized_bias"])
+    assert weighted["effective_mocks"] == pytest.approx(counts.sum() ** 2 / np.sum(counts**2))
+    assert weighted["weighting"] is not None and replicated["weighting"] is None
+
+
+def test_weighted_ks_corrects_a_non_uniform_sample():
+    rng = np.random.default_rng(1)
+    x = rng.beta(3, 3, size=400)  # not uniform...
+    w = 1 / stats.beta(3, 3).pdf(x)  # ...but uniform after importance weighting
+    assert stats.kstest(x, "uniform").pvalue < 1e-6
+    assert _weighted_ks(x, w, w.sum() ** 2 / np.sum(w**2)) > 0.01
+    same = rng.uniform(size=50)
+    assert _weighted_ks(same, np.ones(50), 50) == pytest.approx(stats.kstest(same, "uniform").pvalue, rel=1e-6)
+
+
+# ----------------------------------------------------------------------------- end to end
+
+
+def test_run_and_closure_with_non_uniform_priors(example_dir, tmp_path):
+    """A full run and a small closure study; the summary describes the priors and the weighting."""
+    from bayesian_pocketknife.closure import run_closure
+    from bayesian_pocketknife.runner import run_analysis
+
+    path = _non_uniform(example_dir)
+
+    def change(c):
+        c["run"]["output_root"] = str(tmp_path / "results")
+        c["emulator"]["settings"]["optimizer_restarts"] = 1
+        c["inference"]["settings"].update(nwalkers=16, nsteps=600, discard=200, initialization="optimized",
+                                          moves=[{"type": "de"}])
+        c["predictions"] = {"posterior_draws": 50}
+        c["sensitivity"] = {"samples": 512, "bootstrap": 20, "constraint_points": 50}
+        c["closure"] = {"mocks": 8, "inference": {"nwalkers": 12, "nsteps": 800, "discard": 300}}
+
+    edit_yaml(path, change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(path)
+        closure = run_closure(path)
+    assert record.status == "completed"
+    samples = record.inference.flat_samples()
+    assert samples[:, 2].min() > 0
+    summary = (record.run_dir / "summary.md").read_text()
+    assert "normal(mean 0.4, sd 0.15) truncated to [0, 1]" in summary
+    assert "lognormal(median 1, sigma 0.05)" in summary
+    bounds = pd.read_csv(record.run_dir / "sensitivity" / "sobol_bounds.csv")
+    assert np.isfinite(bounds[["unit_lower", "unit_upper"]].to_numpy()).all()
+    assert bounds.set_index("parameter").loc["norm", "upper"] == np.inf  # unbounded scale prior
+    assert closure.status == "completed"
+    mocks = pd.read_csv(closure.run_dir / "closure" / "mocks.csv")
+    assert mocks["prior_weight"].std() > 0 and mocks["prior_weight"].mean() == pytest.approx(1)
+    calibration = json.loads((closure.run_dir / "closure" / "calibration.json").read_text())
+    assert calibration["effective_mocks"] < 8 and calibration["weighting"] is not None
+    assert "Prior weighting" in (closure.run_dir / "summary.md").read_text()

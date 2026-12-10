@@ -40,7 +40,8 @@ from .data import Dataset, load_dataset
 from .emulator import PCAGPEmulator, check_pca_components, output_scale_for
 from .errors import CalibrationCheckError, ConfigError, PocketknifeWarning
 from .inference import OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
-from .likelihood import Problem, UniformPrior
+from .likelihood import Problem
+from .priors import Prior
 from .runner import (
     RunRecord,
     _archive_inputs,
@@ -157,13 +158,13 @@ def mock_problem(
     emulator_uncertainty: bool = True,
 ) -> tuple[Problem, np.ndarray]:
     """The analysis of one mock, and its truth (all parameters, in parameters.yaml order)."""
-    prior = UniformPrior.from_parameters(dataset.parameters)
+    prior = Prior.from_parameters(dataset.parameters)
     truth = np.empty(dataset.n_parameter)
     truth[dataset.emulated_index] = dataset.design[row]
     factors = np.ones(dataset.n_observable)
     for j, parameter in enumerate(dataset.parameters):
         if parameter.is_scale:
-            truth[j] = rng.uniform(parameter.lower, parameter.upper)
+            truth[j] = float(parameter.prior.ppf(rng.uniform()))  # a prior draw
             factors *= truth[j] ** dataset.scale_powers[parameter.name]
     measurement_cov = np.asarray(dataset.measurement_cov)
     noise = rng.standard_normal(dataset.n_observable)
@@ -241,28 +242,73 @@ def _verdict(p_value: float, alpha: float, coverage_68: float) -> str:
         "underconfident (truth too often near the centre)"
 
 
+def prior_weights(dataset: Dataset, truths: np.ndarray) -> np.ndarray:
+    """Importance weight of each mock (mean 1): the prior density of its emulated truth.
+
+    Mock truths are held-out design points, which fill the prior box roughly uniformly.  Calibration
+    is defined for truths drawn from the prior, so with non-uniform priors each mock is weighted by
+    its prior density (relative to the uniform design density).  Uniform priors give equal weights.
+    Scale-parameter truths are drawn from their prior and need no weight.
+    """
+    log_w = np.zeros(len(truths))
+    for j in dataset.emulated_index:
+        log_w += dataset.parameters[j].prior.logpdf(truths[:, j])
+    w = np.exp(log_w - log_w.max())
+    return w / w.mean()
+
+
+def _weights(mocks: pd.DataFrame) -> tuple[np.ndarray | None, float]:
+    """The mock weights (None when all equal) and the effective number of mocks."""
+    if "prior_weight" not in mocks or np.ptp(mocks["prior_weight"].to_numpy()) == 0:
+        return None, float(len(mocks))
+    w = mocks["prior_weight"].to_numpy(dtype=float)
+    return w / w.mean(), float(w.sum() ** 2 / np.sum(w**2))
+
+
+def _weighted_ks(x: np.ndarray, w: np.ndarray, n_eff: float) -> float:
+    """Kolmogorov-Smirnov p-value of weighted values against U(0, 1), with the effective sample size."""
+    order = np.argsort(x)
+    x, cdf = x[order], np.cumsum(w[order]) / w.sum()
+    before = np.concatenate([[0.0], cdf[:-1]])
+    statistic = max(float(np.max(cdf - x)), float(np.max(x - before)))
+    return float(stats.kstwo.sf(statistic, max(1, round(n_eff))))
+
+
 def calibration_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -> dict[str, Any]:
-    """Coverage, uniformity tests and bias over the mocks."""
+    """Coverage, uniformity tests and bias over the mocks (prior-weighted if ``prior_weight`` varies)."""
     n = len(mocks)
+    w, n_eff = _weights(mocks)
+    n_band = n if w is None else max(1, round(n_eff))
     alpha = UNIFORMITY_ALPHA / (len(parameter_names) + 1)
-    bands = {str(level): binomial_band(n, level) for level in LEVELS}
+    bands = {str(level): binomial_band(n_band, level) for level in LEVELS}
+
+    def mean(values):
+        return float(np.mean(values)) if w is None else float(np.average(values, weights=w))
+
+    def uniformity(values):
+        return float(stats.kstest(values, "uniform").pvalue) if w is None else _weighted_ks(values, w, n_eff)
+
     quantities: dict[str, Any] = {}
     for name in parameter_names:
         q = mocks[f"quantile_{name}"].to_numpy()
         z = ((mocks[f"mean_{name}"] - mocks[f"truth_{name}"]) / mocks[f"sd_{name}"]).to_numpy()
-        coverage = {str(level): float(np.mean(np.abs(q - 0.5) < level / 2)) for level in LEVELS}
-        p_value = float(stats.kstest(q, "uniform").pvalue)
+        coverage = {str(level): mean(np.abs(q - 0.5) < level / 2) for level in LEVELS}
+        p_value = uniformity(q)
+        if w is None:
+            se = float(z.std(ddof=1) / np.sqrt(n)) if n > 1 else None
+        else:
+            se = float(np.sqrt(np.average((z - mean(z)) ** 2, weights=w) / n_eff)) if n_eff > 1 else None
         quantities[name] = {
             "kind": "marginal central interval",
             "coverage": coverage,
             "uniformity_p_value": p_value,
-            "mean_standardized_bias": float(z.mean()),
-            "bias_standard_error": float(z.std(ddof=1) / np.sqrt(n)) if n > 1 else None,
+            "mean_standardized_bias": mean(z),
+            "bias_standard_error": se,
             "verdict": _verdict(p_value, alpha, coverage["0.68"]),
         }
     hpd = mocks["hpd_level"].to_numpy()
-    coverage = {str(level): float(np.mean(hpd <= level)) for level in LEVELS}
-    p_value = float(stats.kstest(hpd, "uniform").pvalue)
+    coverage = {str(level): mean(hpd <= level) for level in LEVELS}
+    p_value = uniformity(hpd)
     quantities["joint"] = {
         "kind": "joint highest-posterior-density region",
         "coverage": coverage,
@@ -274,8 +320,20 @@ def calibration_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -
     flagged = int((mocks["n_flags"] > 0).sum())
     if flagged:
         flags.append(f"{flagged} of {n} mock analyses raised sampler flags; their posteriors may be unreliable")
+    if w is not None and n_eff < n / 3:
+        flags.append(f"the prior weights leave {n_eff:.0f} effective mocks of {n}: the design covers the prior's "
+                     "bulk sparsely, so only gross miscalibration is detectable there")
+    weighting = None if w is None else {
+        "method": "each mock weighted by the prior density of its emulated truth (truths are design points, not "
+                  "prior draws); coverage, bias and rank tests are weighted, bands and tests use the effective "
+                  "number of mocks",
+        "effective_mocks": n_eff,
+        "max_weight": float(w.max()),
+    }
     return {
         "n_mocks": n,
+        "effective_mocks": n_eff,
+        "weighting": weighting,
         "levels": list(LEVELS),
         "binomial_band_95": bands,
         "quantities": quantities,
@@ -386,6 +444,8 @@ def _execute(record: ClosureRecord) -> None:
                 rows.extend(chunk_rows)
                 logger.info("mock %d/%d done", len(rows), len(tasks))
         record.mocks = pd.DataFrame(rows).sort_values("mock").reset_index(drop=True)
+        truths = record.mocks[[f"truth_{name}" for name in dataset.parameter_names]].to_numpy()
+        record.mocks["prior_weight"] = prior_weights(dataset, truths)
         record.mocks.to_csv(run_dir / "closure" / "mocks.csv", index=False)
 
     with _stage(record, "calibration"):
@@ -421,17 +481,22 @@ def plot_coverage(record: ClosureRecord, path: Path) -> str:
 
     path.parent.mkdir(exist_ok=True)
     mocks, names = record.mocks, record.dataset.parameter_names
-    n = len(mocks)
+    w, n_eff = _weights(mocks)
+    n = len(mocks) if w is None else max(1, round(n_eff))
+    weights = np.ones(len(mocks)) if w is None else w
     grid = np.linspace(0.02, 0.98, 49)
     band = np.array([binomial_band(n, level) for level in grid])
     fig, ax = plt.subplots(figsize=(5.2, 5))
-    ax.fill_between(grid, band[:, 0], band[:, 1], color="0.88", label=f"95% band ({n} calibrated mocks)")
+    label = f"95% band ({n} calibrated mocks)" if w is None else f"95% band ({n} effective mocks, prior-weighted)"
+    ax.fill_between(grid, band[:, 0], band[:, 1], color="0.88", label=label)
     ax.plot([0, 1], [0, 1], color="0.4", lw=1)
     for name in names:
         q = mocks[f"quantile_{name}"].to_numpy()
-        ax.plot(grid, [np.mean(np.abs(q - 0.5) < level / 2) for level in grid], lw=1.3, label=name)
+        ax.plot(grid, [np.average(np.abs(q - 0.5) < level / 2, weights=weights) for level in grid], lw=1.3,
+                label=name)
     hpd = mocks["hpd_level"].to_numpy()
-    ax.plot(grid, [np.mean(hpd <= level) for level in grid], color="k", lw=2, ls="--", label="joint (HPD)")
+    ax.plot(grid, [np.average(hpd <= level, weights=weights) for level in grid], color="k", lw=2, ls="--",
+            label="joint (HPD)")
     ax.set_xlabel("nominal credible level")
     ax.set_ylabel("fraction of mocks whose truth is inside")
     ax.set_xlim(0, 1)
@@ -455,16 +520,20 @@ def plot_ranks(record: ClosureRecord, path: Path) -> str:
     columns = [f"quantile_{name}" for name in names] + ["hpd_level"]
     titles = names + ["joint HPD level"]
     n, k = len(mocks), len(columns)
+    w, n_eff = _weights(mocks)
     bins = int(np.clip(round(np.sqrt(n)), 4, 20))
     expected = n / bins
     low, high = stats.binom.ppf([0.025, 0.975], n, 1 / bins)
+    if w is not None:  # weights have mean 1, so the histogram total stays n; the band uses the effective n
+        m = max(1, round(n_eff))
+        low, high = np.array(stats.binom.ppf([0.025, 0.975], m, 1 / bins)) * n / m
     cols = min(k, 4)
     rows = -(-k // cols)
     fig, axes = plt.subplots(rows, cols, figsize=(3 * cols, 2.5 * rows), squeeze=False)
     for ax, column, title in zip(axes.ravel(), columns, titles):
         ax.axhspan(low, high, color="0.88")
         ax.axhline(expected, color="0.4", lw=1)
-        ax.hist(mocks[column], bins=bins, range=(0, 1), histtype="step", lw=1.5, color="C0")
+        ax.hist(mocks[column], bins=bins, range=(0, 1), histtype="step", lw=1.5, color="C0", weights=w)
         ax.set_title(title, fontsize=9)
         ax.set_xlim(0, 1)
     for ax in axes.ravel()[k:]:
@@ -493,6 +562,10 @@ def write_closure_summary(record: ClosureRecord) -> Path:
         f"{s.initialization}, moves {' + '.join(m.type for m in s.moves)}; emulator uncertainty "
         f"{'included' if record.config.likelihood.emulator_uncertainty else 'ignored'}."
     )
+    if cal.get("weighting"):
+        lines += ["", f"Prior weighting: the priors of the emulated parameters are not uniform, so each mock is "
+                  f"weighted by the prior density at its truth; {cal['effective_mocks']:.1f} effective mocks "
+                  f"(largest weight {cal['weighting']['max_weight']:.2f} x the mean)."]
     lines += ["", "## Calibration", ""]
     rows = []
     for name, info in cal["quantities"].items():

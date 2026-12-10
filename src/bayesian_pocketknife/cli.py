@@ -73,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
         "evaluated at prior draws (no measured values used). With --run: that run's emulator and posterior.",
     )
     sens.add_argument("config", nargs="?", help="path to config.yaml (or use --run)")
-    sens.add_argument("--run", dest="run_dir", help="a completed `bpk run` directory")
+    sens.add_argument("--run", dest="run_dir",
+                      help="a completed `bpk run` directory (only one you trust: its emulator is loaded with "
+                           "joblib, i.e. pickle, which can run code)")
     sens.add_argument("--exact", action="store_true",
                       help="also rerun the inference with each observable group left out (needs --run)")
     sens.add_argument("--output-root", help="override run.output_root (relative to the current directory)")

@@ -28,9 +28,9 @@ from typing import Protocol
 
 import numpy as np
 
-from .data import Parameter
 from .emulator import Prediction
 from .errors import PocketknifeError
+from .priors import Prior, UniformPrior  # noqa: F401  (UniformPrior re-exported)
 
 LOG_2PI = float(np.log(2.0 * np.pi))
 
@@ -39,43 +39,6 @@ class Emulator(Protocol):
     """Anything with ``predict(points) -> Prediction`` can serve as the model."""
 
     def predict(self, points) -> Prediction: ...
-
-
-class UniformPrior:
-    """Independent uniform priors on finite intervals."""
-
-    def __init__(self, names: Sequence[str], lower, upper) -> None:
-        self.names = tuple(names)
-        self.lower = np.asarray(lower, dtype=float)
-        self.upper = np.asarray(upper, dtype=float)
-        if self.lower.shape != (len(self.names),) or self.upper.shape != self.lower.shape:
-            raise ValueError("prior bounds must have one entry per parameter")
-        if not np.all(self.upper > self.lower):
-            raise ValueError("prior upper bounds must exceed lower bounds")
-        self.log_density = -float(np.sum(np.log(self.upper - self.lower)))
-
-    @classmethod
-    def from_parameters(cls, parameters: Sequence[Parameter]) -> UniformPrior:
-        return cls([p.name for p in parameters], [p.lower for p in parameters], [p.upper for p in parameters])
-
-    @property
-    def ndim(self) -> int:
-        return len(self.names)
-
-    def in_support(self, theta) -> np.ndarray:
-        theta = np.atleast_2d(theta)
-        return np.all((theta >= self.lower) & (theta <= self.upper), axis=1)
-
-    def log_prob(self, theta) -> np.ndarray:
-        """Normalized log density, ``-inf`` outside the support; shape ``(n_point,)``."""
-        return np.where(self.in_support(theta), self.log_density, -np.inf)
-
-    def sample(self, rng: np.random.Generator, n: int) -> np.ndarray:
-        return rng.uniform(self.lower, self.upper, size=(n, self.ndim))
-
-    def prior_transform(self, unit) -> np.ndarray:
-        """Map the unit cube to the prior (for future nested samplers)."""
-        return self.lower + np.asarray(unit) * (self.upper - self.lower)
 
 
 def gaussian_loglike(data: np.ndarray, mean: np.ndarray, cov: np.ndarray) -> np.ndarray:
@@ -106,7 +69,7 @@ class Problem:
 
     def __init__(
         self,
-        prior: UniformPrior,
+        prior: Prior,
         emulator: Emulator,
         data: np.ndarray,
         measurement_cov: np.ndarray,
@@ -130,7 +93,7 @@ class Problem:
         self.emulated_index = np.array([j for j, n in enumerate(prior.names) if n not in scale_powers], dtype=int)
         if self.emulated_index.size == 0:
             raise ValueError("at least one parameter must be an emulator input")
-        if np.any(prior.lower[self.scale_index] <= 0):
+        if not all(prior.distributions[j].positive for j in self.scale_index):
             raise ValueError("scale parameters need a positive prior support")
         self.scale_powers = np.zeros((self.scale_index.size, m))
         for row, j in enumerate(self.scale_index):

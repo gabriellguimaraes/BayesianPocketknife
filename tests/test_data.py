@@ -138,7 +138,12 @@ REJECTIONS = [
     # parameters.yaml
     ("prior bounds", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(minimum=2.0)), "must be below maximum"),
     ("prior infinite", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(maximum=float("inf"))), "finite"),
-    ("prior nonuniform", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(distribution="normal")), "not supported"),
+    ("prior unknown distribution", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(distribution="beta")), "beta"),
+    ("prior normal without parameters", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(distribution="normal")), "mean"),
+    ("prior normal unbounded", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(prior={"distribution": "normal", "mean": 0.5, "sd": 0.1})), "needs 'minimum' and 'maximum'"),
+    ("prior normal sd", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(prior={"distribution": "normal", "mean": 0.5, "sd": 0.0, "minimum": 0.0, "maximum": 1.0})), "sd > 0"),
+    ("prior lognormal negative", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(prior={"distribution": "lognormal", "median": 1.0, "sigma": 0.1, "minimum": -1.0, "maximum": 1.0})), "positive values"),
+    ("prior no mass", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(prior={"distribution": "normal", "mean": 100.0, "sd": 0.01, "minimum": 0.0, "maximum": 1.0})), "no probability mass"),
     ("parameter unknown key", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(scale="log")), "unknown key"),
     ("parameter duplicate", _yaml("parameters.yaml", lambda p: p["parameters"][1].update(name="theta_1")), "duplicate parameter"),
     ("parameter reserved", _yaml("parameters.yaml", lambda p: p["parameters"][1].update(name="log_prob")), "reserved"),

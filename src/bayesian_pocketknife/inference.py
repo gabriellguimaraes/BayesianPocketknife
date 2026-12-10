@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ INITIAL_SCALE_HALVINGS = 6
 #: Optimized initialization: a dip of more than this many nats along the straight segment between the
 #: best optimum and another optimum marks them as separate modes.
 MODE_SEPARATION_BARRIER = 3.0
-#: Central finite-difference step for the L-BFGS-B gradient, in units of each prior width.
+#: Central finite-difference step for the L-BFGS-B gradient, in prior-quantile units (prior widths).
 FINITE_DIFFERENCE_STEP = 1.0e-6
 #: Points per log-posterior call when scoring many candidates.
 EVALUATION_CHUNK = 256
@@ -74,7 +74,7 @@ class EmceeResult:
     settings: dict[str, Any]
     diagnostics: dict[str, Any]
     backend_path: Path | None = None
-    log_prior_density: float | None = field(default=None)
+    log_prior: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
 
     @property
     def discard(self) -> int:
@@ -97,8 +97,8 @@ class EmceeResult:
         table.insert(1, "walker", np.tile(np.arange(nwalkers), n_kept))
         log_prob = self.log_prob[self.discard :: self.thin].reshape(-1)
         table["log_prob"] = log_prob
-        if self.log_prior_density is not None:
-            table["log_likelihood"] = log_prob - self.log_prior_density
+        if self.log_prior is not None:
+            table["log_likelihood"] = log_prob - self.log_prior(kept.reshape(-1, kept.shape[-1]))
         return table
 
     def summary_table(self, truth: dict[str, float] | None = None) -> pd.DataFrame:
@@ -160,9 +160,10 @@ def optimized_start(
     """Walker positions near the best posterior optimum, and a record of how they were found.
 
     1. ``candidates`` prior draws are scored by the log posterior.
-    2. The best ``starts`` of them are refined by bounded L-BFGS-B (in unit-scaled coordinates,
-       with batched central finite-difference gradients).
-    3. Walkers are drawn from a Gaussian ball (sd ``initial_scale`` x prior width, halved when
+    2. The best ``starts`` of them are refined by bounded L-BFGS-B, with batched central
+       finite-difference gradients, in prior-quantile coordinates u_j = F_j(theta_j) (for a
+       uniform prior: the position as a fraction of the prior width).
+    3. Walkers are drawn from a Gaussian ball (sd ``initial_scale`` in those coordinates, halved when
        needed) around the best optimum and the optima connected to it (within ``window`` nats and
        with no log-posterior dip between them), and kept only within ``window`` nats of the best.
 
@@ -173,15 +174,13 @@ def optimized_start(
     """
     settings = settings or OptimizedStart()
     prior, ndim = problem.prior, problem.ndim
-    lower, upper = np.asarray(prior.lower, dtype=float), np.asarray(prior.upper, dtype=float)
-    width = upper - lower
     evaluations = 0
 
     def log_post(unit: np.ndarray) -> np.ndarray:
         nonlocal evaluations
         unit = np.atleast_2d(unit)
         evaluations += len(unit)
-        return _evaluate(problem.log_posterior, np.clip(lower + unit * width, lower, upper))
+        return _evaluate(problem.log_posterior, prior.prior_transform(unit))
 
     candidates = rng.uniform(size=(settings.candidates, ndim))
     scores = log_post(candidates)
@@ -255,7 +254,7 @@ def optimized_start(
             {"log_posterior": o["log_posterior"], "relative_to_best": o["relative_to_best"],
              "within_window": o["within_window"], "separated_from_best": o["separated_from_best"],
              "converged": o["converged"], "iterations": o["iterations"],
-             "position": dict(zip(names, (lower + o["unit"] * width).tolist()))}
+             "position": dict(zip(names, prior.prior_transform(o["unit"])[0].tolist()))}
             for o in optima
         ],
         "centers": int(len(centers)),
@@ -266,7 +265,7 @@ def optimized_start(
         "mode_separation_barrier": MODE_SEPARATION_BARRIER,
         "truth_used": False,
     }
-    return np.clip(lower + positions * width, lower, upper), info
+    return prior.prior_transform(positions), info
 
 
 def stranded_walker_limit(ndim: int) -> float:
@@ -480,5 +479,5 @@ def run_emcee(
         settings=settings,
         diagnostics=emcee_diagnostics(chain, log_prob, acceptance, discard, init_info),
         backend_path=backend_path,
-        log_prior_density=problem.prior.log_density,
+        log_prior=problem.prior.log_prob,
     )

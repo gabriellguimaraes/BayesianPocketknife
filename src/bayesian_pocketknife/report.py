@@ -40,7 +40,7 @@ NOISY_ASSUMPTIONS = {
     ),
 }
 ASSUMPTIONS = [
-    "Independent uniform priors on finite intervals.",
+    "Independent uniform priors on finite intervals.",  # replaced per run by _prior_assumption
     DETERMINISTIC_ASSUMPTION,
     "Emulator: per-observable output scaling (training spread, or the measurement standard errors with "
     "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
@@ -63,10 +63,18 @@ SCALE_ASSUMPTION = (
 )
 
 
+def _prior_assumption(parameters) -> str:
+    if all(p.prior.kind == "uniform" for p in parameters):
+        return ASSUMPTIONS[0]
+    described = "; ".join(f"{p.name}: {p.prior.describe()}" for p in parameters)
+    return f"Independent priors (truncated ones renormalized): {described}."
+
+
 def assumptions(record: RunRecord) -> list[str]:
     mode = record.config.emulator.settings.training_noise
     noisy = NOISY_ASSUMPTIONS.get(mode)
     result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
+    result[0] = _prior_assumption(record.dataset.parameters)
     if any(p.is_scale for p in record.dataset.parameters):
         result.insert(4, SCALE_ASSUMPTION)
     return result
@@ -330,7 +338,7 @@ def _section_coverage(record: RunRecord) -> list[str]:
     rows = [
         {
             "parameter": name,
-            "prior": f"[{_fmt(v['prior'][0])}, {_fmt(v['prior'][1])}]",
+            "prior": v.get("distribution") or f"[{_fmt(v['prior'][0])}, {_fmt(v['prior'][1])}]",
             "design range": f"[{_fmt(v['design_range'][0])}, {_fmt(v['design_range'][1])}]",
             "prior fraction uncovered": v["prior_fraction_below_design"] + v["prior_fraction_above_design"],
         }
@@ -454,7 +462,8 @@ def _describe_initialization(info: dict[str, Any]) -> str:
     text = (
         f"walkers started near the best posterior optimum (log posterior {_fmt(info['best_log_posterior'], 6)}), "
         f"found by L-BFGS-B from the best {len(info['optima'])} of {settings['candidates']} prior draws; initial "
-        f"ball sd {info['initial_scale_used']:.3g} x prior width around {info['centers']} connected optimum/optima, "
+        f"ball sd {info['initial_scale_used']:.3g} (prior-quantile units: fractions of the prior width for uniform "
+        f"priors) around {info['centers']} connected optimum/optima, "
         f"every walker within {settings['window']:g} nats of the best."
     )
     if info["optima_far_below_window"]:

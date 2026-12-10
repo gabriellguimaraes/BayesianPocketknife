@@ -457,27 +457,36 @@ def _unit_by_prior(points: np.ndarray, dataset: Dataset) -> np.ndarray:
 
 
 def design_coverage(dataset: Dataset, rng: np.random.Generator, n_samples: int = 20000) -> dict[str, Any]:
-    """Compare prior support with design coverage (prior-scaled unit cube of the emulated parameters)."""
+    """Compare the prior with design coverage (prior-scaled unit cube of the emulated parameters).
+
+    The fractions of the prior below and above the design are prior probabilities (for a uniform
+    prior: fractions of its range); the distance check uses prior draws.
+    """
     design = _unit_by_prior(dataset.design, dataset)
     per_parameter = {}
     messages = []
     for j, parameter in enumerate(dataset.emulated_parameters):
-        below = float(np.clip(design[:, j].min(), 0.0, 1.0))
-        above = float(np.clip(1.0 - design[:, j].max(), 0.0, 1.0))
+        below = float(parameter.prior.cdf(dataset.design[:, j].min()))
+        above = float(1.0 - parameter.prior.cdf(dataset.design[:, j].max()))
         per_parameter[parameter.name] = {
             "prior": [parameter.lower, parameter.upper],
+            "distribution": parameter.prior.describe(),
             "design_range": [float(dataset.design[:, j].min()), float(dataset.design[:, j].max())],
             "prior_fraction_below_design": below,
             "prior_fraction_above_design": above,
         }
         if below + above > THRESHOLDS["prior_uncovered_fraction_max"]:
             messages.append(
-                f"{below + above:.1%} of the prior range of {parameter.name} lies outside the design range"
+                f"{below + above:.1%} of the prior {'range' if parameter.prior.kind == 'uniform' else 'probability'} "
+                f"of {parameter.name} lies outside the design range"
             )
     tree = cKDTree(design)
     spacing = float(np.median(tree.query(design, k=2)[0][:, 1]))
-    samples = rng.uniform(size=(n_samples, len(dataset.emulated_parameters)))
-    distance = tree.query(samples)[0]
+    unit = rng.uniform(size=(n_samples, len(dataset.emulated_parameters)))
+    if not all(p.prior.kind == "uniform" for p in dataset.emulated_parameters):
+        prior = [p.prior for p in dataset.emulated_parameters]
+        unit = _unit_by_prior(np.column_stack([d.ppf(unit[:, j]) for j, d in enumerate(prior)]), dataset)
+    distance = tree.query(unit)[0]
     far = float(np.mean(distance > THRESHOLDS["far_from_design_factor"] * spacing))
     if far > THRESHOLDS["far_from_design_fraction_max"]:
         messages.append(

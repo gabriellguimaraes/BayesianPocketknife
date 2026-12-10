@@ -84,7 +84,7 @@ def test_design_coverage_flags_uncovered_prior(dataset):
     import dataclasses
 
     wide = dataclasses.replace(
-        dataset, parameters=(dataclasses.replace(dataset.parameters[0], upper=3.0), dataset.parameters[1])
+        dataset, parameters=(dataclasses.replace(dataset.parameters[0], upper=3.0, prior=None), dataset.parameters[1])
     )
     with pytest.warns(PocketknifeWarning) as caught:
         report = design_coverage(wide, np.random.default_rng(0), n_samples=5000)
@@ -191,6 +191,16 @@ def test_default_cross_validation_is_skipped_when_infeasible(tmp_path):
         summary = preflight(config, load_dataset(config))
     assert summary["cross_validation_folds"] is None
     assert any("cross-validation check skipped" in str(w.message) for w in caught)
+    # resolved.yaml records the effective value, so rerunning it skips the check again instead of failing
+    from bayesian_pocketknife.runner import RunRecord, _archive_inputs
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    _archive_inputs(RunRecord(run_dir=run_dir, config=config, dataset=load_dataset(config), seeds={},
+                              preflight=summary, started=""))
+    resolved = load_config(run_dir / "config" / "resolved.yaml")
+    assert resolved.validation.cross_validation_folds is None
+    assert preflight(resolved, load_dataset(resolved))["cross_validation_folds"] is None
     edit_yaml(work / "config.yaml", lambda c: c["validation"].update(cross_validation_folds=5))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")

@@ -288,6 +288,52 @@ def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
         warnings.simplefilter("ignore")
         assert "sensitivity" not in run_analysis(path).timings
 
+    # --run refuses runs whose posterior is missing or invalid
+    import shutil
+
+    from bayesian_pocketknife.errors import ConfigError
+
+    broken = tmp_path / "broken"
+    shutil.copytree(record.run_dir, broken)
+    status = json.loads((broken / "status.json").read_text())
+    (broken / "status.json").write_text(json.dumps({**status, "status": "failed", "failed_stage": "inference",
+                                                    "error": "sampler checks failed"}))
+    with pytest.raises(ConfigError, match="failed in its 'inference' stage"):
+        run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
+    (broken / "status.json").write_text(json.dumps({**status, "status": "failed", "failed_stage": "sensitivity"}))
+    (broken / "inference" / "posterior_samples.csv").unlink()
+    with pytest.raises(ConfigError, match="no inference/posterior_samples.csv"):
+        run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
+
+
+def test_a_failing_sensitivity_stage_does_not_fail_the_run(example_dir, tmp_path, monkeypatch):
+    import bayesian_pocketknife.sensitivity as sensitivity
+    from bayesian_pocketknife.runner import run_analysis
+
+    def broken(*args, **kwargs):
+        raise np.linalg.LinAlgError("not positive definite")
+
+    monkeypatch.setattr(sensitivity, "analyse", broken)
+    path = example_dir / "config.yaml"
+    _small(path, tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(path)
+    assert record.status == "completed" and record.sensitivity is None
+    assert any("sensitivity analysis failed (LinAlgError" in w["message"] for w in record.warnings)
+    assert (record.run_dir / "figures" / "corner.png").is_file()
+    assert "## Sensitivity" not in (record.run_dir / "summary.md").read_text()
+
+
+def test_constraint_figure_is_skipped_without_group_rows(tmp_path):
+    """Exact constraints with one observable group: nothing to leave out, so no group heatmap."""
+    from bayesian_pocketknife.sensitivity import SensitivityResult, plot_constraints
+
+    table = pd.DataFrame([{"method": "mcmc", "kind": "all", "unit": "all", "subset": "all", "parameter": "a",
+                           "sd": 0.1, "sd_over_prior_sd": 0.3, "sd_over_sd_all": 1.0}])
+    result = SensitivityResult(mode="posterior", sobol=None, constraints=table, info={})
+    assert plot_constraints(result, tmp_path / "c.png") is None
+
 
 def test_exact_reruns_always_start_optimized(dataset, fitted, monkeypatch):
     """Even with initialization: prior in the configuration (prior starts can strand walkers)."""
