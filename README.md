@@ -33,6 +33,11 @@ Features:
   others, but they are not emulated.
 - **Sampling.** emcee, with convergence and stranded-walker diagnostics. Walkers can start
   from the prior or from optimized positions.
+- **Sensitivity analysis.** Sobol indices (with SALib) of every observable and observable
+  group, and which observable groups constrain which parameters, from a fast linearized
+  analysis or exact leave-one-group-out reruns.
+- **Calibration checks.** `bpk closure` analyses held-out design points as mock data and
+  tests whether the posteriors are calibrated.
 - **Outputs.** Posterior summaries, a posterior predictive check, figures and a
   `summary.md` report.
 - **Reproducibility.** Inputs are archived with hashes and all seeds are recorded. A run
@@ -63,6 +68,7 @@ This installs the `bpk` command and the `bayesian_pocketknife` Python package.
 bpk validate examples/synthetic/config.yaml   # check configuration and inputs; writes nothing
 bpk run examples/synthetic/config.yaml        # about 10 s on a laptop
 bpk closure examples/synthetic/config.yaml --jobs 4   # calibration check (see "Closure studies")
+bpk sensitivity examples/synthetic/config.yaml       # before any data (see "Sensitivity analysis")
 ```
 
 The run is written to `examples/synthetic/results/synthetic_example/<UTC timestamp>/`. Open
@@ -193,6 +199,16 @@ closure:                      # optional; used by `bpk closure` only
   folds: 5
   inference: {}               # overrides of inference.settings for the mocks, e.g. {nsteps: 3000, discard: 1000}
   on_diagnostic_flags: warn   # or: fail (exit code 3 on calibration flags)
+sensitivity:                  # optional
+  enabled: true               # stage of `bpk run`
+  samples: 4096               # Sobol base sample size (power of 2)
+  second_order: false
+  bootstrap: 200
+  emulator_draws: 0           # e.g. 20: emulator-uncertainty bands for the indices
+  draw_samples: 256           # Sobol base sample size per emulator draw (power of 2)
+  constraints: fast           # fast | exact | both
+  constraint_points: 200
+  by_observable: true         # linearized constraints per observable too, not only per group
 ```
 
 **Choosing `pca_components`.** Run with a few values and compare the validation section of
@@ -349,9 +365,14 @@ lowers its log posterior. The posterior then comes out much too wide.
   within the window that are separated from the best by a log-posterior dip raise a flag,
   because emcee cannot weight separated modes reliably. The settings and the optima found
   are recorded in `inference/settings.json` and `inference/diagnostics.json`.
-- **Stranded walkers are always checked.** A walker that is ever more than 50 nats below
-  the ensemble median at the same step raises a flag (the limit is higher in very high
-  dimensions). This also catches a walker that escaped part-way through the retained chain.
+- **Stranded walkers are always checked.** A walker is flagged if it is ever too far below
+  the ensemble median at the same step. This also catches a walker that escaped part-way
+  through the retained chain.
+  - **The limit** grows with the number of parameters: 27.6 nats for 2 parameters, 35.4 for
+    7, 50 for 20. A healthy chain essentially never drops that far below its maximum:
+    ½ χ² quantile, tail probability 10⁻¹².
+  - **Measured:** in closure studies, healthy chains stayed within 18 nats, while stranded
+    walkers sat 51 nats or more below.
 - **`on_diagnostic_flags: fail`.** Ends the run when any sampler flag is raised. The chain,
   diagnostics, posterior table and a trace plot are kept for diagnosis.
   - `status.json` records the failure.
@@ -427,6 +448,83 @@ true parameters, using the likelihood's own covariance:
   included.
 
 The check costs `folds` extra emulator fits per run.
+
+## Sensitivity analysis
+
+Three questions, answered at the end of every `bpk run` (`sensitivity.enabled`) and by
+`bpk sensitivity`.
+
+**1. Which parameters drive each observable? Sobol indices.**
+- **What they measure.** For each parameter, the share of an observable's variance over the
+  prior that it causes:
+  - alone: the first-order index S1;
+  - including its interactions with other parameters: the total index ST.
+- **How they're computed.** [SALib](https://salib.readthedocs.io) samples the parameters
+  (Sobol' sequences) and computes the indices with bootstrap confidence intervals.
+  - The model is the emulator mean times the scale factors.
+  - Emulated parameters are sampled over the prior, clipped to the emulator's training
+    bounds; the clipping is reported.
+- **What's reported:**
+  - indices for each observable and each principal component;
+  - for each observable group and for `all`: the observables' indices, weighted by their
+    variance in units of the measurement standard deviation;
+  - `observables.csv`, which gives each observable's prior spread over its measurement sd
+    (how strongly it responds at all) and its emulator-variance share.
+- **Emulator uncertainty.** With `emulator_draws: 20`, the indices are recomputed on joint
+  draws of the emulator's GP functions, giving emulator-uncertainty bands. This costs about
+  10 s per 20 draws at 2,000 points on TRENTo.
+
+**2. Which observables constrain which parameters? Constraints.**
+- **`fast` (default).**
+  - **How.** A linearized Gaussian (Fisher-information) approximation averaged over 200
+    posterior draws. It uses the full likelihood covariance, including correlations between
+    groups.
+  - **What it reports per observable group:**
+    - the sd of each parameter with the group *alone*, over the prior sd (small: the group
+      constrains it);
+    - the sd *without* the group, over the sd with all observables (well above 1: the
+      constraint depends on that group).
+  - **Accuracy.** The summary compares the linearized sd with the MCMC posterior sd. Values
+    near 1 mean the approximation holds.
+- **`exact`.** Reruns the inference once per left-out group; `both` runs both methods. The
+  reruns always start from optimized walker positions, because leaving observables out moves
+  and widens the posterior.
+- **Per observable.** With `by_observable: true` (default), each observable is also analysed
+  on its own in the linearized method.
+
+**3. How does each observable respond to each parameter?** The derivatives behind the
+constraints, scaled to measurement sd per prior sd of the parameter, and averaged over the same
+points. Signed, so they show direction, and per observable, so they show *where* along the
+observables (centrality bins, for instance) each parameter acts.
+
+The two answers differ, and both matter. On the TRENTo example:
+- **Sobol indices:** over the prior, the variance of every group is dominated by `p` and
+  `w`. The neutron diffuseness `a_n` has a total index of only 0.03.
+- **Constraints:** once the data pin down `p` and `w`, `a_n` is still constrained to 0.38 of
+  its prior width, almost entirely through `mean_S`. Without `mean_S` its sd grows 1.7×.
+- **Agreement:** here the linearized and exact results agree to within 0.05.
+
+**Commands:**
+
+```bash
+bpk sensitivity config.yaml                    # before any data: emulator fitted on all design
+                                               # points, constraints averaged over the prior
+bpk sensitivity --run <run directory>          # a completed run's emulator and posterior
+bpk sensitivity --run <run directory> --exact  # plus the leave-one-group-out MCMC reruns
+```
+
+The standalone command writes to `<output_root>/<run.name>-sensitivity/<timestamp>/`, and a
+run writes to its `sensitivity/` directory:
+- `sobol_indices.csv`, `sobol_bounds.csv`, `observables.csv`, `constraints.csv`,
+  `derivatives.csv`, `info.json`;
+- figures in `figures/`:
+  - by observable group: `sensitivity_sobol.png` (total and first-order indices) and
+    `sensitivity_constraints.png`;
+  - by observable, in panels per group: `sensitivity_sobol_observables.png` (indices along
+    the observables, with bootstrap bands), `sensitivity_constraints_observables.png` and
+    `sensitivity_derivatives.png` (the responses).
+
+Observables without a `group` in `observables.csv` count as their own group.
 
 ## Closure studies
 
@@ -549,6 +647,7 @@ Each run creates a new directory; existing runs are never overwritten.
 | `emulator/` | Emulator used for inference (`model.joblib`, `metadata.json`) |
 | `inference/` | `chain.h5` (emcee native), settings, diagnostics, `posterior_samples.csv`, `posterior_summary.csv`, `closure.json`, `extrapolation.json` |
 | `predictions/` | Posterior predictive summary (`emulator_mean`, `latent`, `replicate` levels) and draws |
+| `sensitivity/` | Sobol indices, observable constraints (see [Sensitivity analysis](#sensitivity-analysis)) |
 | `figures/` | Design coverage, validation, trace, corner, model vs measurement |
 
 `bpk closure` writes its own run directory; see [Closure studies](#closure-studies).

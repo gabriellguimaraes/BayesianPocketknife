@@ -33,6 +33,10 @@ EXPECTED_FILES = [
     "predictions/posterior_predictive.csv", "predictions/posterior_predictive_draws.npz",
     "figures/design_coverage.png", "figures/validation.png", "figures/trace.png", "figures/corner.png",
     "figures/model_vs_measurement.png",
+    "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/observables.csv",
+    "sensitivity/sobol_bounds.csv", "sensitivity/info.json", "sensitivity/derivatives.csv",
+    "figures/sensitivity_sobol.png", "figures/sensitivity_sobol_observables.png", "figures/sensitivity_constraints.png",
+    "figures/sensitivity_constraints_observables.png", "figures/sensitivity_derivatives.png",
 ]
 
 
@@ -68,7 +72,7 @@ def test_run_writes_all_outputs(first_run):
     status = json.loads((record.run_dir / "status.json").read_text())
     assert status["status"] == "completed"
     assert set(status["timings_seconds"]) == {"archive", "coverage", "validation", "emulator", "inference",
-                                              "predictive", "report"}
+                                              "predictive", "sensitivity", "report"}
     summary = (record.run_dir / "summary.md").read_text()
     assert "- Status: completed" in summary and "Closure check" in summary
     assert "Cross-validation (5 folds, all 50 points)" in summary

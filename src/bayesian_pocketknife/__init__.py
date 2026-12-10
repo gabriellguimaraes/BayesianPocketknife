@@ -20,6 +20,7 @@ __version__ = "0.1.0"
 
 from .closure import ClosureRecord, run_closure
 from .config import Config, load_config
+from .sensitivity import SensitivityResult, run_sensitivity
 from .data import Dataset, Parameter, TrainingData, load_dataset
 from .emulator import PCAGPEmulator, Prediction, output_scale_for
 from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning
@@ -32,6 +33,7 @@ from .validation import ValidationResult, design_coverage, holdout_split, valida
 __all__ = [
     "ClosureRecord",
     "Config",
+    "SensitivityResult",
     "ConfigError",
     "Dataset",
     "EmceeResult",
@@ -57,6 +59,7 @@ __all__ = [
     "posterior_predictive",
     "run_analysis",
     "run_closure",
+    "run_sensitivity",
     "run_emcee",
     "validate_holdout",
 ]

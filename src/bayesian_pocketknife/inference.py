@@ -37,11 +37,11 @@ DIAGNOSTIC_THRESHOLDS = {
     "stuck_walker_relative_acceptance": 0.25,
     # A walker this many nats below the ensemble median at the same step sits in another region
     # (e.g. a local optimum the stretch move cannot leave); flagged if it happens at any retained step.
-    # The limit is the larger of this value and stranded_walker_chi2_quantile of chi2(n_parameter) / 2,
-    # the log-posterior drop of a Gaussian posterior, so it stays out of reach of healthy chains in
-    # many dimensions.
-    "stranded_walker_log_posterior_gap": 50.0,
-    "stranded_walker_chi2_tail_probability": 1.0e-9,
+    # The limit is the (1 - tail probability) quantile of chi2(n_parameter) / 2, the log-posterior drop
+    # of a Gaussian posterior: 27.6 nats for 2 parameters, 35.4 for 7, 50 for 20.  Healthy chains in
+    # paired closure studies (2-7 parameters, 280 mock analyses) reached at most 18 nats; the
+    # stranded walkers there sat 51-310 nats below the ensemble.
+    "stranded_walker_chi2_tail_probability": 1.0e-12,
 }
 
 #: Optimized initialization: the initial ball is tried at initial_scale / 2**i, i = 0..INITIAL_SCALE_HALVINGS.
@@ -272,7 +272,7 @@ def optimized_start(
 def stranded_walker_limit(ndim: int) -> float:
     """Log-posterior gap (nats) below the per-step ensemble median that marks a stranded walker."""
     tail = DIAGNOSTIC_THRESHOLDS["stranded_walker_chi2_tail_probability"]
-    return float(max(DIAGNOSTIC_THRESHOLDS["stranded_walker_log_posterior_gap"], 0.5 * stats.chi2.isf(tail, ndim)))
+    return float(0.5 * stats.chi2.isf(tail, ndim))
 
 
 def emcee_diagnostics(

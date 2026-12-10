@@ -165,3 +165,35 @@ def test_too_few_points_to_cross_validate():
         check_cross_validation_feasible(50, 9, 60, 3)
     with pytest.raises(ConfigError, match="raise validation.cross_validation_folds or set it to null"):
         check_cross_validation_feasible(5, 9, 2, 3)
+
+
+def test_default_cross_validation_is_skipped_when_infeasible(tmp_path):
+    """10 points, holdout 1: 9 training points allow 8 components; 5 folds leave 8 points (7 components)."""
+    import shutil
+
+    import pandas as pd
+
+    from bayesian_pocketknife.runner import preflight
+
+    from .conftest import edit_yaml
+
+    work = tmp_path / "example"
+    shutil.copytree(EXAMPLE, work, ignore=shutil.ignore_patterns("results"))
+    design = pd.read_csv(work / "design.csv", dtype={"design_id": str}).head(10)
+    design.to_csv(work / "design.csv", index=False)
+    sims = pd.read_csv(work / "simulations.csv", dtype={"design_id": str, "observable_id": str})
+    sims[sims["design_id"].isin(design["design_id"])].to_csv(work / "simulations.csv", index=False)
+    edit_yaml(work / "config.yaml", lambda c: (c["validation"].update(fraction=0.1),
+                                               c["emulator"]["settings"].update(pca_components=8)))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        config = load_config(work / "config.yaml")
+        summary = preflight(config, load_dataset(config))
+    assert summary["cross_validation_folds"] is None
+    assert any("cross-validation check skipped" in str(w.message) for w in caught)
+    edit_yaml(work / "config.yaml", lambda c: c["validation"].update(cross_validation_folds=5))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        config = load_config(work / "config.yaml")
+        with pytest.raises(ConfigError, match="for cross-validation"):
+            preflight(config, load_dataset(config))

@@ -225,3 +225,24 @@ def test_ignoring_dominant_emulator_error_is_detected(example_dir, tmp_path, cap
     calibration = json.loads((run / "closure" / "calibration.json").read_text())
     assert calibration["quantities"]["joint"]["coverage"]["0.95"] < 0.5
     assert json.loads((run / "status.json").read_text())["status"] == "failed"
+
+
+def test_closure_keeps_the_users_optimization_block(example_dir, tmp_path):
+    path = _setup(example_dir, tmp_path)
+
+    def change(c):
+        c["inference"]["settings"].update(initialization="optimized", optimization={"starts": 7, "candidates": 300})
+        c["closure"]["inference"] = {"initialization": "optimized", "nsteps": 1500}
+
+    edit_yaml(path, change)
+    settings = load_config(path).closure_inference_settings()
+    assert (settings.optimization.starts, settings.optimization.candidates, settings.nsteps) == (7, 300, 1500)
+    edit_yaml(path, lambda c: c["closure"].update(inference={"initialization": "prior"}))
+    assert load_config(path).closure_inference_settings().optimization is None
+
+
+def test_a_single_mock_completes(example_dir, tmp_path):
+    record = _run(_setup(example_dir, tmp_path, mocks=1))
+    assert record.status == "completed" and len(record.mocks) == 1
+    assert record.calibration["quantities"]["theta_1"]["bias_standard_error"] is None
+    assert "## Calibration" in (record.run_dir / "summary.md").read_text()

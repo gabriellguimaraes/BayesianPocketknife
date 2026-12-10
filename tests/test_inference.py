@@ -264,9 +264,9 @@ def test_stranded_check_uses_the_gap_at_each_step():
     chain, log_prob, acceptance = _random_chain(np.random.default_rng(0))
     healthy = emcee_diagnostics(chain, log_prob, acceptance, discard=0)
     assert healthy["walker_log_posterior_gap"]["stranded_walkers"] == []
-    assert healthy["walker_log_posterior_gap"]["limit"] == 50.0
+    assert healthy["walker_log_posterior_gap"]["limit"] == pytest.approx(stranded_walker_limit(2))
     shallow = log_prob.copy()
-    shallow[:, 5] -= 20.0  # consistently lower, but within the limit
+    shallow[:, 5] -= 10.0  # consistently lower, but within the limit
     assert emcee_diagnostics(chain, shallow, acceptance, discard=0)["walker_log_posterior_gap"]["stranded_walkers"] == []
     stranded = log_prob.copy()
     stranded[100:150, 3] -= 200.0  # trapped for 1/8 of the run, then recovers: its median is unaffected
@@ -278,9 +278,19 @@ def test_stranded_check_uses_the_gap_at_each_step():
 
 
 def test_stranded_limit_grows_with_dimension():
-    assert stranded_walker_limit(2) == stranded_walker_limit(20) == 50.0
-    assert stranded_walker_limit(100) == pytest.approx(0.5 * stats.chi2.isf(1e-9, 100))
-    assert stranded_walker_limit(100) > 100.0
+    assert stranded_walker_limit(2) == pytest.approx(27.6, abs=0.1)
+    assert stranded_walker_limit(7) == pytest.approx(35.4, abs=0.1)
+    assert stranded_walker_limit(100) == pytest.approx(0.5 * stats.chi2.isf(1e-12, 100))
+    assert stranded_walker_limit(100) > stranded_walker_limit(20) > stranded_walker_limit(2)
+
+
+def test_a_39_nat_stranded_walker_is_flagged_in_two_dimensions():
+    """The case the old 50-nat floor missed (a walker stuck near a prior edge, 39 nats down)."""
+    chain, log_prob, acceptance = _random_chain(np.random.default_rng(1))
+    stuck = log_prob.copy()
+    stuck[:, 2] = np.median(log_prob, axis=1) - 39.0
+    diag = emcee_diagnostics(chain, stuck, acceptance, discard=0)
+    assert diag["walker_log_posterior_gap"]["stranded_walkers"] == [2]
 
 
 def test_nonfinite_autocorrelation_time_is_flagged():

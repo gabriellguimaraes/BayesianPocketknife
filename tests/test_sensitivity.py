@@ -1,0 +1,309 @@
+"""Sensitivity analysis: Sobol indices (SALib) and observable constraints."""
+
+from __future__ import annotations
+
+import json
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from bayesian_pocketknife.cli import main
+from bayesian_pocketknife.config import SensitivityConfig, load_config
+from bayesian_pocketknife.data import load_dataset
+from bayesian_pocketknife.emulator import PCAGPEmulator, Prediction
+from bayesian_pocketknife.sensitivity import (
+    analyse,
+    linearized_constraints,
+    observable_groups,
+    run_sensitivity,
+    sobol_analysis,
+)
+
+from .conftest import EXAMPLE, edit_yaml
+from .test_scale_parameters import _add_scale
+
+
+class LinearEmulator:
+    """y = x B^T + c with negligible variance; components = the inputs."""
+
+    def __init__(self, B, lower, upper, var=1e-12):
+        self.B, self.lower, self.upper, self.var = np.asarray(B, float), np.asarray(lower), np.asarray(upper), var
+        self.c = np.linspace(1.0, 2.0, self.B.shape[0])
+
+    @property
+    def training_bounds(self):
+        return self.lower, self.upper
+
+    def predict_components(self, x):
+        x = np.atleast_2d(x)
+        return x.copy(), np.zeros_like(x)
+
+    def predict_marginal(self, x):
+        mean = np.atleast_2d(x) @ self.B.T + self.c
+        return mean, np.full_like(mean, self.var)
+
+    def predict(self, x):
+        mean, var = self.predict_marginal(x)
+        cov = np.zeros(mean.shape + (mean.shape[1],))
+        cov[:, np.arange(mean.shape[1]), np.arange(mean.shape[1])] = var
+        return Prediction(mean=mean, cov=cov, observable_ids=tuple(f"o{i}" for i in range(mean.shape[1])))
+
+
+@pytest.fixture(scope="module")
+def dataset():
+    return load_dataset(load_config(EXAMPLE / "config.yaml"))
+
+
+def _settings(**kwargs):
+    return SensitivityConfig(**{"samples": 2048, "bootstrap": 50, **kwargs})
+
+
+def _linear(dataset, rng_seed=0):
+    rng = np.random.default_rng(rng_seed)
+    B = rng.normal(size=(dataset.n_observable, 2))
+    lower = np.array([p.lower for p in dataset.parameters])
+    upper = np.array([p.upper for p in dataset.parameters])
+    return LinearEmulator(B, lower, upper)
+
+
+def _indices(result, kind, output):
+    part = result.indices[(result.indices["kind"] == kind) & (result.indices["output"] == output)]
+    return part.set_index("parameter")
+
+
+def test_sobol_indices_of_a_linear_model(dataset):
+    """Uniform inputs: S1 = ST = B_lj^2 w_j^2 / sum_j B_lj^2 w_j^2; groups weight by Var / sigma^2."""
+    emulator = _linear(dataset)
+    result = sobol_analysis(dataset, emulator, _settings(), seed=1)
+    widths2 = (emulator.upper - emulator.lower) ** 2
+    part = emulator.B**2 * widths2
+    analytic = part / part.sum(axis=1, keepdims=True)
+    for l, oid in enumerate(dataset.observable_ids):
+        got = _indices(result, "observable", oid)
+        np.testing.assert_allclose(got["S1"], analytic[l], atol=0.03)
+        np.testing.assert_allclose(got["ST"], analytic[l], atol=0.03)
+        assert (got["S1_conf"] > 0).all()
+    sigma2 = np.diag(dataset.measurement_cov)
+    variance = part.sum(axis=1) / 12
+    groups = np.array(observable_groups(dataset))
+    for group in ("curve", "scalar", "all"):
+        members = np.ones(len(groups), bool) if group == "all" else groups == group
+        w = variance[members] / sigma2[members]
+        expected = (w[:, None] * analytic[members]).sum(axis=0) / w.sum()
+        np.testing.assert_allclose(_indices(result, "group", group)["ST"], expected, atol=0.03)
+    np.testing.assert_allclose(result.outputs["prior_sd_over_measurement_sd"], np.sqrt(variance / sigma2), rtol=0.05)
+    # Components are the inputs themselves: each depends on one parameter only.
+    np.testing.assert_allclose(_indices(result, "component", "PC1")["ST"], [1, 0], atol=0.02)
+
+
+def test_interactions_and_scale_parameters(example_dir):
+    """A scale parameter multiplying the curve group: its index is zero for the scalar observable."""
+    _add_scale(example_dir, [{"group": "curve"}])
+    data = load_dataset(load_config(example_dir / "config.yaml"))
+    emulator = _linear(data)
+    result = sobol_analysis(data, emulator, _settings(second_order=True), seed=2)
+    scalar = _indices(result, "observable", "scalar_a")
+    assert scalar.loc["norm", "ST"] == pytest.approx(0, abs=0.02)
+    curve = _indices(result, "observable", "curve_03")
+    assert curve.loc["norm", "ST"] > 0.01
+    # y = lambda * (linear in theta): lambda interacts with theta, so ST > S1 for it.
+    assert curve.loc["norm", "ST"] - curve.loc["norm", "S1"] > -0.02
+    assert result.second_order is not None and {"parameter_1", "parameter_2", "S2"} <= set(result.second_order)
+    assert result.bounds.set_index("parameter").loc["norm", "kind"] == "scale"
+
+
+def test_sobol_is_clipped_to_the_training_bounds(dataset):
+    emulator = _linear(dataset)
+    emulator.upper = emulator.upper.copy()
+    emulator.upper[0] = emulator.lower[0] + 0.5 * (emulator.upper[0] - emulator.lower[0])
+    bounds = sobol_analysis(dataset, emulator, _settings(samples=64), seed=1).bounds.set_index("parameter")
+    assert bounds.loc["theta_1", "upper"] == pytest.approx(emulator.upper[0])
+    assert bounds.loc["theta_1", "clipped_fraction"] == pytest.approx(0.5)
+    assert bounds.loc["theta_2", "clipped_fraction"] == pytest.approx(0)
+
+
+def test_linearized_constraints_of_a_linear_model(dataset):
+    """Linear model, constant covariance: the Gaussian posterior covariance is exact."""
+    emulator = _linear(dataset)
+    points = np.random.default_rng(0).uniform(emulator.lower, emulator.upper, size=(20, 2))
+    table = linearized_constraints(dataset, emulator, points, emulator_uncertainty=False, by_observable=True)
+    C = np.asarray(dataset.measurement_cov)
+    prior_sd = (emulator.upper - emulator.lower) / np.sqrt(12)
+    P = np.diag(1 / prior_sd**2)
+
+    def sd(index):
+        A = emulator.B[index]
+        info = A.T @ np.linalg.solve(C[np.ix_(index, index)], A) if len(index) else 0
+        return np.sqrt(np.diag(np.linalg.inv(info + P)))
+
+    groups = np.array(observable_groups(dataset))
+    sd_all = sd(np.arange(len(groups)))
+    get = lambda unit, subset: table[(table["unit"] == unit) & (table["subset"] == subset)]["sd"].to_numpy()  # noqa: E731
+    np.testing.assert_allclose(get("all", "all"), sd_all, rtol=1e-5)
+    for group in ("curve", "scalar"):
+        np.testing.assert_allclose(get(group, "only"), sd(np.flatnonzero(groups == group)), rtol=1e-5)
+        np.testing.assert_allclose(get(group, "without"), sd(np.flatnonzero(groups != group)), rtol=1e-5)
+    one = table[(table["unit"] == "curve_02") & (table["subset"] == "without")]
+    np.testing.assert_allclose(one["sd_over_sd_all"], sd(np.flatnonzero(np.array(dataset.observable_ids) != "curve_02"))
+                               / sd_all, rtol=1e-5)
+
+
+def test_responses_of_a_linear_model(dataset):
+    """Response = dy_l/dtheta_j x prior sd_j / measurement sd_l, exactly B_lj w_j / sqrt(12) / sigma_l."""
+    from bayesian_pocketknife.sensitivity import _jacobian, response_profiles
+
+    emulator = _linear(dataset)
+    points = np.random.default_rng(1).uniform(emulator.lower, emulator.upper, size=(15, 2))
+    table = response_profiles(dataset, _jacobian(dataset, emulator, points))
+    sigma = np.sqrt(np.diag(dataset.measurement_cov))
+    expected = emulator.B * ((emulator.upper - emulator.lower) / np.sqrt(12))[None, :] / sigma[:, None]
+    got = table.pivot(index="observable_id", columns="parameter", values="response").loc[
+        list(dataset.observable_ids), list(dataset.parameter_names)]
+    np.testing.assert_allclose(got.to_numpy(), expected, rtol=1e-6)
+    assert np.allclose(table["response_spread"], 0, atol=1e-6)  # linear: the same at every point
+    assert table.set_index("observable_id").loc["scalar_a", "group"].iloc[0] == "scalar"
+
+
+@pytest.mark.parametrize("value", [1000, 3])
+def test_sample_sizes_must_be_powers_of_two(value):
+    with pytest.raises(ValueError, match="power of 2"):
+        SensitivityConfig(samples=value)
+
+
+# ----------------------------------------------------------------------------- with a fitted emulator
+
+
+@pytest.fixture(scope="module")
+def fitted(dataset):
+    config = load_config(EXAMPLE / "config.yaml")
+    emulator = PCAGPEmulator(config.emulator.settings, seed=0).fit(dataset.training_data())
+    return config, emulator
+
+
+def test_gp_draw_bands(dataset, fitted):
+    config, emulator = fitted
+    result = sobol_analysis(dataset, emulator, _settings(samples=512, emulator_draws=5, draw_samples=64), seed=3)
+    table = result.indices
+    assert {"ST_draws_low", "ST_draws_high"} <= set(table.columns)
+    assert table[["ST_draws_low", "ST_draws_high"]].notna().all().all()
+    assert (table["ST_draws_low"] <= table["ST_draws_high"]).all()
+    # This emulator is accurate: the draws scatter around the mean-function indices (MC error at 64 samples).
+    group = table[table["kind"] == "group"]
+    assert ((group["ST"] > group["ST_draws_low"] - 0.15) & (group["ST"] < group["ST_draws_high"] + 0.15)).all()
+
+
+@pytest.mark.slow
+def test_exact_constraints_agree_with_the_linearization(dataset, fitted):
+    config, emulator = fitted
+    edited = config.model_copy(deep=True)
+    edited.inference.settings.nsteps, edited.inference.settings.discard = 2000, 500
+    edited.inference.settings.initialization = "optimized"
+    from bayesian_pocketknife.config import OptimizationSettings
+    from bayesian_pocketknife.inference import run_emcee
+    from bayesian_pocketknife.likelihood import Problem, UniformPrior
+
+    problem = Problem(UniformPrior.from_parameters(dataset.parameters), emulator, dataset.measurement,
+                      dataset.measurement_cov, observable_ids=dataset.observable_ids)
+    edited.inference.settings.optimization = OptimizationSettings()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        posterior = run_emcee(problem, nwalkers=16, nsteps=2000, discard=500, init_seed=1, sampler_seed=2,
+                              initialization="optimized").flat_samples()
+        result = analyse(edited.model_copy(update={"sensitivity": SensitivityConfig(samples=256, constraints="both")}),
+                         dataset, emulator, seed=4, samples=posterior)
+    c = result.constraints.set_index(["method", "unit", "subset", "parameter"])
+    for group in ("curve", "scalar"):
+        for parameter in ("theta_1", "theta_2"):
+            lin = c.loc[("linearized", group, "without", parameter), "sd_over_sd_all"]
+            mcmc = c.loc[("mcmc", group, "without", parameter), "sd_over_sd_all"]
+            assert lin == pytest.approx(mcmc, rel=0.25), (group, parameter, lin, mcmc)
+    assert all(0.85 < v < 1.15 for v in result.info["linearized_sd_over_posterior_sd"].values())
+
+
+def test_exact_constraints_need_a_posterior(dataset, fitted):
+    config, emulator = fitted
+    from bayesian_pocketknife.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="need a posterior"):
+        analyse(config, dataset, emulator, seed=1, samples=None, exact=True)
+
+
+# ----------------------------------------------------------------------------- command line
+
+
+def _small(path, tmp_path):
+    def change(c):
+        c["run"]["output_root"] = str(tmp_path / "results")
+        c["emulator"]["settings"]["optimizer_restarts"] = 1
+        c["inference"]["settings"].update(nsteps=1200, discard=300)
+        c["sensitivity"] = {"samples": 256, "bootstrap": 20, "constraint_points": 20}
+
+    edit_yaml(path, change)
+
+
+def test_prior_based_command(example_dir, tmp_path, capsys):
+    path = example_dir / "config.yaml"
+    _small(path, tmp_path)
+    assert main(["sensitivity", str(path)]) == 0
+    assert "sensitivity analysis completed (prior points)" in capsys.readouterr().out
+    out = next((tmp_path / "results").glob("synthetic_example-sensitivity/*/"))
+    for name in ("summary.md", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv",
+                 "sensitivity/observables.csv", "sensitivity/info.json", "sensitivity/derivatives.csv",
+                 "figures/sensitivity_sobol.png", "figures/sensitivity_sobol_observables.png",
+                 "figures/sensitivity_constraints.png", "figures/sensitivity_constraints_observables.png",
+                 "figures/sensitivity_derivatives.png", "emulator/model.joblib", "provenance.json"):
+        assert (out / name).is_file(), name
+    constraints = pd.read_csv(out / "sensitivity" / "constraints.csv")
+    assert set(constraints["kind"]) == {"all", "group", "observable"}  # by_observable is on by default
+    info = json.loads((out / "sensitivity" / "info.json").read_text())
+    assert info["mode"] == "prior" and info["constraint_methods"] == ["linearized"]
+    assert json.loads((out / "status.json").read_text())["status"] == "completed"
+    assert main(["sensitivity", str(path), "--exact"]) == 2
+    assert "need a posterior" in capsys.readouterr().err
+    assert main(["sensitivity"]) == 2
+
+
+@pytest.mark.slow
+def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
+    from bayesian_pocketknife.runner import run_analysis
+
+    path = example_dir / "config.yaml"
+    _small(path, tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(path)
+    assert "sensitivity" in record.timings
+    summary = (record.run_dir / "summary.md").read_text()
+    assert "## Sensitivity" in summary and "Total Sobol indices by observable group" in summary
+    stage = pd.read_csv(record.run_dir / "sensitivity" / "constraints.csv")
+    assert main(["sensitivity", "--run", str(record.run_dir)]) == 0
+    out = next((tmp_path / "results").glob("synthetic_example-sensitivity/*/"))
+    again = pd.read_csv(out / "sensitivity" / "constraints.csv")
+    # Same emulator, posterior and seed: the standalone analysis reproduces the run stage.
+    pd.testing.assert_frame_equal(stage, again)
+    edit_yaml(path, lambda c: c["sensitivity"].update(enabled=False))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert "sensitivity" not in run_analysis(path).timings
+
+
+def test_exact_reruns_always_start_optimized(dataset, fitted, monkeypatch):
+    """Even with initialization: prior in the configuration (prior starts can strand walkers)."""
+    import bayesian_pocketknife.inference as inference
+
+    config, emulator = fitted
+    assert config.inference.settings.initialization == "prior"
+    calls = []
+
+    def fake(problem, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(inference, "run_emcee", fake)
+    from bayesian_pocketknife.sensitivity import exact_constraints
+
+    with pytest.raises(RuntimeError, match="stop"):
+        exact_constraints(config, dataset, emulator, np.zeros((10, 2)), seed=1)
+    assert calls[0]["initialization"] == "optimized" and calls[0]["optimization"] is not None

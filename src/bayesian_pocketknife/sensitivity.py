@@ -1,0 +1,942 @@
+"""Sensitivity analysis: which parameters drive the observables, and which observables constrain
+the parameters.
+
+**Sobol indices** (variance-based global sensitivity, computed with SALib):
+
+- The inputs are all parameters, emulated and scale, drawn from their priors.  The emulated
+  parameters are clipped to the emulator's training bounds, so the emulator never extrapolates.
+- The model is the emulator mean times the scale factors.
+- For every observable and every retained principal component, the first-order index S1 is
+  the variance share of a parameter alone, and the total index ST includes its interactions.
+- **Group indices** combine the observables of a group (and ``all``), weighted by their variance
+  over the prior in units of the measurement standard deviation:
+  S_group = sum_l V_l S_l / sum_l V_l, with V_l = Var(y_l) / sigma_l^2.
+- **Uncertainty:** confidence intervals from SALib's bootstrap.  Optionally the indices are also
+  recomputed on joint draws of the emulator's GP functions (emulator-uncertainty bands).  The
+  PCA truncation error is not a function of the parameters and is not part of the draws; its
+  size is in the emulator-variance share.
+
+**Constraints**, which observables constrain which parameters:
+
+- *fast*: a linearized (Fisher-information) Gaussian approximation.  With J(theta) the Jacobian
+  of the model mean and C(theta) = C_meas + F C_emu F the likelihood covariance, the information
+  of a set S of observables is I_S = mean over points of J_S^T C_SS^-1 J_S.  The points are
+  posterior draws (after inference) or prior draws (before any data).
+- The approximate posterior covariance is (I_S + P)^-1, with P the prior precision (uniform:
+  12 / width^2).  It ignores the parameter dependence of C and is accurate when the posterior is
+  close to Gaussian.
+- *exact*: the MCMC rerun with each observable group left out (needs a posterior).
+- **Reported per group (and optionally per observable):**
+  - the sd with the group *alone*, relative to the prior sd;
+  - the sd *without* the group, relative to the sd with all observables.  This is the group's
+    unique contribution.
+"""
+
+from __future__ import annotations
+
+import logging
+import traceback
+import warnings
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .config import Config, SensitivityConfig, load_config
+from .data import Dataset, load_dataset
+from .errors import ConfigError
+
+logger = logging.getLogger("bayesian_pocketknife")
+
+#: Central finite-difference step for the Jacobian, relative to each parameter's range.
+FD_STEP = 1e-4
+ALL = "all"
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def observable_groups(dataset: Dataset) -> list[str]:
+    """Group of each observable; an observable without a group is its own group."""
+    table = dataset.observables
+    return [g if isinstance(g, str) and g else o for g, o in zip(table["group"], table["observable_id"])]
+
+
+def _group_index(dataset: Dataset) -> dict[str, np.ndarray]:
+    groups = observable_groups(dataset)
+    order = list(dict.fromkeys(groups))
+    return {g: np.flatnonzero(np.array(groups) == g) for g in order}
+
+
+def scale_factors(dataset: Dataset, theta: np.ndarray) -> np.ndarray:
+    """Per-observable scale factors at full parameter points, (n, m); ones without scale parameters."""
+    theta = np.atleast_2d(theta)
+    factors = np.ones((theta.shape[0], dataset.n_observable))
+    for j, parameter in enumerate(dataset.parameters):
+        if parameter.is_scale:
+            factors *= theta[:, [j]] ** dataset.scale_powers[parameter.name][None, :]
+    return factors
+
+
+def sobol_bounds(dataset: Dataset, emulator) -> pd.DataFrame:
+    """Ranges sampled for the Sobol analysis: the prior, clipped to the training bounds."""
+    lower, upper = emulator.training_bounds
+    rows, k = [], 0
+    for parameter in dataset.parameters:
+        lo, hi = parameter.lower, parameter.upper
+        if not parameter.is_scale:
+            lo, hi = max(lo, float(lower[k])), min(hi, float(upper[k]))
+            k += 1
+        rows.append({"parameter": parameter.name, "kind": "scale" if parameter.is_scale else "emulated",
+                     "prior_lower": parameter.lower, "prior_upper": parameter.upper, "lower": lo, "upper": hi,
+                     "clipped_fraction": 1 - (hi - lo) / (parameter.upper - parameter.lower)})
+    return pd.DataFrame(rows)
+
+
+def _model_mean(dataset: Dataset, emulator, theta: np.ndarray, batch: int = 20000):
+    """Emulator mean times scale factors and the predictive variance, at full parameter points."""
+    means, variances = [], []
+    for start in range(0, len(theta), batch):
+        chunk = theta[start:start + batch]
+        mean, var = emulator.predict_marginal(chunk[:, dataset.emulated_index])
+        factors = scale_factors(dataset, chunk)
+        means.append(mean * factors)
+        variances.append(var * factors**2)
+    return np.concatenate(means), np.concatenate(variances)
+
+
+# --------------------------------------------------------------------------- Sobol (SALib)
+
+
+def _salib_problem(bounds: pd.DataFrame) -> dict[str, Any]:
+    return {"num_vars": len(bounds), "names": bounds["parameter"].tolist(),
+            "bounds": bounds[["lower", "upper"]].to_numpy().tolist()}
+
+
+def _analyze(problem, Y: np.ndarray, second_order: bool, resamples: int, seed: int) -> dict[str, np.ndarray]:
+    """SALib Sobol indices of every column of Y, with the bootstrap resamples (shared across columns)."""
+    from SALib.analyze import sobol
+
+    D = problem["num_vars"]
+    n_out = Y.shape[1]
+    out = {key: np.zeros((n_out, D)) for key in ("S1", "S1_conf", "ST", "ST_conf")}
+    out["S1_all"] = np.zeros((n_out, resamples, D))
+    out["ST_all"] = np.zeros((n_out, resamples, D))
+    if second_order:
+        out["S2"] = np.zeros((n_out, D, D))
+        out["S2_conf"] = np.zeros((n_out, D, D))
+    for i in range(n_out):
+        if np.ptp(Y[:, i]) <= 1e-12 * max(1.0, float(np.abs(Y[:, i]).max())):
+            continue  # constant output: no variance to apportion
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = sobol.analyze(problem, Y[:, i], calc_second_order=second_order, num_resamples=resamples,
+                              keep_resamples=True, seed=seed)
+        for key in ("S1", "S1_conf", "ST", "ST_conf"):
+            out[key][i] = r[key]
+        out["S1_all"][i] = r["S1_conf_all"]
+        out["ST_all"][i] = r["ST_conf_all"]
+        if second_order:
+            out["S2"][i] = np.nan_to_num(r["S2"])
+            out["S2_conf"][i] = np.nan_to_num(r["S2_conf"])
+    return out
+
+
+def _aggregate(indices: dict[str, np.ndarray], weights: np.ndarray, members: dict[str, np.ndarray]):
+    """Variance-weighted group indices; confidence half-widths from the shared bootstrap resamples."""
+    z = 1.959963984540054
+    result = {}
+    for name, idx in members.items():
+        w = weights[idx]
+        if w.sum() <= 0:
+            result[name] = None
+            continue
+        w = w / w.sum()
+        entry = {}
+        for key in ("S1", "ST"):
+            entry[key] = w @ indices[key][idx]
+            entry[f"{key}_conf"] = z * np.einsum("l,lrd->rd", w, indices[f"{key}_all"][idx]).std(axis=0, ddof=1)
+        if "S2" in indices:
+            entry["S2"] = np.einsum("l,lij->ij", w, indices["S2"][idx])
+        result[name] = entry
+    return result
+
+
+@dataclass(eq=False)
+class SobolResult:
+    bounds: pd.DataFrame
+    indices: pd.DataFrame  # long: output, kind, parameter, S1, S1_conf, ST, ST_conf[, draw bands]
+    outputs: pd.DataFrame  # per observable: group, prior spread / measurement sd, emulator variance share
+    second_order: pd.DataFrame | None = None
+    settings: dict[str, Any] = field(default_factory=dict)
+
+
+def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed: int) -> SobolResult:
+    """Sobol indices of the observables, principal components and observable groups."""
+    from SALib.sample import sobol as sobol_sample
+
+    bounds = sobol_bounds(dataset, emulator)
+    problem = _salib_problem(bounds)
+    names = problem["names"]
+    seeds = np.random.SeedSequence(seed).generate_state(4)
+    X = sobol_sample.sample(problem, settings.samples, calc_second_order=settings.second_order,
+                            seed=int(seeds[0]))
+    mean, var = _model_mean(dataset, emulator, X)
+    components, _ = emulator.predict_components(X[:, dataset.emulated_index])
+    sigma = np.sqrt(np.diag(dataset.measurement_cov))
+    resample_seed = int(seeds[1]) or 1  # SALib treats seed 0 as unseeded
+
+    obs = _analyze(problem, mean, settings.second_order, settings.bootstrap, resample_seed)
+    comp = _analyze(problem, components, settings.second_order, settings.bootstrap, resample_seed)
+    weights = mean.var(axis=0) / sigma**2
+    members = {**_group_index(dataset), ALL: np.arange(dataset.n_observable)}
+    groups = _aggregate(obs, weights, members)
+
+    rows: list[dict[str, Any]] = []
+
+    def add(kind, output, entry):
+        for j, name in enumerate(names):
+            rows.append({"kind": kind, "output": output, "parameter": name, "S1": entry["S1"][j],
+                         "S1_conf": entry["S1_conf"][j], "ST": entry["ST"][j], "ST_conf": entry["ST_conf"][j]})
+
+    for name, entry in groups.items():
+        if entry is not None:
+            add("group", name, entry)
+    for i, oid in enumerate(dataset.observable_ids):
+        add("observable", oid, {key: obs[key][i] for key in ("S1", "S1_conf", "ST", "ST_conf")})
+    for i in range(components.shape[1]):
+        add("component", f"PC{i + 1}", {key: comp[key][i] for key in ("S1", "S1_conf", "ST", "ST_conf")})
+    table = pd.DataFrame(rows)
+
+    if settings.emulator_draws > 0:
+        table = _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds[2:])
+
+    second = None
+    if settings.second_order:
+        second_rows = []
+        for name, entry in groups.items():
+            if entry is None:
+                continue
+            for a in range(len(names)):
+                for b in range(a + 1, len(names)):
+                    second_rows.append({"kind": "group", "output": name, "parameter_1": names[a],
+                                        "parameter_2": names[b], "S2": entry["S2"][a, b]})
+        for i, oid in enumerate(dataset.observable_ids):
+            for a in range(len(names)):
+                for b in range(a + 1, len(names)):
+                    second_rows.append({"kind": "observable", "output": oid, "parameter_1": names[a],
+                                        "parameter_2": names[b], "S2": obs["S2"][i, a, b],
+                                        "S2_conf": obs["S2_conf"][i, a, b]})
+        second = pd.DataFrame(second_rows)
+
+    outputs = pd.DataFrame({
+        "observable_id": dataset.observable_ids,
+        "group": observable_groups(dataset),
+        "prior_sd_over_measurement_sd": np.sqrt(weights),
+        "emulator_variance_share": var.mean(axis=0) / (mean.var(axis=0) + var.mean(axis=0)),
+    })
+    info = {"samples": settings.samples, "evaluations": int(len(X)), "second_order": settings.second_order,
+            "bootstrap": settings.bootstrap, "emulator_draws": settings.emulator_draws,
+            "draw_samples": settings.draw_samples if settings.emulator_draws else None}
+    return SobolResult(bounds=bounds, indices=table, outputs=outputs, second_order=second, settings=info)
+
+
+def _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds) -> pd.DataFrame:
+    """Recompute the indices on joint GP function draws; 2.5-97.5% bands over the draws."""
+    from SALib.sample import sobol as sobol_sample
+
+    X = sobol_sample.sample(problem, settings.draw_samples, calc_second_order=False, seed=int(seeds[0]))
+    rng = np.random.default_rng(int(seeds[1]))
+    draws = emulator.sample_component_functions(X[:, dataset.emulated_index], settings.emulator_draws, rng)
+    factors = scale_factors(dataset, X)
+    collected: dict[tuple[str, str], list[np.ndarray]] = {}
+    for d in range(settings.emulator_draws):
+        u = draws[d]
+        y = emulator.outputs_from_components(u) * factors
+        obs = _analyze(problem, y, False, 10, 1)
+        comp = _analyze(problem, u, False, 10, 1)
+        groups = _aggregate(obs, y.var(axis=0) / sigma**2, members)
+        for name, entry in groups.items():
+            if entry is not None:
+                collected.setdefault(("group", name), []).append(np.stack([entry["S1"], entry["ST"]]))
+        for i, oid in enumerate(dataset.observable_ids):
+            collected.setdefault(("observable", oid), []).append(np.stack([obs["S1"][i], obs["ST"][i]]))
+        for i in range(u.shape[1]):
+            collected.setdefault(("component", f"PC{i + 1}"), []).append(np.stack([comp["S1"][i], comp["ST"][i]]))
+    bands = []
+    names = problem["names"]
+    for (kind, output), values in collected.items():
+        values = np.array(values)  # (draws, 2, D)
+        lo, hi = np.percentile(values, [2.5, 97.5], axis=0)
+        for j, name in enumerate(names):
+            bands.append({"kind": kind, "output": output, "parameter": name,
+                          "S1_draws_low": lo[0, j], "S1_draws_high": hi[0, j],
+                          "ST_draws_low": lo[1, j], "ST_draws_high": hi[1, j]})
+    return table.merge(pd.DataFrame(bands), on=["kind", "output", "parameter"], how="left")
+
+
+# --------------------------------------------------------------------------- constraints
+
+
+def _prior_sd(dataset: Dataset) -> np.ndarray:
+    return np.array([(p.upper - p.lower) / np.sqrt(12.0) for p in dataset.parameters])
+
+
+def _jacobian(dataset: Dataset, emulator, theta: np.ndarray) -> np.ndarray:
+    """Central-difference Jacobian of the model mean, (n_point, m, D), staying inside the prior."""
+    lower = np.array([p.lower for p in dataset.parameters])
+    upper = np.array([p.upper for p in dataset.parameters])
+    n, D = theta.shape
+    h = FD_STEP * (upper - lower)
+    plus = np.repeat(theta[:, None, :], D, axis=1)
+    minus = plus.copy()
+    idx = np.arange(D)
+    plus[:, idx, idx] = np.minimum(theta + h, upper)
+    minus[:, idx, idx] = np.maximum(theta - h, lower)
+    step = plus[:, idx, idx] - minus[:, idx, idx]  # (n, D)
+    f_plus, _ = _model_mean(dataset, emulator, plus.reshape(-1, D))
+    f_minus, _ = _model_mean(dataset, emulator, minus.reshape(-1, D))
+    diff = (f_plus - f_minus).reshape(n, D, -1) / step[:, :, None]
+    return np.swapaxes(diff, 1, 2)
+
+
+def _likelihood_covariances(dataset: Dataset, emulator, theta: np.ndarray, emulator_uncertainty: bool) -> np.ndarray:
+    C = np.asarray(dataset.measurement_cov)
+    if not emulator_uncertainty:
+        return np.broadcast_to(C, (theta.shape[0],) + C.shape)
+    prediction = emulator.predict(theta[:, dataset.emulated_index])
+    factors = scale_factors(dataset, theta)
+    return C + prediction.cov * factors[:, :, None] * factors[:, None, :]
+
+
+def _information(J: np.ndarray, C: np.ndarray, subset: np.ndarray) -> np.ndarray:
+    """Mean over points of J_S^T C_SS^-1 J_S."""
+    Js = J[:, subset, :]
+    Cs = C[:, subset][:, :, subset]
+    return np.mean(np.swapaxes(Js, 1, 2) @ np.linalg.solve(Cs, Js), axis=0)
+
+
+def _gaussian_sd(information: np.ndarray, prior_sd: np.ndarray) -> np.ndarray:
+    return np.sqrt(np.diag(np.linalg.inv(information + np.diag(1.0 / prior_sd**2))))
+
+
+def constraint_units(dataset: Dataset, by_observable: bool) -> list[tuple[str, str, np.ndarray]]:
+    """(kind, name, observable indices) for every group, and every observable if requested."""
+    units = [("group", name, idx) for name, idx in _group_index(dataset).items()]
+    if by_observable:
+        units += [("observable", oid, np.array([i])) for i, oid in enumerate(dataset.observable_ids)]
+    return units
+
+
+def response_profiles(dataset: Dataset, J: np.ndarray) -> pd.DataFrame:
+    """How many measurement sd each observable moves per prior sd of each parameter (signed), from the
+    Jacobian at the analysis points: mean and spread over the points."""
+    sigma = np.sqrt(np.diag(dataset.measurement_cov))
+    R = J * _prior_sd(dataset)[None, None, :] / sigma[None, :, None]  # (n_point, m, D)
+    mean, spread = R.mean(axis=0), R.std(axis=0)
+    groups = observable_groups(dataset)
+    rows = []
+    for l, oid in enumerate(dataset.observable_ids):
+        for j, parameter in enumerate(dataset.parameter_names):
+            rows.append({"observable_id": oid, "group": groups[l], "parameter": parameter,
+                         "response": mean[l, j], "response_spread": spread[l, j]})
+    return pd.DataFrame(rows)
+
+
+def linearized_constraints(dataset: Dataset, emulator, points: np.ndarray, emulator_uncertainty: bool,
+                           by_observable: bool, J: np.ndarray | None = None) -> pd.DataFrame:
+    """Approximate posterior sd of each parameter with each observable set alone, and without it."""
+    if J is None:
+        J = _jacobian(dataset, emulator, points)
+    C = _likelihood_covariances(dataset, emulator, points, emulator_uncertainty)
+    prior_sd = _prior_sd(dataset)
+    m = dataset.n_observable
+    everything = np.arange(m)
+    sd_all = _gaussian_sd(_information(J, C, everything), prior_sd)
+    rows = []
+
+    def add(kind, name, subset_kind, sd):
+        for j, parameter in enumerate(dataset.parameter_names):
+            rows.append({"kind": kind, "unit": name, "subset": subset_kind, "parameter": parameter,
+                         "method": "linearized", "sd": sd[j], "sd_over_prior_sd": sd[j] / prior_sd[j],
+                         "sd_over_sd_all": sd[j] / sd_all[j]})
+
+    add("all", ALL, "all", sd_all)
+    for kind, name, idx in constraint_units(dataset, by_observable):
+        add(kind, name, "only", _gaussian_sd(_information(J, C, idx), prior_sd))
+        rest = np.setdiff1d(everything, idx)
+        sd_without = prior_sd.copy() if rest.size == 0 else _gaussian_sd(_information(J, C, rest), prior_sd)
+        add(kind, name, "without", sd_without)
+    return pd.DataFrame(rows)
+
+
+class ObservableSubset:
+    """An emulator restricted to some observables (for leave-out inference)."""
+
+    def __init__(self, emulator, index: np.ndarray) -> None:
+        self.emulator = emulator
+        self.index = np.asarray(index)
+
+    def predict(self, points):
+        p = self.emulator.predict(points)
+        i = self.index
+        return replace(p, mean=p.mean[:, i], cov=p.cov[:, i][:, :, i],
+                       observable_ids=tuple(p.observable_ids[k] for k in i), component_mean=None, component_var=None)
+
+
+def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.ndarray, seed: int) -> pd.DataFrame:
+    """Posterior sd with each observable group left out, by rerunning the MCMC.
+
+    The reruns use inference.settings, but always start from optimized positions (with the
+    configured optimization settings, or the defaults). Leaving observables out moves and widens
+    the posterior, and walkers started from the prior can strand in a low-probability region
+    without crossing the stranded-walker threshold, which inflates the sd.
+    """
+    from .config import OptimizationSettings
+    from .inference import OptimizedStart, run_emcee
+    from .likelihood import Problem, UniformPrior
+
+    settings = config.inference.settings
+    start = OptimizedStart(**(settings.optimization or OptimizationSettings()).model_dump())
+    prior_sd = _prior_sd(dataset)
+    sd_all = samples.std(axis=0)
+    rows = []
+    for j, parameter in enumerate(dataset.parameter_names):
+        rows.append({"kind": "all", "unit": ALL, "subset": "all", "parameter": parameter, "method": "mcmc",
+                     "sd": sd_all[j], "sd_over_prior_sd": sd_all[j] / prior_sd[j], "sd_over_sd_all": 1.0})
+    units = [u for u in constraint_units(dataset, False)]
+    seeds = np.random.SeedSequence([seed, 3]).generate_state(2 * len(units))
+    for u, (kind, name, idx) in enumerate(units):
+        rest = np.setdiff1d(np.arange(dataset.n_observable), idx)
+        if rest.size == 0:
+            continue
+        problem = Problem(
+            UniformPrior.from_parameters(dataset.parameters),
+            ObservableSubset(emulator, rest),
+            dataset.measurement[rest],
+            np.asarray(dataset.measurement_cov)[np.ix_(rest, rest)],
+            emulator_uncertainty=config.likelihood.emulator_uncertainty,
+            scale_powers={k: v[rest] for k, v in dataset.scale_powers.items()},
+        )
+        logger.info("sensitivity: MCMC without group %s", name)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = run_emcee(
+                problem, nwalkers=settings.nwalkers, nsteps=settings.nsteps, discard=settings.discard,
+                thin=settings.thin, init_seed=int(seeds[2 * u]), sampler_seed=int(seeds[2 * u + 1]),
+                initialization="optimized", optimization=start,
+                moves=[(m.type, m.weight) for m in settings.moves],
+            )
+        sd = result.flat_samples().std(axis=0)
+        flags = "; ".join(result.diagnostics["flags"])
+        for j, parameter in enumerate(dataset.parameter_names):
+            rows.append({"kind": kind, "unit": name, "subset": "without", "parameter": parameter, "method": "mcmc",
+                         "sd": sd[j], "sd_over_prior_sd": sd[j] / prior_sd[j], "sd_over_sd_all": sd[j] / sd_all[j],
+                         "sampler_flags": flags})
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------- the analysis
+
+
+@dataclass(eq=False)
+class SensitivityResult:
+    mode: str  # "posterior" or "prior"
+    sobol: SobolResult
+    constraints: pd.DataFrame
+    info: dict[str, Any]
+    #: Signed response of each observable to each parameter (measurement sd per prior sd).
+    responses: pd.DataFrame | None = None
+    figures: list[str] = field(default_factory=list)
+
+    def save(self, directory: Path) -> None:
+        import json
+
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        self.sobol.indices.to_csv(directory / "sobol_indices.csv", index=False)
+        self.sobol.outputs.to_csv(directory / "observables.csv", index=False)
+        self.sobol.bounds.to_csv(directory / "sobol_bounds.csv", index=False)
+        if self.sobol.second_order is not None:
+            self.sobol.second_order.to_csv(directory / "sobol_second_order.csv", index=False)
+        self.constraints.to_csv(directory / "constraints.csv", index=False)
+        if self.responses is not None:
+            self.responses.to_csv(directory / "derivatives.csv", index=False)
+        (directory / "info.json").write_text(json.dumps(self.info, indent=2, default=float) + "\n")
+
+
+def analyse(
+    config: Config,
+    dataset: Dataset,
+    emulator,
+    seed: int,
+    samples: np.ndarray | None = None,
+    exact: bool | None = None,
+) -> SensitivityResult:
+    """Sobol indices and constraints.  With posterior ``samples`` the constraints are evaluated at
+    posterior draws; without, at prior draws inside the training bounds (no data used)."""
+    settings = config.sensitivity
+    if exact is None:
+        exact = settings.constraints in ("exact", "both")
+    fast = exact is False or settings.constraints in ("fast", "both")
+    if exact and samples is None:
+        raise ConfigError("exact constraints rerun the inference and need a posterior: use them in `bpk run` or "
+                          "with `bpk sensitivity --run <run directory>`")
+    seeds = np.random.SeedSequence(seed).generate_state(3)
+    logger.info("sensitivity: Sobol indices (%d base samples)", settings.samples)
+    sobol = sobol_analysis(dataset, emulator, settings, int(seeds[0]))
+    rng = np.random.default_rng(int(seeds[1]))
+    mode = "posterior" if samples is not None else "prior"
+    if samples is not None:
+        points = samples[rng.choice(len(samples), size=min(settings.constraint_points, len(samples)), replace=False)]
+    else:
+        b = sobol.bounds
+        points = rng.uniform(b["lower"].to_numpy(), b["upper"].to_numpy(),
+                             size=(settings.constraint_points, len(b)))
+    tables = []
+    J = _jacobian(dataset, emulator, points)
+    responses = response_profiles(dataset, J)
+    if fast:
+        logger.info("sensitivity: linearized constraints at %d %s points", len(points), mode)
+        tables.append(linearized_constraints(dataset, emulator, points, config.likelihood.emulator_uncertainty,
+                                             settings.by_observable, J=J))
+    if exact:
+        tables.append(exact_constraints(config, dataset, emulator, samples, int(seeds[2])))
+    constraints = pd.concat(tables, ignore_index=True)
+    info: dict[str, Any] = {
+        "mode": mode,
+        "sobol": sobol.settings,
+        "constraint_points": int(len(points)),
+        "constraint_methods": sorted(constraints["method"].unique().tolist()),
+        "emulator_uncertainty_in_likelihood": config.likelihood.emulator_uncertainty,
+        # Prior range removed by clipping to the training bounds (fractions above 1%).
+        "clipped_to_training_bounds": {
+            row.parameter: round(float(row.clipped_fraction), 4)
+            for row in sobol.bounds.itertuples() if row.clipped_fraction > 0.01
+        },
+    }
+    if samples is not None and fast:
+        lin = constraints[(constraints["method"] == "linearized") & (constraints["subset"] == "all")]
+        info["linearized_sd_over_posterior_sd"] = dict(zip(lin["parameter"], (lin["sd"].to_numpy()
+                                                                               / samples.std(axis=0)).round(3)))
+    return SensitivityResult(mode=mode, sobol=sobol, constraints=constraints, info=info, responses=responses)
+
+
+# --------------------------------------------------------------------------- figures
+
+
+def plot_sobol(result: SensitivityResult, path: Path) -> str:
+    """Heatmap of total indices (first-order in brackets): observable groups x parameters."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .report import _save
+
+    table = result.sobol.indices[result.sobol.indices["kind"] == "group"]
+    groups = list(dict.fromkeys(table["output"]))
+    params = list(dict.fromkeys(table["parameter"]))
+    ST = table.pivot(index="output", columns="parameter", values="ST").loc[groups, params].to_numpy()
+    S1 = table.pivot(index="output", columns="parameter", values="S1").loc[groups, params].to_numpy()
+    fig, ax = plt.subplots(figsize=(1.0 + 0.9 * len(params), 0.9 + 0.45 * len(groups)))
+    image = ax.imshow(np.clip(ST, 0, 1), vmin=0, vmax=1, cmap="Blues", aspect="auto")
+    for i in range(len(groups)):
+        for j in range(len(params)):
+            ax.text(j, i, f"{ST[i, j]:.2f}\n({S1[i, j]:.2f})", ha="center", va="center", fontsize=7,
+                    color="white" if ST[i, j] > 0.6 else "black")
+    ax.set_xticks(range(len(params)), params, rotation=45, ha="right")
+    ax.set_yticks(range(len(groups)), groups)
+    fig.colorbar(image, ax=ax, label="total Sobol index")
+    ax.set_title("Which parameters drive each group: total index (first-order)", fontsize=9)
+    return _save(fig, path)
+
+
+def plot_constraints(result: SensitivityResult, path: Path) -> str:
+    """Two heatmaps per method: sd with the group alone / prior sd, and sd without it / sd with all."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .report import _save
+
+    table = result.constraints[result.constraints["kind"] == "group"]
+    method = "linearized" if "linearized" in set(table["method"]) else "mcmc"
+    table = table[table["method"] == method]
+    groups = list(dict.fromkeys(table["unit"]))
+    params = list(dict.fromkeys(table["parameter"]))
+    only = table[table["subset"] == "only"]
+    without = table[table["subset"] == "without"]
+    panels = []
+    if len(only):
+        panels.append((only.pivot(index="unit", columns="parameter", values="sd_over_prior_sd").loc[groups, params],
+                       "group alone: sd / prior sd\n(small = the group constrains it)", "Greens_r", (0, 1)))
+    panels.append((without.pivot(index="unit", columns="parameter", values="sd_over_sd_all").loc[groups, params],
+                   "without the group: sd / sd with all\n(large = the group is needed)", "Oranges", (1, None)))
+    fig, axes = plt.subplots(1, len(panels), figsize=(len(panels) * (1.6 + 0.8 * len(params)),
+                                                      1.6 + 0.45 * len(groups)), squeeze=False, layout="constrained")
+    for ax, (frame, title, cmap, (vmin, vmax)) in zip(axes[0], panels):
+        values = frame.to_numpy()
+        top = vmax if vmax is not None else max(1.5, float(np.nanmax(values)))
+        ax.imshow(values, vmin=vmin, vmax=top, cmap=cmap, aspect="auto")
+        for i in range(values.shape[0]):
+            for j in range(values.shape[1]):
+                shade = (values[i, j] - vmin) / (top - vmin)
+                dark = shade < 0.35 if cmap.endswith("_r") else shade > 0.6
+                ax.text(j, i, f"{values[i, j]:.2f}", ha="center", va="center", fontsize=7,
+                        color="white" if dark else "black")
+        ax.set_xticks(range(len(params)), params, rotation=45, ha="right")
+        ax.set_yticks(range(len(groups)), groups)
+        ax.set_title(title, fontsize=8)
+    fig.suptitle(f"Which observable groups constrain which parameters ({method}, {result.mode} points)",
+                 fontsize=9)
+    return _save(fig, path)
+
+
+def _group_layout(result: SensitivityResult):
+    """Observables of each group, in file order, and a panel grid for them."""
+    outputs = result.sobol.outputs
+    groups = list(dict.fromkeys(outputs["group"]))
+    members = {g: outputs.loc[outputs["group"] == g, "observable_id"].tolist() for g in groups}
+    cols = min(3, len(groups))
+    rows = -(-len(groups) // cols)
+    return groups, members, rows, cols
+
+
+def _parameter_colors(names) -> dict[str, Any]:
+    import matplotlib.pyplot as plt
+
+    cycle = plt.get_cmap("tab10")
+    return {name: cycle(j % 10) for j, name in enumerate(names)}
+
+
+def plot_sobol_observables(result: SensitivityResult, path: Path) -> str:
+    """Total (solid, with 95% bootstrap band) and first-order (dotted) indices along the observables."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .report import _save
+
+    table = result.sobol.indices[result.sobol.indices["kind"] == "observable"]
+    params = list(dict.fromkeys(table["parameter"]))
+    colors = _parameter_colors(params)
+    shown = [p for p in params if table.loc[table["parameter"] == p, "ST"].max() >= 0.01]
+    groups, members, rows, cols = _group_layout(result)
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.0 * rows), squeeze=False, layout="constrained")
+    for ax, group in zip(axes.ravel(), groups):
+        ids = members[group]
+        x = np.arange(len(ids))
+        part = table.set_index(["output", "parameter"])
+        for p in shown:
+            st = part.loc[[(o, p) for o in ids], "ST"].to_numpy()
+            conf = part.loc[[(o, p) for o in ids], "ST_conf"].to_numpy()
+            s1 = part.loc[[(o, p) for o in ids], "S1"].to_numpy()
+            ax.plot(x, st, "o-", color=colors[p], lw=1.4, ms=3, label=p)
+            ax.fill_between(x, st - conf, st + conf, color=colors[p], alpha=0.15, lw=0)
+            ax.plot(x, s1, ":", color=colors[p], lw=1.2)
+        ax.set_title(group, fontsize=9)
+        ax.set_ylim(-0.02, 1.05)
+        ax.set_xticks(x, ids, rotation=60, ha="right", fontsize=6)
+        ax.set_xlim(-0.5, len(ids) - 0.5)
+    for ax in axes.ravel()[len(groups):]:
+        ax.axis("off")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Sobol index")
+    handles, labels = axes.ravel()[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside right center", fontsize=8,
+               title="total (solid)\nfirst-order (dotted)", title_fontsize=7)
+    omitted = [p for p in params if p not in shown]
+    fig.suptitle("Sobol indices by observable" + (f" (omitted, ST < 0.01 everywhere: {', '.join(omitted)})"
+                                                  if omitted else ""), fontsize=9)
+    return _save(fig, path)
+
+
+def plot_constraints_observables(result: SensitivityResult, path: Path) -> str | None:
+    """The constraint heatmaps with one row per observable (linearized analysis)."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .report import _save
+
+    c = result.constraints
+    table = c[(c["kind"] == "observable") & (c["method"] == "linearized")]
+    if table.empty:
+        return None
+    groups, members, _, _ = _group_layout(result)
+    ids = [o for g in groups for o in members[g]]
+    params = list(dict.fromkeys(table["parameter"]))
+    panels = [
+        (table[table["subset"] == "only"].pivot(index="unit", columns="parameter", values="sd_over_prior_sd")
+         .loc[ids, params], "observable alone: sd / prior sd\n(small = it constrains the parameter alone)",
+         "Greens_r", 0.0, 1.0),
+        (table[table["subset"] == "without"].pivot(index="unit", columns="parameter", values="sd_over_sd_all")
+         .loc[ids, params], "without the observable: sd / sd with all\n(above 1 = not replaced by the others)",
+         "Oranges", 1.0, None),
+    ]
+    annotate = len(ids) <= 60 and len(params) <= 12
+    fig, axes = plt.subplots(1, 2, figsize=(2 * (1.8 + 0.75 * len(params)), 1.5 + 0.24 * len(ids)), squeeze=False,
+                             layout="constrained")
+    boundaries = np.cumsum([len(members[g]) for g in groups])[:-1] - 0.5
+    for ax, (frame, title, cmap, vmin, vmax) in zip(axes[0], panels):
+        values = frame.to_numpy()
+        top = vmax if vmax is not None else max(1.2, float(np.nanmax(values)))
+        image = ax.imshow(values, vmin=vmin, vmax=top, cmap=cmap, aspect="auto")
+        if annotate:
+            for i in range(values.shape[0]):
+                for j in range(values.shape[1]):
+                    shade = (values[i, j] - vmin) / (top - vmin)
+                    dark = shade < 0.35 if cmap.endswith("_r") else shade > 0.6
+                    ax.text(j, i, f"{values[i, j]:.2f}", ha="center", va="center", fontsize=5.5,
+                            color="white" if dark else "black")
+        for b in boundaries:
+            ax.axhline(b, color="0.3", lw=0.8)
+        ax.set_xticks(range(len(params)), params, rotation=45, ha="right")
+        ax.set_yticks(range(len(ids)), ids, fontsize=6)
+        ax.set_title(title, fontsize=8)
+        fig.colorbar(image, ax=ax, shrink=0.6)
+    fig.suptitle(f"Which observables constrain which parameters (linearized, {result.mode} points)", fontsize=9)
+    return _save(fig, path)
+
+
+def plot_responses(result: SensitivityResult, path: Path) -> str | None:
+    """Signed response of each observable to each parameter, in measurement sd per prior sd."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from .report import _save
+
+    table = result.responses
+    if table is None or table.empty:
+        return None
+    params = list(dict.fromkeys(table["parameter"]))
+    colors = _parameter_colors(params)
+    shown = [p for p in params if table.loc[table["parameter"] == p, "response"].abs().max() >= 0.05]
+    groups, members, rows, cols = _group_layout(result)
+    part = table.set_index(["observable_id", "parameter"])
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 3.0 * rows), squeeze=False, layout="constrained")
+    for ax, group in zip(axes.ravel(), groups):
+        ids = members[group]
+        x = np.arange(len(ids))
+        for p in shown:
+            r = part.loc[[(o, p) for o in ids], "response"].to_numpy()
+            s = part.loc[[(o, p) for o in ids], "response_spread"].to_numpy()
+            ax.plot(x, r, "o-", color=colors[p], lw=1.4, ms=3, label=p)
+            ax.fill_between(x, r - s, r + s, color=colors[p], alpha=0.15, lw=0)
+        ax.axhline(0, color="0.4", lw=0.8)
+        for level in (-1, 1):
+            ax.axhline(level, color="0.6", lw=0.6, ls="--")
+        ax.set_yscale("symlog", linthresh=1.0)
+        ax.set_title(group, fontsize=9)
+        ax.set_xticks(x, ids, rotation=60, ha="right", fontsize=6)
+        ax.set_xlim(-0.5, len(ids) - 0.5)
+    for ax in axes.ravel()[len(groups):]:
+        ax.axis("off")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("measurement sd per prior sd")
+    handles, labels = axes.ravel()[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside right center", fontsize=8)
+    omitted = [p for p in params if p not in shown]
+    fig.suptitle(f"Response of each observable to each parameter (mean ± spread over {result.mode} points; "
+                 "symmetric log scale, linear within ±1)"
+                 + (f"; omitted, below 0.05 everywhere: {', '.join(omitted)}" if omitted else ""), fontsize=9)
+    return _save(fig, path)
+
+
+def make_figures(result: SensitivityResult, directory: Path, prefix: str = "sensitivity") -> list[str]:
+    directory.mkdir(parents=True, exist_ok=True)
+    figures = [
+        plot_sobol(result, directory / f"{prefix}_sobol.png"),
+        plot_sobol_observables(result, directory / f"{prefix}_sobol_observables.png"),
+        plot_constraints(result, directory / f"{prefix}_constraints.png"),
+        plot_constraints_observables(result, directory / f"{prefix}_constraints_observables.png"),
+        plot_responses(result, directory / f"{prefix}_derivatives.png"),
+    ]
+    result.figures = [f for f in figures if f is not None]
+    return result.figures
+
+
+# --------------------------------------------------------------------------- report text
+
+
+def summary_lines(result: SensitivityResult, figure_dir: str = "figures") -> list[str]:
+    from .report import markdown_table
+
+    lines = []
+    sobol = result.sobol
+    info = result.info
+    lines.append(
+        f"Sobol indices (SALib, {sobol.settings['samples']} base samples, {sobol.settings['evaluations']} emulator "
+        "evaluations) over the prior"
+        + (", clipped to the emulator's training bounds ("
+           + ", ".join(f"{k}: {100 * v:.0f}% of the prior range removed"
+                       for k, v in info["clipped_to_training_bounds"].items()) + ")"
+           if info["clipped_to_training_bounds"] else "")
+        + ". Group indices weight each observable by its variance in units of the measurement sd. "
+        "Brackets: 95% bootstrap intervals"
+        + (f"; draws: 95% range over {sobol.settings['emulator_draws']} emulator function draws"
+           if sobol.settings["emulator_draws"] else "")
+        + "."
+    )
+    table = sobol.indices[sobol.indices["kind"] == "group"].copy()
+    params = list(dict.fromkeys(table["parameter"]))
+    rows = []
+    for group, part in table.groupby("output", sort=False):
+        row = {"group": group}
+        for r in part.itertuples():
+            text = f"{r.ST:.2f} ± {r.ST_conf:.2f}"
+            if "ST_draws_low" in part.columns and np.isfinite(r.ST_draws_low):
+                text += f" [{r.ST_draws_low:.2f}, {r.ST_draws_high:.2f}]"
+            row[r.parameter] = text
+        rows.append(row)
+    lines += ["", "Total Sobol indices by observable group:", "", markdown_table(pd.DataFrame(rows)[["group"] + params]),
+              ""]
+    outputs = sobol.outputs
+    worst = outputs.loc[outputs["emulator_variance_share"].idxmax()]
+    lines.append(
+        f"Emulator-variance share (emulator variance / total, over the prior): median "
+        f"{outputs['emulator_variance_share'].median():.3f}, largest {worst['emulator_variance_share']:.3f} "
+        f"({worst['observable_id']}). Small values mean the indices describe the simulator, not emulator noise."
+    )
+    c = result.constraints
+    method = "linearized" if "linearized" in set(c["method"]) else "mcmc"
+    groups = c[(c["kind"] == "group") & (c["method"] == method)]
+    if len(groups):
+        lines += ["", f"Constraints ({method}, at {info['constraint_points']} {result.mode} points): "
+                  "sd with each group alone relative to the prior sd, and sd without it relative to the sd "
+                  "with all observables (values well above 1 mark the groups a parameter's constraint depends on).",
+                  ""]
+        rows = []
+        for (group, subset), part in groups.groupby(["unit", "subset"], sort=False):
+            column = "sd_over_prior_sd" if subset == "only" else "sd_over_sd_all"
+            row = {"group": group, "measure": "alone: sd / prior sd" if subset == "only" else "without: sd / sd all"}
+            row.update({r.parameter: f"{getattr(r, column):.2f}" for r in part.itertuples()})
+            rows.append(row)
+        lines += [markdown_table(pd.DataFrame(rows)[["group", "measure"] + params]), ""]
+    if "mcmc" in set(c["method"]) and method == "linearized":
+        exact = c[(c["method"] == "mcmc") & (c["subset"] == "without")]
+        rows = []
+        for group, part in exact.groupby("unit", sort=False):
+            row = {"group": group}
+            row.update({r.parameter: f"{r.sd_over_sd_all:.2f}" for r in part.itertuples()})
+            rows.append(row)
+        lines += ["Exact (MCMC) check, without each group: sd / sd with all observables:", "",
+                  markdown_table(pd.DataFrame(rows)[["group"] + params]), ""]
+    if "linearized_sd_over_posterior_sd" in info:
+        ratios = info["linearized_sd_over_posterior_sd"]
+        lines.append("Linearized sd / MCMC posterior sd with all observables (1 if the Gaussian approximation holds): "
+                     + ", ".join(f"{k} {v:.2f}" for k, v in ratios.items()) + ".")
+    lines += [""] + [f"![{Path(f).stem}]({figure_dir}/{Path(f).name})" for f in result.figures] + [""]
+    return lines
+
+
+# --------------------------------------------------------------------------- standalone command
+
+
+def _sensitivity_record_class():
+    from .runner import RunRecord
+
+    @dataclass(eq=False)
+    class SensitivityRecord(RunRecord):
+        """A `bpk sensitivity` run: the run record plus its result."""
+
+        sensitivity: SensitivityResult | None = None
+
+    return SensitivityRecord
+
+
+def run_sensitivity(
+    config: str | Path | None = None,
+    run_dir: str | Path | None = None,
+    output_root: str | Path | None = None,
+    exact: bool | None = None,
+):
+    """`bpk sensitivity`: from a configuration (prior-based, fits the emulator) or from a completed
+    run (its emulator and posterior).  Writes ``<output_root>/<run.name>-sensitivity/<timestamp>``."""
+    from .emulator import PCAGPEmulator, output_scale_for
+    from .runner import (
+        _archive_inputs,
+        _now,
+        _stage,
+        create_run_directory,
+        derive_seeds,
+        preflight,
+    )
+
+    if (config is None) == (run_dir is None):
+        raise ConfigError("give either a configuration or --run <run directory>")
+    SensitivityRecord = _sensitivity_record_class()
+    started = _now()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        samples = None
+        if run_dir is not None:
+            run_dir = Path(run_dir)
+            resolved = run_dir / "config" / "resolved.yaml"
+            if not resolved.is_file():
+                raise ConfigError(f"{run_dir} is not a run directory (no config/resolved.yaml)")
+            config = load_config(resolved, output_root)
+            table = pd.read_csv(run_dir / "inference" / "posterior_samples.csv")
+            dataset = load_dataset(config)
+            samples = table[list(dataset.parameter_names)].to_numpy()
+        else:
+            config = load_config(config, output_root)
+            dataset = load_dataset(config)
+        summary = preflight(config, dataset)
+    out_dir = create_run_directory(config.output_root / f"{config.run.name}-sensitivity")
+    handler = logging.FileHandler(out_dir / "run.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+    record = SensitivityRecord(run_dir=out_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
+                       preflight=summary, started=started)
+    record.add_warnings("inputs", caught)
+    record.write_status()
+    try:
+        with _stage(record, "archive"):
+            _archive_inputs(record)
+        with _stage(record, "emulator"):
+            if run_dir is not None:
+                emulator = PCAGPEmulator.load(run_dir / "emulator")
+            else:
+                settings = config.emulator.settings
+                emulator = PCAGPEmulator(settings, seed=record.seeds["emulator_final"]).fit(
+                    dataset.training_data(), output_scale_for(settings, dataset.measurement_cov))
+                emulator.save(out_dir / "emulator")
+        with _stage(record, "sensitivity"):
+            result = analyse(config, dataset, emulator, record.seeds["sensitivity"], samples, exact)
+            result.info["source_run"] = str(run_dir) if run_dir is not None else None
+            result.save(out_dir / "sensitivity")
+            make_figures(result, out_dir / "figures")
+        record.status = "completed"
+        record.finished = _now()
+        lines = [f"# Sensitivity analysis: {config.run.name}", ""]
+        lines.append(f"Source: {'run ' + str(run_dir) + ' (its emulator and posterior)' if run_dir else 'configuration; emulator fitted on all design points; constraints at prior draws (no measured values used)'}.")
+        lines += [""] + summary_lines(result)
+        if record.warnings:
+            lines += ["## Warnings", ""] + [f"- [{w['stage']}] {w['message']}" for w in record.warnings] + [""]
+        (out_dir / "summary.md").write_text("\n".join(lines))
+        record.sensitivity = result
+        return record
+    except BaseException as error:
+        record.status = "failed"
+        record.error = f"{type(error).__name__}: {error}"
+        logger.error("sensitivity analysis failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
+        raise
+    finally:
+        record.finished = record.finished or _now()
+        record.write_status()
+        logger.removeHandler(handler)
+        handler.close()
+
+
+__all__ = ["SensitivityResult", "analyse", "linearized_constraints", "run_sensitivity", "sobol_analysis"]

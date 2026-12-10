@@ -542,6 +542,14 @@ def _section_predictive(record: RunRecord) -> list[str]:
     return lines
 
 
+def _section_sensitivity(record: RunRecord) -> list[str]:
+    if record.sensitivity is None:
+        return []
+    from .sensitivity import summary_lines
+
+    return ["## Sensitivity", ""] + summary_lines(record.sensitivity)
+
+
 def write_summary(record: RunRecord) -> Path:
     lines = [f"# Run summary: {record.config.run.name}", ""]
     status = record.status if record.status != "failed" else "**failed**"
@@ -568,7 +576,7 @@ def write_summary(record: RunRecord) -> Path:
         lines.append("None.")
     lines.append("")
     for section in (_section_inputs, _section_coverage, _section_emulator, _section_validation,
-                    _section_inference, _section_predictive):
+                    _section_inference, _section_predictive, _section_sensitivity):
         try:
             lines += section(record)
         except Exception as error:  # noqa: BLE001 - keep the summary usable if one section fails

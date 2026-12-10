@@ -165,6 +165,39 @@ class PredictionsConfig(_Section):
     posterior_draws: PosInt = 500
 
 
+class SensitivityConfig(_Section):
+    """Sensitivity analysis: Sobol indices (SALib) and observable constraints."""
+
+    #: Run the analysis as a stage of `bpk run` (posterior-based constraints).
+    enabled: bool = True
+    #: Sobol base sample size N (a power of 2); SALib evaluates N (D + 2) points, or
+    #: N (2 D + 2) with second-order indices.
+    samples: PosInt = 4096
+    second_order: bool = False
+    #: Bootstrap resamples for the confidence intervals of the indices.
+    bootstrap: Annotated[int, Field(ge=10)] = 200
+    #: Emulator function draws for emulator-uncertainty bands of the indices (0: off), each
+    #: analysed with base sample size draw_samples.
+    emulator_draws: NonNegInt = 0
+    draw_samples: PosInt = 256
+    #: fast: linearized (Fisher-information) constraints; exact: one MCMC per left-out
+    #: observable group; both.
+    constraints: Literal["fast", "exact", "both"] = "fast"
+    #: Parameter points (posterior or prior draws) over which the linearized information is averaged.
+    constraint_points: Annotated[int, Field(ge=10)] = 200
+    #: Also analyse the linearized constraints per observable (not only per group); the exact reruns
+    #: are per group only.
+    by_observable: bool = True
+
+    @model_validator(mode="after")
+    def _check_powers_of_two(self) -> SensitivityConfig:
+        for name in ("samples", "draw_samples"):
+            value = getattr(self, name)
+            if value & (value - 1):
+                raise ValueError(f"{name} = {value} must be a power of 2 (Sobol' sequences)")
+        return self
+
+
 class Config(_Section):
     schema_version: Literal[1]
     run: RunConfig
@@ -175,6 +208,7 @@ class Config(_Section):
     inference: InferenceConfig
     predictions: PredictionsConfig = Field(default_factory=PredictionsConfig)
     closure: ClosureConfig = Field(default_factory=ClosureConfig)
+    sensitivity: SensitivityConfig = Field(default_factory=SensitivityConfig)
 
     _path: Path | None = PrivateAttr(default=None)
 
@@ -211,7 +245,9 @@ class Config(_Section):
         """inference.settings with closure.inference applied, validated."""
         overrides = self.closure.inference
         base = self.inference.settings.model_dump(exclude_unset=True)
-        if "initialization" in overrides and "optimization" not in overrides:
+        # An override to prior initialization cannot keep the base optimization block (it is rejected
+        # with prior starts); any other override keeps it.
+        if overrides.get("initialization") == "prior" and "optimization" not in overrides:
             base.pop("optimization", None)
         try:
             return EmceeSettings.model_validate({**base, **overrides})

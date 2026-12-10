@@ -513,6 +513,45 @@ class PCAGPEmulator:
             component_var=v,
         )
 
+    def outputs_from_components(self, u: np.ndarray) -> np.ndarray:
+        """Observables (original units) from retained scores ``u`` (..., k), without truncation error."""
+        state = self._require_fitted()
+        return state["output_mean"] + state["output_scale"] * (u @ state["components"] + state["pca_mean"])
+
+    def predict_marginal(self, points) -> tuple[np.ndarray, np.ndarray]:
+        """Predictive mean and variance per observable, each (n_point, n_obs): the diagonal of
+        :meth:`predict` without forming the covariance matrices (fast for many points)."""
+        state = self._require_fitted()
+        u, v = self.predict_components(points)
+        W, scale = state["components"], state["output_scale"]
+        var = (v @ W**2 + np.diag(state["truncation_cov"])) * scale**2
+        return self.outputs_from_components(u), var
+
+    def sample_component_functions(self, points, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+        """Joint draws of the retained-score GP functions at ``points``: (n_draws, n_point, k).
+
+        Each draw is one plausible emulator (latent function, no training noise, no truncation
+        error), correlated across the points; the components are independent.
+        """
+        state = self._require_fitted()
+        X = self._as_points(points)
+        unit_X = (X - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
+        n, k = X.shape[0], len(state["gps"])
+        draws = np.empty((n_draws, n, k))
+        for j, gp in enumerate(state["gps"]):
+            mean, cov = gp.predict(unit_X, return_cov=True)
+            jitter = 1e-10 * max(float(np.mean(np.diag(cov))), 1e-300)
+            for attempt in range(8):
+                try:
+                    L = np.linalg.cholesky(cov + jitter * np.eye(n))
+                    break
+                except np.linalg.LinAlgError:
+                    jitter *= 10
+            else:
+                raise np.linalg.LinAlgError(f"posterior covariance of component {j + 1} is not positive definite")
+            draws[:, :, j] = mean + rng.standard_normal((n_draws, n)) @ L.T
+        return draws
+
     def transform_outputs(self, outputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Project outputs onto retained components: (scores, standardized residual)."""
         state = self._require_fitted()

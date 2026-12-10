@@ -59,9 +59,10 @@ SEED_STREAMS = {
     "coverage": 5,
     "closure": 6,
     "cross_validation": 7,
+    "sensitivity": 8,
 }
 PACKAGES = ["numpy", "scipy", "pandas", "scikit-learn", "emcee", "h5py", "PyYAML", "pydantic",
-            "matplotlib", "corner", "joblib"]
+            "matplotlib", "corner", "joblib", "SALib"]
 _IGNORED_WARNINGS = (DeprecationWarning, PendingDeprecationWarning)
 
 
@@ -78,8 +79,15 @@ def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
     settings = config.emulator.settings
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
-    check_cross_validation_feasible(dataset.n_design, dataset.n_observable,
-                                    config.validation.cross_validation_folds, settings.pca_components)
+    cv_folds = config.validation.cross_validation_folds
+    try:
+        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.pca_components)
+    except ConfigError as error:
+        if "cross_validation_folds" in config.validation.model_fields_set:
+            raise
+        warnings.warn(f"cross-validation check skipped (default {cv_folds} folds are infeasible here): {error}",
+                      PocketknifeWarning, stacklevel=2)
+        cv_folds = None
     nwalkers = config.inference.settings.nwalkers
     move_types = [m.type for m in config.inference.settings.moves]
     needed = minimum_walkers(dataset.n_parameter, move_types)
@@ -97,7 +105,7 @@ def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
         "n_design": dataset.n_design,
         "n_train": dataset.n_design - n_test,
         "n_test": n_test,
-        "cross_validation_folds": config.validation.cross_validation_folds,
+        "cross_validation_folds": cv_folds,
         "pca_components": settings.pca_components,
         "training_noise": settings.training_noise,
         "output_scaling": settings.output_scaling,
@@ -180,6 +188,7 @@ class RunRecord:
     posterior_coverage: dict[str, Any] | None = None
     closure: dict[str, Any] | None = None
     predictive: PosteriorPredictive | None = None
+    sensitivity: Any = None  # sensitivity.SensitivityResult
     figures: list[str] = field(default_factory=list)
     failed_stage: str | None = None
     error: str | None = None
@@ -427,11 +436,11 @@ def _execute(record: RunRecord, progress: bool) -> None:
             fit_seed=seeds["emulator_validation"],
             measurement_cov=dataset.measurement_cov,
         )
-        if config.validation.cross_validation_folds is not None:
+        if record.preflight["cross_validation_folds"] is not None:
             metrics, table = cross_validate(
                 dataset.training_data(),
                 settings,
-                config.validation.cross_validation_folds,
+                record.preflight["cross_validation_folds"],
                 split_seed=config.validation.seed,
                 fit_seed=seeds["cross_validation"],
                 measurement_cov=dataset.measurement_cov,
@@ -516,6 +525,16 @@ def _execute(record: RunRecord, progress: bool) -> None:
             dataset.observable_ids,
         )
         record.predictive.save(run_dir / "predictions")
+
+    if config.sensitivity.enabled:
+        with _stage(record, "sensitivity"):
+            from .sensitivity import analyse
+            from .sensitivity import make_figures as sensitivity_figures
+
+            record.sensitivity = analyse(config, dataset, record.emulator, seeds["sensitivity"],
+                                         record.inference.flat_samples())
+            record.sensitivity.save(run_dir / "sensitivity")
+            sensitivity_figures(record.sensitivity, run_dir / "figures")
 
     with _stage(record, "report"):
         from .report import make_figures, write_summary

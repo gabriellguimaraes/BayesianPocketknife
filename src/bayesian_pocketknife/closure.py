@@ -218,6 +218,7 @@ def _run_mock(dataset, emulators, settings, emulator_uncertainty, task) -> dict[
     out["hpd_level"] = hpd
     out["n_flags"] = len(diag["flags"])
     out["flags"] = "; ".join(diag["flags"])
+    out["walker_gap_max"] = diag["walker_log_posterior_gap"]["max"]
     out["tau_max"] = diag["autocorrelation_time_max"]
     out["acceptance_mean"] = diag["acceptance_fraction"]["mean"]
     out["seconds"] = round(time.perf_counter() - start, 2)
@@ -501,7 +502,8 @@ def write_closure_summary(record: ClosureRecord) -> Path:
             row[f"{int(level * 100)}%"] = f"{info['coverage'][str(level)]:.2f} [{lo:.2f}, {hi:.2f}]"
         row["uniformity p"] = f"{info['uniformity_p_value']:.2g}"
         bias = info.get("mean_standardized_bias")
-        row["mean bias / sd"] = "" if bias is None else f"{bias:+.2f} ± {info['bias_standard_error']:.2f}"
+        se = info.get("bias_standard_error")
+        row["mean bias / sd"] = ("" if bias is None else f"{bias:+.2f}" + ("" if se is None else f" ± {se:.2f}"))
         row["verdict"] = info["verdict"]
         rows.append(row)
     lines.append("Coverage = fraction of mocks whose truth is inside the central (marginal) or highest-density "

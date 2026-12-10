@@ -1,4 +1,4 @@
-"""Minimal command-line interface: ``bpk validate``, ``bpk run`` and ``bpk closure``."""
+"""Minimal command-line interface: ``bpk validate``, ``bpk run``, ``bpk closure`` and ``bpk sensitivity``."""
 
 from __future__ import annotations
 
@@ -66,11 +66,29 @@ def main(argv: list[str] | None = None) -> int:
     closure.add_argument("--mocks", type=int, help="number of mocks (overrides closure.mocks)")
     closure.add_argument("--jobs", type=int, default=1, help="parallel processes (default 1)")
     closure.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
+    sens = commands.add_parser(
+        "sensitivity",
+        help="sensitivity analysis: Sobol indices and which observables constrain which parameters",
+        description="From a configuration: the emulator is fitted on all design points and the constraints are "
+        "evaluated at prior draws (no measured values used). With --run: that run's emulator and posterior.",
+    )
+    sens.add_argument("config", nargs="?", help="path to config.yaml (or use --run)")
+    sens.add_argument("--run", dest="run_dir", help="a completed `bpk run` directory")
+    sens.add_argument("--exact", action="store_true",
+                      help="also rerun the inference with each observable group left out (needs --run)")
+    sens.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        if args.command == "closure":
+        if args.command == "sensitivity":
+            from .sensitivity import run_sensitivity
+
+            record = run_sensitivity(args.config, run_dir=args.run_dir, output_root=args.output_root,
+                                     exact=True if args.exact else None)
+            print(f"sensitivity analysis completed ({record.sensitivity.mode} points)")
+            print(f"summary: {record.run_dir / 'summary.md'}")
+        elif args.command == "closure":
             from .closure import run_closure
 
             record = run_closure(args.config, output_root=args.output_root, mocks=args.mocks, jobs=args.jobs)
