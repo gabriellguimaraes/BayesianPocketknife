@@ -23,3 +23,7 @@ class PocketknifeWarning(UserWarning):
 
 class SamplerCheckError(PocketknifeError):
     """The sampler diagnostics raised flags and ``inference.settings.on_diagnostic_flags`` is ``fail``."""
+
+
+class CalibrationCheckError(PocketknifeError):
+    """A closure study found miscalibrated posteriors and ``closure.on_diagnostic_flags`` is ``fail``."""

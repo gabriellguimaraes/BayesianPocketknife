@@ -18,6 +18,7 @@ Typical Python use::
 
 __version__ = "0.1.0"
 
+from .closure import ClosureRecord, run_closure
 from .config import Config, load_config
 from .data import Dataset, Parameter, TrainingData, load_dataset
 from .emulator import PCAGPEmulator, Prediction, output_scale_for
@@ -29,6 +30,7 @@ from .runner import RunRecord, check_inputs, run_analysis
 from .validation import ValidationResult, design_coverage, holdout_split, validate_holdout
 
 __all__ = [
+    "ClosureRecord",
     "Config",
     "ConfigError",
     "Dataset",
@@ -54,6 +56,7 @@ __all__ = [
     "load_dataset",
     "posterior_predictive",
     "run_analysis",
+    "run_closure",
     "run_emcee",
     "validate_holdout",
 ]

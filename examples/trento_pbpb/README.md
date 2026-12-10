@@ -84,29 +84,63 @@ counted as truncation error.
 
 ## Results (seed 5021)
 
-No sampler flags (64 walkers × 10,000 steps, τ ≈ 120–140, ESS ≈ 3,600–4,300).
+No sampler flags (64 walkers × 10,000 steps from an optimized start, DE moves; τ ≈ 32–38,
+ESS ≈ 13,000–16,000).
 
 | parameter | posterior mean ± sd | truth | posterior sd / prior sd |
 | --- | --- | --- | --- |
-| R_p | 6.66 ± 0.14 | 6.68 | 1.00 |
+| R_p | 6.65 ± 0.14 | 6.68 | 1.00 |
 | a_p | 0.476 ± 0.044 | 0.447 | 1.01 |
 | R_n | 6.83 ± 0.23 | 6.69 | 0.99 |
-| a_n | 0.549 ± 0.027 | 0.56 | 0.38 |
+| a_n | 0.549 ± 0.028 | 0.56 | 0.38 |
 | p | 0.022 ± 0.035 | 0 | 0.06 |
-| w | 0.578 ± 0.022 | 0.6 | 0.13 |
+| w | 0.578 ± 0.023 | 0.6 | 0.13 |
 | k | 1.38 ± 0.21 | 1.2 | 0.49 |
 
-The truth lies on the 56% highest-posterior-density contour, which is consistent.
+The truth lies on the 57% highest-posterior-density contour, which is consistent.
 
 The radii R_p and R_n and the proton diffuseness are not constrained individually. These
 observables see the combined nucleon density, and through it mainly the surface thickness
-dominated by the neutrons. a_n is constrained in combination with R_p (+0.48 correlation),
-a_p (−0.35) and the nucleon width w (+0.57), which smears the surface too. A neutron skin
+dominated by the neutrons. a_n is constrained in combination with R_p (+0.49 correlation),
+a_p (−0.36) and the nucleon width w (+0.58), which smears the surface too. A neutron skin
 is not resolvable from these observables alone.
 
 The run warns that 1.6% of the posterior samples lie outside the emulator's training
 bounds. Unconstrained parameters keep their posterior mass up to the prior edges. The Latin
 hypercube's outermost points sit about 0.25% of each range inside them.
+
+## Calibration (closure study)
+
+One truth with one noise draw is a single check. `bpk closure` tests calibration over many truths:
+
+```bash
+OPENBLAS_NUM_THREADS=1 bpk closure examples/trento_pbpb/config.yaml --mocks 100 --jobs 20   # ~3.5 min
+```
+
+How it works:
+- 100 held-out design points serve as mock truths.
+- Each mock is emulated by a 5-fold emulator that never saw that point.
+- Each mock is analysed with this configuration.
+- Every parameter and the joint posterior are consistent with calibration, with no sampler
+  flags:
+
+| | R_p | a_p | R_n | a_n | p | w | k | joint |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 68% coverage | 0.73 | 0.71 | 0.64 | 0.71 | 0.70 | 0.62 | 0.67 | 0.65 |
+| 95% coverage | 0.97 | 0.96 | 0.96 | 0.92 | 0.97 | 0.93 | 0.95 | 0.92 |
+
+With 100 mocks, calibrated posteriors give 0.59–0.77 at 68% and 0.90–0.99 at 95%.
+
+The sampler settings come from this study. The earlier settings were stretch moves with
+walkers started from the prior. They were fine for the measured data, but 63 of the 100 mocks
+raised sampler flags:
+- 60 had chains shorter than 50 autocorrelation times (τ ≈ 165);
+- 22 had walkers stranded at a local optimum.
+
+With the optimized start and DE moves: τ ≈ 42, and none raised flags.
+
+The cross-validation check gives likelihood χ²/m = 1.00. The emulator error is as large as
+the likelihood assumes.
 
 ## Regenerating the data
 

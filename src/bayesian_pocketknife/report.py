@@ -431,6 +431,14 @@ def _section_validation(record: RunRecord) -> list[str]:
         )
     for note in v.get("notes", []):
         lines.append(f"- Note: {note}.")
+    if "cross_validation" in v:
+        cv = v["cross_validation"]
+        lines.append(
+            f"- Cross-validation ({cv['folds']} folds, all {cv['n_points']} points): expected likelihood "
+            f"chi2/m at the true parameters = {_fmt(cv['likelihood_chi2_per_observable'], 3)} (1 if the "
+            f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)})"
+            + (". **Posteriors are likely overconfident; check with `bpk closure`.**" if "warning" in cv else ".")
+        )
     columns = ["observable_id", "rmse_over_training_sd", "rms_z", "within_2sd", "n_test",
                "truncation_heldout_over_predicted"]
     if "rmse_over_measurement_sd" in record.validation.by_observable:

@@ -1,4 +1,5 @@
-"""Emulator validation on a reproducible holdout split, and design-coverage diagnostics.
+"""Emulator validation on a reproducible holdout split, a cross-validated check of the emulator
+error in the likelihood's metric, and design-coverage diagnostics.
 
 All preprocessing and hyperparameters are fitted on the training subset only.
 Warnings raised here rest on explicit heuristic thresholds (module constants)
@@ -32,6 +33,8 @@ THRESHOLDS = {
     "far_from_design_factor": 2.0,
     "far_from_design_fraction_max": 0.05,
     "posterior_outside_training_max": 0.01,
+    "cv_likelihood_chi2_excess_max": 0.10,
+    "cv_likelihood_chi2_excess_z_min": 3.0,
 }
 
 
@@ -75,6 +78,18 @@ def check_holdout_feasible(n_design: int, n_observable: int, fraction: float, k:
     check_pca_components(k, n_design - n_test, n_observable)
 
 
+def check_cross_validation_feasible(n_design: int, n_observable: int, folds: int | None, k: int) -> None:
+    if folds is None:
+        return
+    if folds > n_design:
+        raise ConfigError(f"validation.cross_validation_folds = {folds} exceeds the {n_design} design points")
+    try:
+        check_pca_components(k, n_design - -(-n_design // folds), n_observable)
+    except ConfigError as error:
+        raise ConfigError(f"{error}; for cross-validation, raise validation.cross_validation_folds or set it "
+                          "to null") from None
+
+
 # --------------------------------------------------------------------------- holdout
 
 
@@ -88,6 +103,7 @@ class ValidationResult:
     by_observable: pd.DataFrame
     by_point: pd.DataFrame
     component_truth: np.ndarray = field(repr=False)
+    cross_validation: pd.DataFrame | None = None
 
     @property
     def target_se(self) -> np.ndarray:
@@ -144,6 +160,8 @@ class ValidationResult:
         self.by_observable.to_csv(directory / "metrics_by_observable.csv", index=False)
         self.by_point.to_csv(directory / "metrics_by_point.csv", index=False)
         (directory / "metrics.json").write_text(json.dumps(self.metrics, indent=2) + "\n")
+        if self.cross_validation is not None:
+            self.cross_validation.to_csv(directory / "cross_validation.csv", index=False)
 
 
 def validate_holdout(
@@ -173,6 +191,94 @@ def validate_holdout(
         by_point=by_point,
         component_truth=component_truth,
     )
+
+
+def _noise_covariances(data: TrainingData) -> np.ndarray:
+    """Covariance of each design point's own simulation noise, (n, m, m); zeros if deterministic."""
+    n, m = data.outputs.shape
+    if data.output_se is None:
+        return np.zeros((n, m, m))
+    se = np.asarray(data.output_se)
+    corr = np.broadcast_to(np.eye(m) if data.output_corr is None else data.output_corr, (n, m, m))
+    return se[:, :, None] * corr * se[:, None, :]
+
+
+def cross_validate(
+    training: TrainingData,
+    settings: PCAGPSettings,
+    folds: int,
+    split_seed: int,
+    fit_seed: int,
+    measurement_cov: np.ndarray,
+    emulator_uncertainty: bool = True,
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """K-fold check of the emulator error in the likelihood's own metric.
+
+    For every design point, predicted by an emulator fitted without its fold, with
+    A = (C_meas + S)^-1 and S the covariance the likelihood assigns to (simulation - emulator mean)
+    (emulator covariance if included, plus the point's own simulation noise), the expected likelihood
+    chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a calibrated emulator its mean over
+    points is m (chi2/m = 1); an excess means the likelihood is too narrow there and the posterior is
+    likely overconfident.  Scale parameters are taken at 1.
+    """
+    n, m = training.outputs.shape
+    order = np.random.default_rng([split_seed, 1]).permutation(n)
+    fold = np.empty(n, dtype=int)
+    fold[order] = np.arange(n) % folds
+    seeds = np.random.SeedSequence(fit_seed).generate_state(folds)
+    output_scale = output_scale_for(settings, measurement_cov)
+    noise = _noise_covariances(training)
+    C = np.asarray(measurement_cov)
+    ids = np.array(training.design_ids)
+    rows = []
+    for k in range(folds):
+        test = np.flatnonzero(fold == k)
+        emulator = PCAGPEmulator(settings, seed=int(seeds[k])).fit(training.subset(ids[fold != k].tolist()),
+                                                                   output_scale)
+        prediction = emulator.predict(training.design[test])
+        for j, i in enumerate(test):
+            S = noise[i] + (prediction.cov[j] if emulator_uncertainty else 0.0)
+            A = np.linalg.inv(C + S)
+            e = training.outputs[i] - prediction.mean[j]
+            AS = A @ S
+            rows.append({
+                "design_id": ids[i],
+                "fold": k,
+                "likelihood_chi2_per_observable": (np.trace(A @ C) + e @ A @ e) / m,
+                "emulator_term_observed": float(e @ A @ e),
+                "emulator_term_expected": float(np.trace(AS)),
+                "emulator_term_variance": float(2 * np.trace(AS @ AS)),
+            })
+    table = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
+    excess = float(table["emulator_term_observed"].sum() - table["emulator_term_expected"].sum())
+    sd = float(np.sqrt(table["emulator_term_variance"].sum()))
+    # No assumed spread at all (deterministic data, emulator uncertainty off): any excess is significant.
+    z = excess / sd if sd > 0 else None
+    significant = z is None or z >= THRESHOLDS["cv_likelihood_chi2_excess_z_min"]
+    chi2 = 1.0 + excess / (n * m)
+    worst = table.nlargest(min(3, n), "likelihood_chi2_per_observable")
+    metrics: dict[str, Any] = {
+        "folds": folds,
+        "n_points": n,
+        "likelihood_chi2_per_observable": chi2,
+        "excess_z": None if z is None else float(z),
+        "largest_points": dict(zip(worst["design_id"], worst["likelihood_chi2_per_observable"].round(3))),
+        "emulator_uncertainty_in_likelihood": emulator_uncertainty,
+        "note": "mean over design points (each predicted without its fold) of the likelihood chi2 per "
+        "observable expected at the true parameters, in the likelihood's covariance; 1 if the emulator "
+        "error is as large as the likelihood assumes. z: significance of the excess (Gaussian errors). "
+        "Scale parameters at 1",
+    }
+    if chi2 - 1 > THRESHOLDS["cv_likelihood_chi2_excess_max"] and significant:
+        z_text = "" if z is None else f" (excess z = {z:.1f})"
+        metrics["warning"] = (
+            f"cross-validated emulator errors are larger than the likelihood assumes: expected likelihood "
+            f"chi2/m at the true parameters is {chi2:.2f} instead of 1{z_text}; posteriors are "
+            "likely overconfident. Common with few design points per parameter; check with `bpk closure`"
+            + ("" if emulator_uncertainty else ", or include the emulator uncertainty in the likelihood")
+        )
+        _warn(metrics["warning"])
+    return metrics, table
 
 
 def _chi2_band(total: float, dof: int) -> dict[str, Any]:

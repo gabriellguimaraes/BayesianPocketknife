@@ -24,7 +24,8 @@ Features:
   standard errors, optionally with a correlation between observables. The emulator then
   predicts the noise-free mean.
 - **Validation.** A reproducible holdout split, with calibration metrics for the predictive
-  uncertainty.
+  uncertainty, plus a cross-validated check that warns when the emulator error is larger
+  than the likelihood assumes.
 - **Likelihood.** Gaussian, with the measurement covariance (diagonal or full) plus the
   emulator covariance at each parameter point.
 - **Scale parameters.** Parameters that are not simulator inputs, such as an overall
@@ -61,6 +62,7 @@ This installs the `bpk` command and the `bayesian_pocketknife` Python package.
 ```bash
 bpk validate examples/synthetic/config.yaml   # check configuration and inputs; writes nothing
 bpk run examples/synthetic/config.yaml        # about 10 s on a laptop
+bpk closure examples/synthetic/config.yaml --jobs 4   # calibration check (see "Closure studies")
 ```
 
 The run is written to `examples/synthetic/results/synthetic_example/<UTC timestamp>/`. Open
@@ -76,7 +78,7 @@ Exit status:
 | --- | --- |
 | 0 | The run completed |
 | 2 | Invalid configuration or inputs; the message names the file, key or identifier at fault |
-| 3 | The sampler checks failed, with `on_diagnostic_flags: fail` (see [Sampler start and checks](#sampler-start-and-checks)) |
+| 3 | The sampler checks failed, with `on_diagnostic_flags: fail` (see [Sampler start and checks](#sampler-start-and-checks)); for `bpk closure`, calibration flags with `closure.on_diagnostic_flags: fail` |
 
 **Performance tip.** For small problems, multithreaded BLAS wastes CPU on tiny matrices.
 `OPENBLAS_NUM_THREADS=1 bpk run ...` takes about the same wall time and uses roughly 10×
@@ -161,6 +163,7 @@ validation:
   fraction: 0.2               # required
   seed: 24680                 # required
   refit_on_all_data: true     # inference uses the emulator refit on all design points
+  cross_validation_folds: 5   # emulator-error check in the likelihood's metric; null to skip
 likelihood:
   family: gaussian            # only
   measurement_covariance: diagonal_from_standard_errors   # or: full
@@ -185,6 +188,11 @@ inference:
       - {type: stretch, weight: 1.0}   # types: stretch, de
 predictions:
   posterior_draws: 500
+closure:                      # optional; used by `bpk closure` only
+  mocks: 100                  # default: min(100, design points inside the prior)
+  folds: 5
+  inference: {}               # overrides of inference.settings for the mocks, e.g. {nsteps: 3000, discard: 1000}
+  on_diagnostic_flags: warn   # or: fail (exit code 3 on calibration flags)
 ```
 
 **Choosing `pca_components`.** Run with a few values and compare the validation section of
@@ -382,6 +390,93 @@ Other sampler flags:
 - extreme acceptance fractions;
 - walkers with very low acceptance.
 
+## Emulator error and small designs
+
+With few design points per parameter, the emulator's error bars are often too small. The
+Gaussian-process hyperparameters are fitted as if they were known exactly, and the PCA
+truncation covariance is estimated from few residuals. The posteriors then come out
+overconfident.
+
+In a calibration study on a two-parameter toy problem:
+- 30 and 80 design points gave calibrated posteriors;
+- 15 points gave joint 95% regions that held the truth only 88% of the time.
+
+**The cross-validation check.** `validation.cross_validation_folds` (default 5) predicts every
+design point with an emulator fitted without its fold. For each point it computes the
+likelihood χ² per observable that the point's simulated outputs would produce as data at the
+true parameters, using the likelihood's own covariance:
+- the measurement covariance;
+- the emulator covariance, if `emulator_uncertainty` is on;
+- the point's own simulation noise.
+
+**Reading the result.**
+- **1** means the emulator error is as large as the likelihood assumes.
+- **Above 1.10, with significant excess (z ≥ 3)**, the run warns, because the posteriors are
+  likely overconfident. In the study, every 15-point design triggered the warning and none of
+  the larger ones did.
+
+**Where to look.**
+- The value is in the summary's validation section and in `validation/metrics.json`.
+- Per-point values are in `validation/cross_validation.csv`; the largest show where the
+  emulator fails, often at the edges of the design.
+
+**When it warns:**
+- add design points;
+- or check the actual calibration with `bpk closure`;
+- with `emulator_uncertainty: false`, the warning also means the emulator error should be
+  included.
+
+The check costs `folds` extra emulator fits per run.
+
+## Closure studies
+
+A single closure test (one truth, one noise draw) says little about whether the posteriors
+are *calibrated*, meaning the true value falls inside the 68% region about 68% of the time.
+`bpk closure` checks this on your own configuration, without a simulator:
+
+```bash
+OPENBLAS_NUM_THREADS=1 bpk closure config.yaml --mocks 100 --jobs 8
+```
+
+How it works:
+1. **Folds.** The design points are split into `folds` folds. Each fold gets an emulator
+   fitted on the other folds, so a mock's truth is never in its emulator's training set.
+2. **Mocks.**
+   - Each mock takes a design point inside the prior: its parameters are the truth.
+   - Scale parameters get a truth drawn from their prior and multiply the outputs.
+   - The mock data are the simulated outputs plus a draw from the measurement covariance.
+   - With noisy training data, the point's own simulation noise is added to the mock's
+     covariance. Otherwise the posteriors would look too narrow for the scatter.
+3. **Inference.** Every mock is analysed with the configuration's likelihood, priors and
+   sampler. `closure.inference` can override sampler settings, for example shorter chains.
+4. **Calibration.**
+   - For each parameter, the quantile of the truth in its marginal posterior should be
+     uniform over the mocks. So should the joint highest-posterior-density level of the
+     truth.
+   - The report gives coverage at 50/68/90/95% with binomial 95% bands, Kolmogorov–Smirnov
+     uniformity tests (Bonferroni-corrected), the mean standardized bias, a coverage plot
+     and rank histograms.
+   - Each parameter and the joint posterior get a verdict: consistent with calibration,
+     overconfident or underconfident.
+
+Results go to `<output_root>/<run.name>-closure/<timestamp>/`:
+- `summary.md`;
+- `closure/mocks.csv` (one row per mock), `closure/folds.csv`, `closure/calibration.json`;
+- `figures/`;
+- the same `config/`, `inputs/` and `provenance.json` as a run.
+
+Each mock has its own seeds, so results do not depend on `--jobs`.
+
+Limits and advice:
+- **Where it checks calibration.** The truths are design points, not prior draws, so
+  calibration is checked where the design has support. With about 100 mocks, only clear
+  miscalibration is detectable.
+- **Sampler flags.** Mocks whose sampler raised flags are counted and reported; stranded
+  walkers make posteriors too wide. For sharply constrained problems, set
+  `closure.inference: {initialization: optimized}`. DE moves make the mocks about 3× cheaper.
+- **Cost.** It is one inference per mock, so use `--jobs`. Each mock needs fewer steps than
+  a final analysis, because only its quantiles are used.
+
 ## Statistical model
 
 Notation: θ is the parameter vector, y the vector of m observables, and d the measurement.
@@ -455,6 +550,8 @@ Each run creates a new directory; existing runs are never overwritten.
 | `inference/` | `chain.h5` (emcee native), settings, diagnostics, `posterior_samples.csv`, `posterior_summary.csv`, `closure.json`, `extrapolation.json` |
 | `predictions/` | Posterior predictive summary (`emulator_mean`, `latent`, `replicate` levels) and draws |
 | `figures/` | Design coverage, validation, trace, corner, model vs measurement |
+
+`bpk closure` writes its own run directory; see [Closure studies](#closure-studies).
 
 Emulators are saved with joblib. Load only files you trust.
 

@@ -27,6 +27,7 @@ EXPECTED_FILES = [
     "inputs/measurements.csv", "inputs/truth.yaml",
     "emulator/model.joblib", "emulator/metadata.json", "emulator_validation/model.joblib",
     "validation/split.csv", "validation/predictions.csv", "validation/predictions.npz", "validation/metrics.json",
+    "validation/cross_validation.csv",
     "inference/chain.h5", "inference/settings.json", "inference/diagnostics.json", "inference/closure.json",
     "inference/posterior_samples.csv", "inference/posterior_summary.csv", "inference/extrapolation.json",
     "predictions/posterior_predictive.csv", "predictions/posterior_predictive_draws.npz",
@@ -70,6 +71,8 @@ def test_run_writes_all_outputs(first_run):
                                               "predictive", "report"}
     summary = (record.run_dir / "summary.md").read_text()
     assert "- Status: completed" in summary and "Closure check" in summary
+    assert "Cross-validation (5 folds, all 50 points)" in summary
+    assert not any("cross-validated" in w["message"] for w in record.warnings)
     provenance = json.loads((record.run_dir / "provenance.json").read_text())
     assert provenance["inputs"]["design"]["sha256"] == runner._sha256(record.config.input_paths()["design"])
     assert provenance["packages"]["emcee"]

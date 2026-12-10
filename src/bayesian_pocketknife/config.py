@@ -71,6 +71,7 @@ class ValidationConfig(_Section):
     fraction: Annotated[float, Field(gt=0.0, lt=1.0)]
     seed: NonNegInt
     refit_on_all_data: bool = True
+    cross_validation_folds: Annotated[int, Field(ge=2)] | None = 5
 
 
 class LikelihoodConfig(_Section):
@@ -145,6 +146,21 @@ class InferenceConfig(_Section):
     settings: EmceeSettings
 
 
+class ClosureConfig(_Section):
+    """Closure (calibration) study: held-out design points as mock truths (``bpk closure``)."""
+
+    #: Number of mock analyses; at most the number of design points inside the prior.
+    #: Default: min(100, that number).
+    mocks: PosInt | None = None
+    #: Cross-validation folds: each mock is emulated by an emulator fitted without its fold.
+    folds: Annotated[int, Field(ge=2)] = 5
+    #: Overrides of inference.settings for the mock analyses (e.g. shorter chains); the merged
+    #: settings are validated like inference.settings.
+    inference: dict[str, Any] = Field(default_factory=dict)
+    #: warn: report calibration flags; fail: also end with an error (exit code 3).
+    on_diagnostic_flags: Literal["warn", "fail"] = "warn"
+
+
 class PredictionsConfig(_Section):
     posterior_draws: PosInt = 500
 
@@ -158,6 +174,7 @@ class Config(_Section):
     likelihood: LikelihoodConfig
     inference: InferenceConfig
     predictions: PredictionsConfig = Field(default_factory=PredictionsConfig)
+    closure: ClosureConfig = Field(default_factory=ClosureConfig)
 
     _path: Path | None = PrivateAttr(default=None)
 
@@ -187,7 +204,22 @@ class Config(_Section):
                 f"inputs.simulation_correlation is given but emulator.settings.training_noise is {noise!r}; "
                 "set it to 'correlated_standard_errors' to use the file, or remove the file entry"
             )
+        self.closure_inference_settings()  # validate the overrides now
         return self
+
+    def closure_inference_settings(self) -> EmceeSettings:
+        """inference.settings with closure.inference applied, validated."""
+        overrides = self.closure.inference
+        base = self.inference.settings.model_dump(exclude_unset=True)
+        if "initialization" in overrides and "optimization" not in overrides:
+            base.pop("optimization", None)
+        try:
+            return EmceeSettings.model_validate({**base, **overrides})
+        except ValidationError as error:
+            raise ValueError(
+                "closure.inference (overrides of inference.settings) is invalid:\n"
+                + _format_validation_error(error)
+            ) from None
 
     # -- paths ---------------------------------------------------------------
 
@@ -226,7 +258,7 @@ def _format_validation_error(error: ValidationError) -> str:
     lines = []
     for item in error.errors():
         location = ".".join(str(part) for part in item["loc"]) or "(top level)"
-        message = item["msg"]
+        message = item["msg"].removeprefix("Value error, ")
         if item["type"] == "extra_forbidden":
             message = "unknown key (not part of the configuration schema)"
         elif item["type"] == "literal_error":

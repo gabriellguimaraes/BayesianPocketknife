@@ -38,7 +38,9 @@ from .likelihood import Problem, UniformPrior
 from .predictive import PosteriorPredictive, posterior_predictive
 from .validation import (
     ValidationResult,
+    check_cross_validation_feasible,
     check_holdout_feasible,
+    cross_validate,
     design_coverage,
     holdout_size,
     posterior_coverage,
@@ -55,6 +57,8 @@ SEED_STREAMS = {
     "emcee": 3,
     "predictive": 4,
     "coverage": 5,
+    "closure": 6,
+    "cross_validation": 7,
 }
 PACKAGES = ["numpy", "scipy", "pandas", "scikit-learn", "emcee", "h5py", "PyYAML", "pydantic",
             "matplotlib", "corner", "joblib"]
@@ -74,6 +78,8 @@ def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
     settings = config.emulator.settings
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
+    check_cross_validation_feasible(dataset.n_design, dataset.n_observable,
+                                    config.validation.cross_validation_folds, settings.pca_components)
     nwalkers = config.inference.settings.nwalkers
     move_types = [m.type for m in config.inference.settings.moves]
     needed = minimum_walkers(dataset.n_parameter, move_types)
@@ -91,6 +97,7 @@ def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
         "n_design": dataset.n_design,
         "n_train": dataset.n_design - n_test,
         "n_test": n_test,
+        "cross_validation_folds": config.validation.cross_validation_folds,
         "pca_components": settings.pca_components,
         "training_noise": settings.training_noise,
         "output_scaling": settings.output_scaling,
@@ -420,6 +427,20 @@ def _execute(record: RunRecord, progress: bool) -> None:
             fit_seed=seeds["emulator_validation"],
             measurement_cov=dataset.measurement_cov,
         )
+        if config.validation.cross_validation_folds is not None:
+            metrics, table = cross_validate(
+                dataset.training_data(),
+                settings,
+                config.validation.cross_validation_folds,
+                split_seed=config.validation.seed,
+                fit_seed=seeds["cross_validation"],
+                measurement_cov=dataset.measurement_cov,
+                emulator_uncertainty=config.likelihood.emulator_uncertainty,
+            )
+            record.validation.metrics["cross_validation"] = metrics
+            record.validation.cross_validation = table
+            if "warning" in metrics:
+                record.validation.metrics["warnings"].append(metrics["warning"])
         record.validation.emulator.save(run_dir / "emulator_validation")
         record.validation.save(run_dir / "validation")
 

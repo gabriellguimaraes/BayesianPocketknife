@@ -1,4 +1,4 @@
-"""Minimal command-line interface: ``bpk validate`` and ``bpk run``."""
+"""Minimal command-line interface: ``bpk validate``, ``bpk run`` and ``bpk closure``."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import logging
 import sys
 
 from . import __version__
-from .errors import PocketknifeError, SamplerCheckError
+from .errors import CalibrationCheckError, PocketknifeError, SamplerCheckError
 
 
 def _print_check(result) -> None:
@@ -56,11 +56,31 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("config", help="path to config.yaml")
     run.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
     run.add_argument("--progress", action="store_true", help="show the emcee progress bar (needs tqdm)")
+    closure = commands.add_parser(
+        "closure",
+        help="closure study: analyse held-out design points as mock data and check calibration",
+        description="Exit status: 0 completed, 2 invalid configuration or inputs, "
+        "3 calibration flags raised (with closure.on_diagnostic_flags: fail).",
+    )
+    closure.add_argument("config", help="path to config.yaml")
+    closure.add_argument("--mocks", type=int, help="number of mocks (overrides closure.mocks)")
+    closure.add_argument("--jobs", type=int, default=1, help="parallel processes (default 1)")
+    closure.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        if args.command == "validate":
+        if args.command == "closure":
+            from .closure import run_closure
+
+            record = run_closure(args.config, output_root=args.output_root, mocks=args.mocks, jobs=args.jobs)
+            calibration = record.calibration
+            print(f"closure study completed: {record.n_mocks} mocks")
+            for name, info in calibration["quantities"].items():
+                print(f"  {name}: 68% coverage {info['coverage']['0.68']:.2f}, 95% coverage "
+                      f"{info['coverage']['0.95']:.2f}; {info['verdict']}")
+            print(f"summary: {record.run_dir / 'summary.md'}")
+        elif args.command == "validate":
             from .runner import check_inputs
 
             _print_check(check_inputs(args.config))
@@ -72,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"summary: {record.run_dir / 'summary.md'}")
     except SamplerCheckError as error:
         print(f"sampler checks failed: {error}", file=sys.stderr)
+        return 3
+    except CalibrationCheckError as error:
+        print(f"calibration checks failed: {error}", file=sys.stderr)
         return 3
     except PocketknifeError as error:
         print(f"error: {error}", file=sys.stderr)

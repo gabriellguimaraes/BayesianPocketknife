@@ -48,3 +48,8 @@ inference:
     nwalkers: 64
     nsteps: 10000
     discard: 2000
+    # Optimized start and DE moves: a closure study (`bpk closure`) showed that prior-start
+    # stretch chains strand walkers or run too short for many held-out truths.
+    initialization: optimized
+    moves:
+      - type: de

@@ -11,6 +11,9 @@ from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.errors import ConfigError, PocketknifeWarning
 from bayesian_pocketknife.validation import (
+    THRESHOLDS,
+    check_cross_validation_feasible,
+    cross_validate,
     design_coverage,
     holdout_size,
     holdout_split,
@@ -99,3 +102,66 @@ def test_posterior_coverage_detects_extrapolation(dataset):
     with pytest.warns(PocketknifeWarning, match="outside the emulator training bounds"):
         result = posterior_coverage(outside, dataset, bounds)
     assert result["fraction_outside_training_bounds"] == 1.0
+
+
+# ----------------------------------------------------------------------------- cross-validation
+
+
+def _cv(dataset, **kwargs):
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1)
+    args = dict(folds=5, split_seed=3, fit_seed=4, measurement_cov=dataset.measurement_cov)
+    args.update(kwargs)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        metrics, table = cross_validate(dataset.training_data(), settings, **args)
+    return metrics, table, [str(w.message) for w in caught if issubclass(w.category, PocketknifeWarning)]
+
+
+def test_cross_validation_of_a_calibrated_emulator(dataset):
+    metrics, table, caught = _cv(dataset)
+    assert sorted(table["design_id"]) == sorted(dataset.design_ids)
+    assert sorted(table["fold"].value_counts()) == [10] * 5
+    assert metrics["likelihood_chi2_per_observable"] == pytest.approx(table["likelihood_chi2_per_observable"].mean())
+    assert abs(metrics["likelihood_chi2_per_observable"] - 1) < THRESHOLDS["cv_likelihood_chi2_excess_max"]
+    assert "warning" not in metrics and not caught
+    again, table_again, _ = _cv(dataset)
+    assert again == metrics
+
+
+def test_cross_validation_recomputed_for_one_point(dataset):
+    """Each point is predicted by an emulator fitted without its fold; chi2 = (tr(A C) + e^T A e) / m."""
+    from bayesian_pocketknife.emulator import PCAGPEmulator
+
+    metrics, table, _ = _cv(dataset)
+    row = table.iloc[7]
+    training = dataset.training_data()
+    others = table.loc[table["fold"] != row["fold"], "design_id"].tolist()
+    assert row["design_id"] not in others
+    seed = np.random.SeedSequence(4).generate_state(5)[row["fold"]]
+    emulator = PCAGPEmulator(PCAGPSettings(pca_components=3, optimizer_restarts=1), seed=int(seed))
+    emulator.fit(training.subset(others))
+    i = list(training.design_ids).index(row["design_id"])
+    prediction = emulator.predict(training.design[i:i + 1])
+    C = np.asarray(dataset.measurement_cov)
+    A = np.linalg.inv(C + prediction.cov[0])
+    e = training.outputs[i] - prediction.mean[0]
+    expected = (np.trace(A @ C) + e @ A @ e) / dataset.n_observable
+    assert row["likelihood_chi2_per_observable"] == pytest.approx(expected, rel=1e-8)
+
+
+def test_ignored_emulator_error_is_flagged(dataset):
+    """Tiny measurement errors and no emulator uncertainty in the likelihood: emulator error dominates."""
+    cov = np.asarray(dataset.measurement_cov) * 1e-4
+    metrics, _, caught = _cv(dataset, measurement_cov=cov, emulator_uncertainty=False)
+    assert metrics["likelihood_chi2_per_observable"] > 10
+    assert metrics["excess_z"] is None  # deterministic data and no emulator covariance: nothing is assumed
+    assert len(caught) == 1 and "larger than the likelihood assumes" in caught[0]
+    assert "include the emulator uncertainty" in caught[0]
+
+
+def test_too_few_points_to_cross_validate():
+    check_cross_validation_feasible(50, 9, None, 3)
+    with pytest.raises(ConfigError, match="cross_validation_folds = 60 exceeds the 50 design points"):
+        check_cross_validation_feasible(50, 9, 60, 3)
+    with pytest.raises(ConfigError, match="raise validation.cross_validation_folds or set it to null"):
+        check_cross_validation_feasible(5, 9, 2, 3)
