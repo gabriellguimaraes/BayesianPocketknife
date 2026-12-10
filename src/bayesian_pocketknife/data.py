@@ -14,8 +14,9 @@ measurement ``(n_observable,)``, covariance ``(n_observable, n_observable)``.
 Training noise: with ``emulator.settings.training_noise`` set to
 ``independent_standard_errors`` or ``correlated_standard_errors``, ``simulations.csv``
 carries a ``standard_error`` column (the standard error of each simulated value as an
-estimate of the simulator mean); the correlated mode adds one noise-correlation matrix
-between observables, shared by all design points (``simulation_correlation.csv``).
+estimate of the simulator mean); the correlated mode adds the noise correlation between
+observables (``simulation_correlation.csv``): one matrix shared by all design points, or,
+with a ``design_id`` column, one matrix per design point.
 With ``deterministic`` a ``standard_error`` column is rejected rather than ignored.
 """
 
@@ -32,7 +33,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ._yaml import load_yaml
 from .errors import InputError, PocketknifeWarning
@@ -56,18 +57,41 @@ _PREVIEW = 5
 
 
 @dataclass(frozen=True)
+class ScaleTerm:
+    """Observables multiplied by ``parameter ** power``: those of one ``group`` or listed ``observables``."""
+
+    power: float
+    group: str | None = None
+    observables: tuple[str, ...] | None = None
+
+    def describe(self) -> str:
+        target = f"group {self.group!r}" if self.group is not None else f"observables {list(self.observables)}"
+        return f"{target} ^ {self.power:g}"
+
+
+@dataclass(frozen=True)
 class Parameter:
-    """A model parameter with an independent uniform prior on [lower, upper]."""
+    """A model parameter with an independent uniform prior on [lower, upper].
+
+    An *emulated* parameter is an input of the simulator (a column of the design).  A *scale*
+    parameter (non-empty ``scales``) is not emulated: it multiplies selected observables of the
+    model prediction by ``value ** power``.
+    """
 
     name: str
     label: str
     unit: str
     lower: float
     upper: float
+    scales: tuple[ScaleTerm, ...] = ()
 
     @property
     def width(self) -> float:
         return self.upper - self.lower
+
+    @property
+    def is_scale(self) -> bool:
+        return bool(self.scales)
 
 
 @dataclass(frozen=True, eq=False)
@@ -81,7 +105,8 @@ class TrainingData:
     outputs: np.ndarray  # (n_design, n_observable)
     #: Standard errors of the simulated values (training noise), or None if deterministic.
     output_se: np.ndarray | None = None
-    #: Noise correlation between observables shared by all points, or None (independent noise).
+    #: Noise correlation between observables: (m, m) shared by all points, (n_design, m, m) per point,
+    #: or None (independent noise).
     output_corr: np.ndarray | None = None
 
     def __post_init__(self) -> None:
@@ -98,8 +123,11 @@ class TrainingData:
         if self.output_corr is not None:
             if self.output_se is None:
                 raise ValueError("a noise correlation matrix requires output standard errors")
-            if self.output_corr.shape != (m, m):
-                raise ValueError(f"noise correlation has shape {self.output_corr.shape}, expected {(m, m)}")
+            if self.output_corr.shape not in ((m, m), (n, m, m)):
+                raise ValueError(
+                    f"noise correlation has shape {self.output_corr.shape}, expected {(m, m)} (shared) "
+                    f"or {(n, m, m)} (per design point)"
+                )
 
     @property
     def n_design(self) -> int:
@@ -119,7 +147,8 @@ class TrainingData:
             design=self.design[rows],
             outputs=self.outputs[rows],
             output_se=None if self.output_se is None else self.output_se[rows],
-            output_corr=self.output_corr,
+            output_corr=self.output_corr if self.output_corr is None or self.output_corr.ndim == 2
+            else self.output_corr[rows],
         )
 
 
@@ -138,15 +167,32 @@ class Dataset:
     truth: dict[str, float] | None = None
     #: Standard errors of the simulated values (n_design, n_observable), or None if deterministic.
     simulation_se: np.ndarray | None = None
-    #: Training-noise correlation between observables (shared by all design points), or None.
+    #: Training-noise correlation between observables: (m, m) shared, (n_design, m, m) per point, or None.
     simulation_corr: np.ndarray | None = None
     simulation_corr_info: dict[str, Any] | None = None
     covariance_info: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
+    #: Scale parameter name -> power per observable (n_observable,); empty without scale parameters.
+    scale_powers: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def parameter_names(self) -> tuple[str, ...]:
+        """All sampled parameters, in parameters.yaml order (emulated and scale)."""
         return tuple(p.name for p in self.parameters)
+
+    @property
+    def emulated_parameters(self) -> tuple[Parameter, ...]:
+        """Simulator inputs: the design columns, in parameters.yaml order."""
+        return tuple(p for p in self.parameters if not p.is_scale)
+
+    @property
+    def emulated_names(self) -> tuple[str, ...]:
+        return tuple(p.name for p in self.emulated_parameters)
+
+    @property
+    def emulated_index(self) -> np.ndarray:
+        """Positions of the emulated parameters among all parameters."""
+        return np.array([j for j, p in enumerate(self.parameters) if not p.is_scale], dtype=int)
 
     @property
     def observable_ids(self) -> tuple[str, ...]:
@@ -173,6 +219,15 @@ class Dataset:
         return np.array([p.upper for p in self.parameters])
 
     @property
+    def design_prior_lower(self) -> np.ndarray:
+        """Prior lower bounds of the emulated parameters (design columns)."""
+        return np.array([p.lower for p in self.emulated_parameters])
+
+    @property
+    def design_prior_upper(self) -> np.ndarray:
+        return np.array([p.upper for p in self.emulated_parameters])
+
+    @property
     def measurement_sd(self) -> np.ndarray:
         return np.sqrt(np.diag(self.measurement_cov))
 
@@ -184,7 +239,7 @@ class Dataset:
     def training_data(self) -> TrainingData:
         return TrainingData(
             design_ids=self.design_ids,
-            parameter_names=self.parameter_names,
+            parameter_names=self.emulated_names,
             observable_ids=self.observable_ids,
             design=self.design,
             outputs=self.simulations,
@@ -195,6 +250,8 @@ class Dataset:
     def ordering(self) -> dict[str, list[str]]:
         return {
             "parameters": list(self.parameter_names),
+            "emulated_parameters": list(self.emulated_names),
+            "scale_parameters": [p.name for p in self.parameters if p.is_scale],
             "observables": list(self.observable_ids),
             "design_ids": list(self.design_ids),
         }
@@ -213,11 +270,24 @@ class _PriorSpec(_Strict):
     maximum: float
 
 
+class _ScaleSpec(_Strict):
+    group: str | None = None
+    observables: Annotated[list[str], Field(min_length=1)] | None = None
+    power: float = 1.0
+
+    @model_validator(mode="after")
+    def _one_selector(self) -> _ScaleSpec:
+        if (self.group is None) == (self.observables is None):
+            raise ValueError("give exactly one of 'group' or 'observables'")
+        return self
+
+
 class _ParameterSpec(_Strict):
     name: Annotated[str, Field(pattern=PARAMETER_NAME_PATTERN)]
     label: str | None = None
     unit: str | None = None
     prior: _PriorSpec
+    scales: Annotated[list[_ScaleSpec], Field(min_length=1)] | None = None
 
 
 class _ParameterFile(_Strict):
@@ -317,9 +387,25 @@ def _require_unique(keys: Sequence[Any], path: Path, what: str) -> None:
         raise InputError(f"{path}: duplicate {what}: {_preview(duplicated)}")
 
 
+def _parse_float(text: str) -> float:
+    """Decimal text -> the correctly rounded double; NaN if it is not a plain number.
+
+    Python's float() is used instead of pd.to_numeric, which in pandas 2.x is off by one
+    ulp for about a third of inputs: the same file must give the same arrays with every
+    pandas version.  Digit-group underscores, which float() accepts, are refused.
+    """
+    text = str(text).strip()
+    if "_" in text:
+        return float("nan")
+    try:
+        return float(text)
+    except ValueError:
+        return float("nan")
+
+
 def _float_column(table: pd.DataFrame, column: str, path: Path, keys: Sequence[str]) -> np.ndarray:
     raw = table[column]
-    values = np.asarray(pd.to_numeric(raw, errors="coerce"), dtype=float)
+    values = np.fromiter((_parse_float(v) for v in raw), dtype=float, count=len(raw))
     bad = ~np.isfinite(values)
     if bad.any():
         entries = [f"{keys[i]}={raw.iloc[i]!r}" for i in np.flatnonzero(bad)]
@@ -365,10 +451,70 @@ def load_parameters(path: Path) -> tuple[Parameter, ...]:
             raise InputError(
                 f"{path}: parameter {p.name!r}: prior minimum ({lo}) must be below maximum ({hi})"
             )
+        scales = ()
+        if p.scales is not None:
+            if lo <= 0:
+                raise InputError(
+                    f"{path}: scale parameter {p.name!r}: the prior must be positive (minimum {lo} <= 0), "
+                    "because it multiplies observables as value ** power"
+                )
+            for term in p.scales:
+                if not np.isfinite(term.power) or term.power == 0:
+                    raise InputError(f"{path}: scale parameter {p.name!r}: power must be finite and non-zero")
+            scales = tuple(
+                ScaleTerm(power=float(t.power), group=t.group,
+                          observables=tuple(t.observables) if t.observables is not None else None)
+                for t in p.scales
+            )
         parameters.append(
-            Parameter(name=p.name, label=p.label or p.name, unit=p.unit or "", lower=lo, upper=hi)
+            Parameter(name=p.name, label=p.label or p.name, unit=p.unit or "", lower=lo, upper=hi, scales=scales)
         )
+    if all(p.is_scale for p in parameters):
+        raise InputError(f"{path}: at least one parameter must be emulated (have no 'scales' entry)")
     return tuple(parameters)
+
+
+def resolve_scale_powers(
+    parameters: Sequence[Parameter], observables: pd.DataFrame, path: Path | None = None
+) -> dict[str, np.ndarray]:
+    """Power of each scale parameter for every observable (0 where it does not apply)."""
+    where = f"{path}: " if path is not None else ""
+    ids = list(observables["observable_id"])
+    groups = list(observables["group"])
+    known_groups = sorted({g for g in groups if g})
+    powers = {}
+    for parameter in parameters:
+        if not parameter.is_scale:
+            continue
+        power = np.zeros(len(ids))
+        selected: dict[str, str] = {}
+        for term in parameter.scales:
+            if term.group is not None:
+                if term.group not in known_groups:
+                    raise InputError(
+                        f"{where}scale parameter {parameter.name!r}: unknown observable group {term.group!r} "
+                        f"(groups in observables.csv: {_preview(known_groups) if known_groups else 'none'})"
+                    )
+                chosen = [i for i, g in enumerate(groups) if g == term.group]
+            else:
+                unknown = [o for o in term.observables if o not in ids]
+                if unknown:
+                    raise InputError(
+                        f"{where}scale parameter {parameter.name!r}: unknown observable(s) {_preview(unknown)}"
+                    )
+                _require_unique(list(term.observables), path or "parameters.yaml",
+                                f"observable(s) in a scales entry of {parameter.name!r}")
+                chosen = [ids.index(o) for o in term.observables]
+            for i in chosen:
+                if ids[i] in selected:
+                    raise InputError(
+                        f"{where}scale parameter {parameter.name!r}: observable {ids[i]!r} is selected by both "
+                        f"{selected[ids[i]]} and {term.describe()}; give each observable one power"
+                    )
+                selected[ids[i]] = term.describe()
+                power[i] = term.power
+        powers[parameter.name] = _readonly(power)
+    return powers
 
 
 def load_design(path: Path, parameters: Sequence[Parameter]) -> tuple[tuple[str, ...], np.ndarray]:
@@ -379,7 +525,8 @@ def load_design(path: Path, parameters: Sequence[Parameter]) -> tuple[tuple[str,
         path,
         "design",
         required=["design_id", *names],
-        extra_hint="design columns must be exactly 'design_id' plus the parameters in parameters.yaml",
+        extra_hint="design columns must be exactly 'design_id' plus the emulated parameters in parameters.yaml "
+        "(scale parameters, those with a 'scales' entry, are not part of the design)",
     )
     ids = _id_column(table, "design_id", path)
     _require_unique(ids, path, "design_id(s)")
@@ -612,48 +759,94 @@ def load_measurement_covariance(
 
 
 def load_simulation_correlation(
-    path: Path, observable_ids: Sequence[str]
+    path: Path, observable_ids: Sequence[str], design_ids: Sequence[str]
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Read the training-noise correlation matrix (long form, every ordered pair required).
+    """Read the training-noise correlation (long form, every ordered pair required).
 
-    The matrix must have a unit diagonal, be symmetric, have entries in [-1, 1] and be positive
-    semidefinite (it is only used in quadratic forms, never inverted).
+    Without a ``design_id`` column the file holds one matrix shared by all design points
+    (returned with shape (m, m)). With a ``design_id`` column it holds one matrix per design
+    point, and every design point is required (returned with shape (n_design, m, m), in
+    canonical design order).  Each matrix must have a unit diagonal, be symmetric, have
+    entries in [-1, 1] and be positive semidefinite (it is only used in quadratic forms,
+    never inverted).
     """
     path = Path(path)
-    corr = _read_pair_matrix(path, "simulation correlation", "correlation", observable_ids)
-    off_diagonal = np.abs(np.diag(corr) - 1.0)
-    if off_diagonal.max() > CORRELATION_TOLERANCE:
-        bad = [observable_ids[k] for k in np.flatnonzero(off_diagonal > CORRELATION_TOLERANCE)]
-        raise InputError(f"{path}: diagonal correlations must be 1; not for {_preview(bad)}")
-    asym = np.abs(corr - corr.T)
+    table = _read_table(path, "simulation correlation",
+                        required=["observable_id_i", "observable_id_j", "correlation"], optional=["design_id"])
+    per_point = "design_id" in table.columns
+    ids_i = _id_column(table, "observable_id_i", path)
+    ids_j = _id_column(table, "observable_id_j", path)
+    _check_known(ids_i + ids_j, observable_ids, path, "observable_id")
+    if per_point:
+        point_ids = _id_column(table, "design_id", path)
+        _check_known(point_ids, design_ids, path, "design_id")
+        keys = list(zip(point_ids, ids_i, ids_j))
+        labels = list(design_ids)
+    else:
+        point_ids = [""] * len(ids_i)
+        keys = list(zip(ids_i, ids_j))
+        labels = [""]
+    _require_unique(keys, path, "row(s) for the same design point and ordered pair" if per_point else "ordered pair(s)")
+    values = _float_column(table, "correlation", path, ["/".join(k) for k in keys])
+
+    m, n_points = len(observable_ids), len(labels)
+    obs_index = {o: k for k, o in enumerate(observable_ids)}
+    point_index = {d: k for k, d in enumerate(labels)}
+    corr = np.full((n_points, m, m), np.nan)
+    corr[[point_index[d] for d in point_ids], [obs_index[i] for i in ids_i], [obs_index[j] for j in ids_j]] = values
+    where = lambda b: f"design point {labels[b]!r}: " if per_point else ""  # noqa: E731
+    if len(keys) != n_points * m * m:
+        b, a, c = (int(x[0]) for x in np.nonzero(np.isnan(corr)))
+        count = int(np.isnan(corr).sum())
+        scope = f"for every design point ({n_points} x {m * m} rows)" if per_point else f"({m * m} rows)"
+        raise InputError(
+            f"{path}: every ordered observable pair, including diagonal entries, is required {scope}; "
+            f"{count} missing, e.g. {where(b)}({observable_ids[a]!r}, {observable_ids[c]!r}). "
+            "Missing entries are never taken as zero"
+        )
+
+    diagonal = np.abs(np.diagonal(corr, axis1=1, axis2=2) - 1.0)
+    if diagonal.max() > CORRELATION_TOLERANCE:
+        b, a = np.unravel_index(np.argmax(diagonal), diagonal.shape)
+        raise InputError(f"{path}: {where(b)}diagonal correlations must be 1; not for {observable_ids[a]!r}")
+    asym = np.abs(corr - np.swapaxes(corr, 1, 2))
     worst = np.unravel_index(np.argmax(asym), asym.shape)
     if asym[worst] > CORRELATION_TOLERANCE:
-        a, b = observable_ids[worst[0]], observable_ids[worst[1]]
+        b, a, c = worst
         raise InputError(
-            f"{path}: correlation matrix is not symmetric: ({a!r}, {b!r}) and ({b!r}, {a!r}) differ by "
-            f"{asym[worst]:.3g} (tolerance {CORRELATION_TOLERANCE:g})"
+            f"{path}: {where(b)}correlation matrix is not symmetric: ({observable_ids[a]!r}, {observable_ids[c]!r}) "
+            f"and ({observable_ids[c]!r}, {observable_ids[a]!r}) differ by {asym[worst]:.3g} "
+            f"(tolerance {CORRELATION_TOLERANCE:g})"
         )
-    corr = 0.5 * (corr + corr.T)
-    np.fill_diagonal(corr, 1.0)
+    corr = 0.5 * (corr + np.swapaxes(corr, 1, 2))
+    corr[:, np.arange(m), np.arange(m)] = 1.0
     if np.abs(corr).max() > 1.0:
-        k = np.unravel_index(np.argmax(np.abs(corr)), corr.shape)
+        b, a, c = np.unravel_index(np.argmax(np.abs(corr)), corr.shape)
         raise InputError(
-            f"{path}: correlation of ({observable_ids[k[0]]!r}, {observable_ids[k[1]]!r}) is {corr[k]:.6g}, "
+            f"{path}: {where(b)}correlation of ({observable_ids[a]!r}, {observable_ids[c]!r}) is {corr[b, a, c]:.6g}, "
             "outside [-1, 1]"
         )
-    eigenvalues = np.linalg.eigvalsh(corr)
-    if eigenvalues[0] < -CORRELATION_TOLERANCE:
+    eigenvalues = np.linalg.eigvalsh(corr)[:, 0]
+    if eigenvalues.min() < -CORRELATION_TOLERANCE:
+        b = int(np.argmin(eigenvalues))
         raise InputError(
-            f"{path}: correlation matrix is not positive semidefinite (smallest eigenvalue {eigenvalues[0]:.3g})"
+            f"{path}: {where(b)}correlation matrix is not positive semidefinite "
+            f"(smallest eigenvalue {eigenvalues[b]:.3g})"
         )
-    off = ~np.eye(len(observable_ids), dtype=bool)
+    off = ~np.eye(m, dtype=bool)
     info = {
+        "per_design_point": per_point,
         "max_relative_asymmetry": float(asym[worst]),
         "symmetrized": True,
-        "min_eigenvalue": float(eigenvalues[0]),
-        "max_abs_offdiagonal": float(np.abs(corr[off]).max()) if off.any() else 0.0,
+        "min_eigenvalue": float(eigenvalues.min()),
+        "max_abs_offdiagonal": float(np.abs(corr[:, off]).max()) if m > 1 else 0.0,
     }
-    return _readonly(corr), info
+    if per_point:
+        info["design_points"] = n_points
+        spread = corr.max(axis=0) - corr.min(axis=0)
+        info["max_spread_over_design"] = float(spread[off].max()) if m > 1 else 0.0
+        return _readonly(corr), info
+    return _readonly(corr[0]), info
 
 
 def load_truth(path: Path, parameters: Sequence[Parameter]) -> dict[str, float]:
@@ -682,8 +875,9 @@ def load_dataset(config: Config) -> Dataset:
     paths = config.input_paths()
     parameters = load_parameters(paths["parameters"])
     training_noise = config.emulator.settings.training_noise
-    design_ids, design = load_design(paths["design"], parameters)
+    design_ids, design = load_design(paths["design"], [p for p in parameters if not p.is_scale])
     observables = load_observables(paths["observables"])
+    scale_powers = resolve_scale_powers(parameters, observables, paths["parameters"])
     observable_ids = tuple(observables["observable_id"])
     simulations, simulation_se = load_simulations(
         paths["simulations"], design_ids, observable_ids, training_noise
@@ -691,7 +885,7 @@ def load_dataset(config: Config) -> Dataset:
     simulation_corr, simulation_corr_info = None, None
     if training_noise == "correlated_standard_errors":
         simulation_corr, simulation_corr_info = load_simulation_correlation(
-            paths["simulation_correlation"], observable_ids
+            paths["simulation_correlation"], observable_ids, design_ids
         )
     mode = config.likelihood.measurement_covariance
     measurement, standard_errors = load_measurements(paths["measurements"], observable_ids, mode)
@@ -717,4 +911,5 @@ def load_dataset(config: Config) -> Dataset:
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,
         sources=paths,
+        scale_powers=scale_powers,
     )

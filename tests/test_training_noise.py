@@ -440,3 +440,144 @@ def test_trento_example_inputs_are_valid():
     assert summary["training_noise"] == "correlated_standard_errors"
     assert result.dataset.simulation_corr_info["min_eigenvalue"] > 0
     assert result.dataset.measurement_cov_mode == "full"
+
+
+# ----------------------------------------------------------------------------- per-point correlation
+
+
+def _varying_correlations(n, m, seed=0):
+    """One valid AR(1) correlation per design point, with rho varying over the design."""
+    rhos = np.random.default_rng(seed).uniform(0.1, 0.9, size=n)
+    return np.stack([_ar1(m, rho) for rho in rhos])
+
+
+def _write_point_correlations(example_dir, matrices, design_ids=None):
+    ids = pd.read_csv(example_dir / "observables.csv")["observable_id"].tolist()
+    if design_ids is None:
+        design_ids = sorted(pd.read_csv(example_dir / "design.csv", dtype=str)["design_id"])
+    rows = ["design_id,observable_id_i,observable_id_j,correlation"]
+    rows += [f"{d},{a},{b},{float(R[i, j])!r}" for d, R in zip(design_ids, matrices)
+             for i, a in enumerate(ids) for j, b in enumerate(ids)]
+    (example_dir / "simulation_correlation.csv").write_text("\n".join(rows) + "\n")
+
+
+def test_per_point_correlation_loads_in_design_order(example_dir, toy):
+    _add_se_column(example_dir, toy)
+    matrices = _varying_correlations(50, 9)
+    _write_point_correlations(example_dir, matrices)
+    edit_yaml(example_dir / "config.yaml", _set_correlated)
+    dataset = load_dataset(load_config(example_dir / "config.yaml"))
+    np.testing.assert_allclose(dataset.simulation_corr, matrices)
+    info = dataset.simulation_corr_info
+    assert info["per_design_point"] and info["design_points"] == 50 and info["max_spread_over_design"] > 0.5
+    training = dataset.training_data()
+    sub = training.subset([training.design_ids[k] for k in (7, 3, 12)])
+    np.testing.assert_allclose(sub.output_corr, matrices[[3, 7, 12]])
+    # Row order does not matter.
+    edit_text(example_dir / "simulation_correlation.csv", lambda ls: [ls[0], *reversed(ls[1:])])
+    np.testing.assert_array_equal(load_dataset(load_config(example_dir / "config.yaml")).simulation_corr,
+                                  dataset.simulation_corr)
+
+
+def _drop_design_point(lines):
+    return [line for line in lines if not line.startswith("d007,")]
+
+
+def _duplicate_row(lines):
+    return [*lines, lines[5]]
+
+
+def _unknown_design(lines):
+    return [*lines, "zzz" + lines[1][lines[1].index(","):]]
+
+
+def _not_psd_at_one_point(lines):
+    # d004: corr(curve_00, curve_02) = -0.9 with the AR(1) neighbours left positive.
+    out = []
+    for line in lines:
+        d, a, b, _ = line.split(",") if line.count(",") == 3 else (None, None, None, None)
+        out.append(f"{d},{a},{b},-0.9" if d == "d004" and {a, b} == {"curve_00", "curve_02"} else line)
+    return out
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (_drop_design_point, "for every design point"),
+    (_duplicate_row, "duplicate"),
+    (_unknown_design, "zzz"),
+    (_not_psd_at_one_point, "design point 'd004': correlation matrix is not positive semidefinite"),
+], ids=["missing point", "duplicate row", "unknown design id", "not psd at one point"])
+def test_invalid_per_point_correlation_rejected(example_dir, toy, mutate, message):
+    _add_se_column(example_dir, toy)
+    _write_point_correlations(example_dir, np.stack([_ar1(9, 0.9)] * 50))
+    edit_text(example_dir / "simulation_correlation.csv", mutate)
+    edit_yaml(example_dir / "config.yaml", _set_correlated)
+    with pytest.raises(InputError) as error:
+        load_dataset(load_config(example_dir / "config.yaml"))
+    assert message in str(error.value)
+
+
+def test_identical_per_point_correlations_match_shared(noisy_toy):
+    design, _, noisy, se = noisy_toy
+    corr = _ar1(noisy.shape[1], 0.7)
+    shared = _fit(CORRELATED, _training(design, noisy, se, corr))
+    per_point = _fit(CORRELATED, _training(design, noisy, se, np.stack([corr] * len(design))))
+    info_shared = shared.metadata()["training_noise"]
+    info_point = per_point.metadata()["training_noise"]
+    assert info_point["truncation_trace_corrected"] == pytest.approx(info_shared["truncation_trace_corrected"],
+                                                                     rel=1e-12)
+    points = design[:8] + 0.01
+    np.testing.assert_allclose(per_point.predict(points).mean, shared.predict(points).mean, rtol=1e-6)
+    np.testing.assert_allclose(per_point.predict(points).cov, shared.predict(points).cov, rtol=1e-5, atol=1e-9)
+    np.testing.assert_allclose(per_point.component_noise_variance(se[:5], np.stack([corr] * 5)),
+                               shared.component_noise_variance(se[:5]), rtol=1e-12)
+    with pytest.raises(PocketknifeError, match="pass the targets' own correlation"):
+        per_point.component_noise_variance(se[:5])
+
+
+def test_per_point_noise_terms_match_explicit_sums(noisy_toy):
+    """GP noise and truncation correction use each point's own correlation."""
+    from bayesian_pocketknife.emulator import _mean_noise_covariance, _projected_noise_variance
+
+    design, _, noisy, se = noisy_toy
+    n, m = noisy.shape
+    corrs = _varying_correlations(n, m, seed=4)
+    rng = np.random.default_rng(1)
+    A, M = rng.uniform(0.1, 1.0, size=(n, m)), rng.normal(size=(3, m))
+    explicit = np.array([[M[r] @ np.diag(A[i]) @ corrs[i] @ np.diag(A[i]) @ M[r] for r in range(3)] for i in range(n)])
+    np.testing.assert_allclose(_projected_noise_variance(A, M, corrs), explicit, rtol=1e-12)
+    mean_noise = np.mean([np.diag(A[i]) @ corrs[i] @ np.diag(A[i]) for i in range(n)], axis=0)
+    np.testing.assert_allclose(_mean_noise_covariance(A, corrs), mean_noise, rtol=1e-12)
+
+
+def test_per_point_holdout_uses_each_targets_correlation(noisy_toy):
+    design, _, noisy, se = noisy_toy
+    corrs = _varying_correlations(*noisy.shape, seed=2)
+    meas_cov = np.diag((0.05 * np.abs(noisy.mean(axis=0)) + 0.02) ** 2)
+    training = _training(design, noisy, se, corrs)
+    result = validate_holdout(training, CORRELATED, fraction=0.25, split_seed=3, fit_seed=1, measurement_cov=meas_cov)
+    rows = [training.design_ids.index(d) for d in result.test.design_ids]
+    C_inv = np.linalg.inv(meas_cov)
+    expected = np.mean([np.trace(C_inv @ (np.diag(se[i]) @ corrs[i] @ np.diag(se[i]))) for i in rows]) / noisy.shape[1]
+    assert result.metrics["error_vs_measurement"]["expected_from_target_noise"] == pytest.approx(expected, rel=1e-10)
+
+
+@pytest.mark.slow
+def test_per_point_correlation_pipeline_runs(example_dir, toy, tmp_path):
+    _add_se_column(example_dir, toy)
+    _write_point_correlations(example_dir, _varying_correlations(50, 9))
+
+    def change(config):
+        _set_correlated(config)
+        config["run"]["output_root"] = str(tmp_path / "results")
+        config["emulator"]["settings"]["optimizer_restarts"] = 1
+        config["inference"]["settings"].update(nwalkers=8, nsteps=120, discard=40)
+        config["predictions"] = {"posterior_draws": 50}
+
+    edit_yaml(example_dir / "config.yaml", change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(load_config(example_dir / "config.yaml"))
+    assert record.status == "completed"
+    assert "one matrix per design point" in (record.run_dir / "summary.md").read_text()
+    metadata = (record.run_dir / "emulator" / "metadata.json").read_text()
+    assert "per-design-point matrices" in metadata and '"shared_by_all_design_points": false' in metadata

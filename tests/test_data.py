@@ -222,3 +222,22 @@ def test_example_loads_without_warnings(example_dir):
         warnings.simplefilter("error")
         _load(example_dir)
         _load(example_dir, "config_full_covariance.yaml")
+
+
+def test_numbers_are_parsed_exactly(example_dir):
+    """Every written double reads back bit-identically, whatever the pandas version."""
+    from bayesian_pocketknife.data import _parse_float
+
+    rng = np.random.default_rng(0)
+    values = np.concatenate([0.6 ** np.arange(1, 40), rng.uniform(-1, 1, 2000), 10 ** rng.uniform(-20, 20, 2000)])
+    parsed = np.array([_parse_float(repr(float(v))) for v in values])
+    np.testing.assert_array_equal(parsed, values)
+    assert _parse_float(" 2.5e-3 ") == 2.5e-3
+    for text in ["1_000", "1,5", "", "abc", "0x1p3"]:
+        assert np.isnan(_parse_float(text)), text
+
+
+def test_thousands_separators_are_rejected(example_dir):
+    edit_text(example_dir / "design.csv", lambda ls: [ls[0], "d000,0.5,1_000", *ls[2:]])
+    with pytest.raises(InputError, match="finite numbers"):
+        _load(example_dir)

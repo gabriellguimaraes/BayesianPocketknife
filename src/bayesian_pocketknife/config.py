@@ -46,7 +46,10 @@ class InputsConfig(_Section):
 
 class PCAGPSettings(_Section):
     input_scaling: Literal["training_bounds"] = "training_bounds"
-    output_scaling: Literal["standard"] = "standard"
+    #: standard: divide each observable by its spread over the training points (ddof=0).
+    #: measurement_sd: divide by its measurement standard error (sqrt of the measurement covariance
+    #: diagonal); PCA then favours what the data constrain.  Measured values are never used.
+    output_scaling: Literal["standard", "measurement_sd"] = "standard"
     pca_components: PosInt
     kernel: Literal["matern52"] = "matern52"
     optimizer_restarts: NonNegInt = 3
@@ -98,6 +101,14 @@ class OptimizationSettings(_Section):
         return self
 
 
+class MoveSettings(_Section):
+    """One emcee proposal in the mixture; each step uses one move, chosen with probability ~ weight."""
+
+    # emcee's DESnookerMove (3.1.6) is not offered: it samples a measurably wrong posterior.
+    type: Literal["stretch", "de"]
+    weight: Annotated[float, Field(gt=0.0)] = 1.0
+
+
 class EmceeSettings(_Section):
     nwalkers: Annotated[int, Field(ge=2)]
     nsteps: PosInt
@@ -106,6 +117,10 @@ class EmceeSettings(_Section):
     initialization: Literal["prior", "optimized"] = "prior"
     optimization: OptimizationSettings | None = None
     on_diagnostic_flags: Literal["warn", "fail"] = "warn"
+    #: Proposal mixture; the default is emcee's stretch move alone.
+    moves: Annotated[list[MoveSettings], Field(min_length=1)] = Field(
+        default_factory=lambda: [MoveSettings(type="stretch")]
+    )
 
     @model_validator(mode="after")
     def _check_budget(self) -> EmceeSettings:
@@ -118,6 +133,9 @@ class EmceeSettings(_Section):
                 "optimization settings are only used with initialization: optimized; "
                 "set initialization: optimized or remove the optimization entry"
             )
+        types = [m.type for m in self.moves]
+        if len(set(types)) != len(types):
+            raise ValueError(f"each move type may appear once in moves; got {types}")
         return self
 
 

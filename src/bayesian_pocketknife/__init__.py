@@ -8,7 +8,9 @@ Typical Python use::
 
     config = bpk.load_config("config.yaml")           # or step by step
     data = bpk.load_dataset(config)
-    emulator = bpk.PCAGPEmulator(config.emulator.settings, seed=1).fit(data.training_data())
+    settings = config.emulator.settings
+    emulator = bpk.PCAGPEmulator(settings, seed=1).fit(
+        data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
     problem = bpk.Problem(bpk.UniformPrior.from_parameters(data.parameters), emulator,
                           data.measurement, data.measurement_cov)
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
@@ -18,7 +20,7 @@ __version__ = "0.1.0"
 
 from .config import Config, load_config
 from .data import Dataset, Parameter, TrainingData, load_dataset
-from .emulator import PCAGPEmulator, Prediction
+from .emulator import PCAGPEmulator, Prediction, output_scale_for
 from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning
 from .inference import EmceeResult, run_emcee
 from .likelihood import Problem, UniformPrior, gaussian_loglike
@@ -46,6 +48,7 @@ __all__ = [
     "check_inputs",
     "design_coverage",
     "gaussian_loglike",
+    "output_scale_for",
     "holdout_split",
     "load_config",
     "load_dataset",

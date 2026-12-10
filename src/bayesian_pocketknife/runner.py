@@ -31,9 +31,9 @@ from . import __version__
 from ._yaml import dump_yaml
 from .config import Config, load_config
 from .data import Dataset, load_dataset
-from .emulator import PCAGPEmulator
+from .emulator import PCAGPEmulator, output_scale_for
 from .errors import ConfigError, PocketknifeWarning, SamplerCheckError
-from .inference import EmceeResult, OptimizedStart, run_emcee, truth_credible_level
+from .inference import EmceeResult, OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
 from .likelihood import Problem, UniformPrior
 from .predictive import PosteriorPredictive, posterior_predictive
 from .validation import (
@@ -75,23 +75,29 @@ def preflight(config: Config, dataset: Dataset) -> dict[str, Any]:
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
     nwalkers = config.inference.settings.nwalkers
-    if nwalkers < 2 * dataset.n_parameter:
-        raise ConfigError(
-            f"inference.settings.nwalkers = {nwalkers} must be at least 2 x n_parameter = "
-            f"{2 * dataset.n_parameter} for emcee's stretch move"
-        )
+    move_types = [m.type for m in config.inference.settings.moves]
+    needed = minimum_walkers(dataset.n_parameter, move_types)
+    if nwalkers < needed:
+        rule = ("2 x (n_parameter + 1) with DE moves" if "de" in move_types
+                else "2 x n_parameter for emcee's stretch move")
+        raise ConfigError(f"inference.settings.nwalkers = {nwalkers} must be at least {rule} = {needed}")
     n_test = holdout_size(dataset.n_design, config.validation.fraction)
     summary = {
         "n_parameter": dataset.n_parameter,
+        "scale_parameters": {
+            p.name: [term.describe() for term in p.scales] for p in dataset.parameters if p.is_scale
+        },
         "n_observable": dataset.n_observable,
         "n_design": dataset.n_design,
         "n_train": dataset.n_design - n_test,
         "n_test": n_test,
         "pca_components": settings.pca_components,
         "training_noise": settings.training_noise,
+        "output_scaling": settings.output_scaling,
         "measurement_covariance": dataset.measurement_cov_mode,
         "truth_given": dataset.truth is not None,
         "walker_initialization": config.inference.settings.initialization,
+        "moves": _describe_moves([(m.type, m.weight) for m in config.inference.settings.moves]),
         "on_diagnostic_flags": config.inference.settings.on_diagnostic_flags,
     }
     if dataset.simulation_se is not None:
@@ -122,6 +128,11 @@ class CheckResult:
     summary: dict[str, Any]
     coverage: dict[str, Any]
     warnings: list[str]
+
+
+def _describe_moves(moves: list[tuple[str, float]]) -> str:
+    total = sum(w for _, w in moves)
+    return " + ".join(f"{t} ({w / total:.2g})" for t, w in moves) if len(moves) > 1 else moves[0][0]
 
 
 def check_inputs(config_path: str | Path, output_root: str | Path | None = None) -> CheckResult:
@@ -414,7 +425,9 @@ def _execute(record: RunRecord, progress: bool) -> None:
 
     with _stage(record, "emulator"):
         if config.validation.refit_on_all_data:
-            record.emulator = PCAGPEmulator(settings, seed=seeds["emulator_final"]).fit(dataset.training_data())
+            record.emulator = PCAGPEmulator(settings, seed=seeds["emulator_final"]).fit(
+                dataset.training_data(), output_scale_for(settings, dataset.measurement_cov)
+            )
         else:
             record.emulator = record.validation.emulator
         record.emulator.save(run_dir / "emulator")
@@ -428,6 +441,7 @@ def _execute(record: RunRecord, progress: bool) -> None:
             dataset.measurement_cov,
             emulator_uncertainty=config.likelihood.emulator_uncertainty,
             observable_ids=dataset.observable_ids,
+            scale_powers=dataset.scale_powers,
         )
         if not config.likelihood.emulator_uncertainty:
             warnings.warn(
@@ -450,6 +464,7 @@ def _execute(record: RunRecord, progress: bool) -> None:
             initialization=emcee_settings.initialization,
             optimization=(OptimizedStart(**emcee_settings.optimization.model_dump())
                           if emcee_settings.optimization is not None else None),
+            moves=[(m.type, m.weight) for m in emcee_settings.moves],
         )
         record.inference.save(run_dir / "inference")
         record.inference.summary_table(dataset.truth).to_csv(run_dir / "inference" / "posterior_summary.csv",

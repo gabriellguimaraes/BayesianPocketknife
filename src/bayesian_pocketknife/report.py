@@ -34,15 +34,16 @@ NOISY_ASSUMPTIONS = {
     ),
     "correlated_standard_errors": (
         "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors and "
-        "the supplied correlation between observables, treated as known; the correlation matrix is shared "
-        "by all design points (its variation across the design is neglected); noise is independent between "
-        "design points. " + _NOISY_COMMON
+        "the supplied correlation between observables, treated as known (one matrix shared by all design "
+        "points, whose variation across the design is then neglected, or one matrix per design point); "
+        "noise is independent between design points. " + _NOISY_COMMON
     ),
 }
 ASSUMPTIONS = [
     "Independent uniform priors on finite intervals.",
     DETERMINISTIC_ASSUMPTION,
-    "Emulator: per-observable standardization, PCA truncated to k components, one independent GP per "
+    "Emulator: per-observable output scaling (training spread, or the measurement standard errors with "
+    "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
     "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters.",
     "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
     "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample).",
@@ -55,10 +56,20 @@ ASSUMPTIONS = [
 ]
 
 
+SCALE_ASSUMPTION = (
+    "Scale parameters multiply selected observables of the model as value ** power: the emulator mean "
+    "and the emulator covariance are scaled; the measurement covariance is not. The emulator is "
+    "evaluated at the emulated parameters only."
+)
+
+
 def assumptions(record: RunRecord) -> list[str]:
     mode = record.config.emulator.settings.training_noise
     noisy = NOISY_ASSUMPTIONS.get(mode)
-    return [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
+    result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
+    if any(p.is_scale for p in record.dataset.parameters):
+        result.insert(4, SCALE_ASSUMPTION)
+    return result
 
 
 def _label(parameter) -> str:
@@ -76,10 +87,13 @@ def _save(fig, path: Path) -> str:
 
 def plot_design(record: RunRecord, path: Path) -> str:
     dataset = record.dataset
-    p = dataset.n_parameter
+    parameters = dataset.emulated_parameters  # the design columns
+    p = len(parameters)
     test = set(record.validation.test.design_ids) if record.validation else set()
     is_test = np.array([d in test for d in dataset.design_ids])
     truth = dataset.truth_vector()
+    if truth is not None:
+        truth = truth[dataset.emulated_index]
     size = max(p - 1, 1)
     fig, axes = plt.subplots(size, size, figsize=(3.2 * size + 0.8, 3.2 * size), squeeze=False)
     if p == 1:
@@ -87,11 +101,11 @@ def plot_design(record: RunRecord, path: Path) -> str:
         x = dataset.design[:, 0]
         ax.plot(x[~is_test], np.zeros((~is_test).sum()), "o", ms=4, label="training")
         ax.plot(x[is_test], np.zeros(is_test.sum()), "x", ms=6, label="held out")
-        ax.axvspan(dataset.parameters[0].lower, dataset.parameters[0].upper, color="0.9", zorder=0, label="prior")
+        ax.axvspan(parameters[0].lower, parameters[0].upper, color="0.9", zorder=0, label="prior")
         if truth is not None:
             ax.axvline(truth[0], color="C3", label="truth")
         ax.set_yticks([])
-        ax.set_xlabel(_label(dataset.parameters[0]))
+        ax.set_xlabel(_label(parameters[0]))
         ax.legend(fontsize=8)
         return _save(fig, path)
     for i in range(1, p):
@@ -100,7 +114,7 @@ def plot_design(record: RunRecord, path: Path) -> str:
             if j >= i:
                 ax.axis("off")
                 continue
-            px, py = dataset.parameters[j], dataset.parameters[i]
+            px, py = parameters[j], parameters[i]
             ax.add_patch(plt.Rectangle((px.lower, py.lower), px.width, py.width, fill=False, ls="--",
                                        color="0.5", label="prior support"))
             ax.plot(dataset.design[~is_test, j], dataset.design[~is_test, i], "o", ms=3, label="training")
@@ -288,6 +302,14 @@ def _section_inputs(record: RunRecord) -> list[str]:
         )
     lines.append("")
     lines.append(f"Parameter order: {', '.join(d.parameter_names)}.")
+    scale = [p for p in d.parameters if p.is_scale]
+    if scale:
+        lines.append(
+            "Scale parameters (sampled, not emulated; they multiply the model prediction and its emulator "
+            "covariance, not the measurement covariance): "
+            + "; ".join(f"`{p.name}` on {', '.join(t.describe() for t in p.scales)}" for p in scale)
+            + "."
+        )
     obs = list(d.observable_ids)
     shown = ", ".join(obs[:30]) + (f", ... ({len(obs)} in total)" if len(obs) > 30 else "")
     lines.append(f"Observable order: {shown}.")
@@ -336,7 +358,8 @@ def _section_emulator(record: RunRecord) -> list[str]:
     lines = ["## Emulator", ""]
     lines.append(
         f"scikit-learn PCA-GP fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
-        f"{_fmt(pca['retained_variance_fraction'], 6)} of the standardized output variance. "
+        f"{_fmt(pca['retained_variance_fraction'], 6)} of the scaled output variance "
+        f"(output scaling: `{record.config.emulator.settings.output_scaling}`). "
         f"Truncation covariance (training residuals): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
         f"rank {trunc['rank']}. GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
     )
@@ -434,6 +457,11 @@ def _describe_initialization(info: dict[str, Any]) -> str:
     return text
 
 
+def _describe_move_mixture(settings: dict[str, Any]) -> str:
+    moves = settings.get("moves") or [{"type": "stretch", "probability": 1.0}]  # runs saved before moves existed
+    return " + ".join(f"{m['type']} ({m['probability']:.2g})" for m in moves)
+
+
 def _section_inference(record: RunRecord) -> list[str]:
     if record.inference is None:
         return []
@@ -441,7 +469,8 @@ def _section_inference(record: RunRecord) -> list[str]:
     acc = diag["acceptance_fraction"]
     lines = ["## Inference (emcee)", ""]
     lines.append(
-        f"{s['nwalkers']} walkers x {s['nsteps']} steps, discard {s['discard']}, thin {s['thin']}; "
+        f"{s['nwalkers']} walkers x {s['nsteps']} steps, discard {s['discard']}, thin {s['thin']}; moves: "
+        f"{_describe_move_mixture(s)}; "
         f"{_describe_initialization(diag.get('initialization', {'method': 'prior'}))} Mean acceptance "
         f"{_fmt(acc['mean'], 3)} (min {_fmt(acc['min'], 3)}, max {_fmt(acc['max'], 3)})."
     )

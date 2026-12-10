@@ -27,6 +27,9 @@ Features:
   uncertainty.
 - **Likelihood.** Gaussian, with the measurement covariance (diagonal or full) plus the
   emulator covariance at each parameter point.
+- **Scale parameters.** Parameters that are not simulator inputs, such as an overall
+  normalization, multiply chosen observables analytically. They are sampled with the
+  others, but they are not emulated.
 - **Sampling.** emcee, with convergence and stranded-walker diagnostics. Walkers can start
   from the prior or from optimized positions.
 - **Outputs.** Posterior summaries, a posterior predictive check, figures and a
@@ -96,11 +99,11 @@ All paths are resolved relative to the configuration file.
 
 | File | Content |
 | --- | --- |
-| `parameters.yaml` | `schema_version: 1`; a list of parameters with `name`, `label`, `unit` and `prior: {distribution: uniform, minimum, maximum}` |
-| `design.csv` | `design_id` plus exactly one column per parameter |
+| `parameters.yaml` | `schema_version: 1`; a list of parameters with `name`, `label`, `unit`, `prior: {distribution: uniform, minimum, maximum}`, and, for [scale parameters](#scale-parameters) only, `scales` |
+| `design.csv` | `design_id` plus exactly one column per emulated parameter (every parameter without `scales`) |
 | `observables.csv` | `observable_id,label,unit`, optional `group`; extra columns are kept as metadata |
 | `simulations.csv` | Long form: `design_id,observable_id,value`, plus `standard_error` when training noise is modelled. Every design × observable pair is required; no other columns |
-| `simulation_correlation.csv` | `correlated_standard_errors` only: `observable_id_i,observable_id_j,correlation`, every ordered pair. The training-noise correlation, shared by all design points |
+| `simulation_correlation.csv` | `correlated_standard_errors` only: `observable_id_i,observable_id_j,correlation`, every ordered pair. One training-noise correlation shared by all design points or, with an extra `design_id` column, one per design point (every design point required) |
 | `measurements.csv` | `observable_id,value,standard_error` (diagonal mode), or `observable_id,value` (full mode) |
 | `measurement_covariance.csv` | Full mode only: `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal |
 | `truth.yaml` | Optional, for closure tests: `schema_version: 1`, `parameters: {name: value}` |
@@ -147,7 +150,7 @@ emulator:
   settings:
     pca_components: 3         # required; at most min(n_train - 1, n_observable)
     input_scaling: training_bounds   # only
-    output_scaling: standard         # only
+    output_scaling: standard         # or: measurement_sd (see "Output scaling")
     kernel: matern52                 # only
     optimizer_restarts: 3
     training_noise: deterministic    # or: independent_standard_errors, correlated_standard_errors
@@ -178,6 +181,8 @@ inference:
     #   window: 20.0          #   nats below the best optimum
     #   initial_scale: 0.02   #   initial ball sd, as a fraction of each prior width
     on_diagnostic_flags: warn # or: fail
+    moves:                    # proposal mixture (see "Proposal moves"); default: stretch only
+      - {type: stretch, weight: 1.0}   # types: stretch, de
 predictions:
   posterior_draws: 500
 ```
@@ -190,6 +195,93 @@ predictions:
 
 Then take the smallest value that keeps the emulator error small compared with the
 measurement errors.
+
+**Output scaling.** Before PCA, each observable is centred on its training mean and divided
+by a scale:
+- **`standard` (default).** The scale is the observable's spread over the training points,
+  so every observable counts equally when PCA chooses the components.
+- **`measurement_sd`.** The scale is the observable's measurement standard error, the square
+  root of the measurement covariance diagonal. PCA then favours the variation that the data
+  constrain tightly, and the GPs model the combinations of observables the likelihood is
+  most sensitive to.
+
+The GPs are unaffected by the change of units, because each component's GP normalizes its
+own target.
+
+In tests on noisy heavy-ion simulations, `measurement_sd` gave a 10–25% lower held-out
+emulator error in measurement units, with the same calibration. Adding components under
+`standard` did not close the gap: the difference lies in which combinations the GPs fit,
+not in truncation.
+
+Caveats:
+- **What it uses.** It uses the measurement *uncertainties*, never the measured values. The
+  uncertainties are already part of the likelihood, which treats them as known. Errors
+  derived from the measured values themselves (such as √N counting errors) still carry a
+  little information about those values.
+- **The emulator belongs to one measurement set.** Different error bars give a different
+  emulator, so refit when the errors change, and keep this in mind when comparing analyses.
+- **Poorly measured observables are emulated less accurately.** Their emulator uncertainty
+  stays calibrated, so their posterior predictions are wider. Prefer `standard` if the
+  emulator also serves as a general-purpose surrogate.
+- **Correlations are ignored.** Only the diagonal of the measurement covariance is used, so
+  this is a weighting, not a whitening.
+
+Which to choose:
+- **Check whether it matters.** The two settings differ only when observables vary across
+  the design by different numbers of error bars. If the ratio of spread to measurement
+  error is similar for all observables, the scales are nearly proportional and so are the
+  emulators.
+- **Prefer `measurement_sd`** for a final analysis of one measurement set whose
+  uncertainties are settled, mostly uncorrelated, and of mixed precision across
+  observables.
+- **Prefer `standard`** in these cases:
+  - one emulator serves several datasets, closure mocks with different covariances, or
+    future measurements;
+  - the error bars may still change;
+  - predictions for poorly measured observables matter;
+  - strongly correlated systematics dominate the measurement covariance;
+  - the errors are counting errors from few counts.
+- **To decide empirically,** run the validation under both and compare
+  `error_vs_measurement.mean_chi2_per_observable` in `validation/metrics.json`, checking that
+  calibration is similar. That metric uses the measurement covariance but not the
+  measured values.
+
+## Scale parameters
+
+Some parameters do not need to be simulated, because their effect on the observables is
+known exactly. Examples:
+- an overall normalization of a yield;
+- a luminosity or cross-section uncertainty;
+- a conversion factor that enters some observables squared.
+
+Declare such a parameter as a *scale parameter* in `parameters.yaml` with a `scales` list.
+Each entry selects observables, either by `group` (from `observables.csv`) or by an explicit
+list of `observables`, and gives their `power` (default 1):
+
+```yaml
+  - name: norm
+    label: Overall normalization
+    unit: ""
+    prior: {distribution: uniform, minimum: 0.8, maximum: 1.2}
+    scales:
+      - group: multiplicity          # every observable in this group: norm ** 1
+      - observables: [ratio_a]       # explicit ids: norm ** 2
+        power: 2
+```
+
+How it works:
+- **Sampling.** A scale parameter is sampled with the other parameters, but it is not an
+  emulator input. `design.csv` contains only the emulated parameters, so one design serves
+  any value of the scale parameters.
+- **The model.** The model prediction is the emulator output at the emulated parameters,
+  with observable l multiplied by F_l = ∏_k λ_k^(p_kl). Observables a parameter does not
+  select have power 0. The emulator covariance is scaled by the same factors.
+- **What is not scaled.** The measurement covariance stays unchanged. Design-coverage and
+  extrapolation diagnostics consider only the emulated parameters.
+- **Constraints.**
+  - The prior must be positive.
+  - Each observable gets at most one power per scale parameter.
+  - Several scale parameters may act on the same observable; their factors multiply.
 
 ## Training noise
 
@@ -216,6 +308,20 @@ centrality classes defined by percentiles of one sample share edges with their n
 Use the correlated mode for such data. If the correlation is ignored, the noise on combined
 directions is underestimated, and the validation reports retained-component errors that
 are too large. The TRENTo example shows both modes.
+
+The correlation can be given once for the whole design, or per design point when it varies
+across the design (for example, when the relative size of the correlated observables
+changes with the parameters). For the per-point form, add a `design_id` column to
+`simulation_correlation.csv` and give the full matrix for every design point:
+
+```text
+design_id,observable_id_i,observable_id_j,correlation
+d000,mult_0_5,mult_0_5,1.0
+d000,mult_0_5,mult_5_10,0.31
+...
+```
+
+With per-point matrices, each held-out point in the validation uses its own matrix.
 
 ## Sampler start and checks
 
@@ -249,6 +355,26 @@ lowers its log posterior. The posterior then comes out much too wide.
 For sharply constrained posteriors use `initialization: optimized`; for unattended runs add
 `on_diagnostic_flags: fail`.
 
+**Proposal moves.** `moves` sets emcee's proposal mixture. Each step uses one move, chosen
+at random with probability proportional to its `weight`.
+- **`stretch` (default).** emcee's affine-invariant stretch move.
+- **`de`.** Differential evolution: a walker jumps by a scaled difference between two walkers
+  of the other half of the ensemble. It is affine-invariant too, and it often mixes much
+  faster.
+  - On a 6-parameter heavy-ion posterior it gave about 3× shorter autocorrelation times than
+    `stretch` (τ ≈ 22 against 68) at the same cost, with the same posterior.
+  - DE needs nwalkers ≥ 2 (n_parameter + 1), so that the difference vectors span every
+    direction.
+
+```yaml
+    moves:
+      - {type: de}
+```
+
+Mixtures such as `[{type: stretch, weight: 0.5}, {type: de, weight: 0.5}]` are allowed.
+emcee's snooker move is deliberately not offered: in emcee 3.1.6 it samples a measurably
+wrong posterior (widths about 0.67× the truth on a test problem).
+
 Other sampler flags:
 - fewer than 50 autocorrelation times after burn-in;
 - burn-in shorter than 3 autocorrelation times;
@@ -262,7 +388,8 @@ Notation: θ is the parameter vector, y the vector of m observables, and d the m
 
 **Emulator.**
 1. Inputs are scaled to [0, 1] using the training-design bounds.
-2. Outputs are standardized per observable, z = (y − m) / s.
+2. Outputs are scaled per observable, z = (y − m) / s: s is the training spread (`standard`)
+   or the measurement standard error (`measurement_sd`).
 3. PCA keeps k components W (k × m).
 4. One GP per component score gives a predictive mean u_j(θ) and variance v_j(θ).
 
@@ -283,10 +410,14 @@ With D = diag(s):
 - **What the covariance describes.** C_emulator is the uncertainty about the simulator
   output at θ. It excludes measurement noise.
 
+**Scale parameters.** With emulated parameters θ_e and scale parameters λ_k with powers
+p_kl, the model is F(θ) ∘ mean(θ_e), with F_l = ∏_k λ_k^(p_kl). Its covariance is
+diag(F) C_emulator(θ_e) diag(F). Without scale parameters, F = 1.
+
 **Likelihood.**
 
     log L(θ) = −½ [ rᵀ C⁻¹ r + log det C + m log 2π ],
-    r = d − mean(θ),   C = C_measurement + C_emulator(θ)
+    r = d − F ∘ mean(θ_e),   C = C_measurement + diag(F) C_emulator(θ_e) diag(F)
 
 It is evaluated with a Cholesky factorization: no explicit inverse is formed, and the
 log-determinant is kept. Priors are independent uniform distributions.
@@ -303,7 +434,7 @@ log-determinant is kept. Priors are independent uniform distributions.
 - GP hyperparameters are plug-in maximum-marginal-likelihood estimates.
 - There is no model-discrepancy term.
 - Measurement and emulator errors are independent.
-- Training noise is known, and its correlation is shared across the design.
+- Training noise is known, including its correlation (shared across the design or given per point).
 - Noise correlation between principal components is neglected.
 
 ## Outputs
@@ -339,16 +470,22 @@ config = bpk.load_config("examples/synthetic/config.yaml")
 data = bpk.load_dataset(config)
 validation = bpk.validate_holdout(data.training_data(), config.emulator.settings, fraction=0.2,
                                   split_seed=1, fit_seed=2, measurement_cov=data.measurement_cov)
-emulator = bpk.PCAGPEmulator(config.emulator.settings, seed=3).fit(data.training_data())
+settings = config.emulator.settings
+emulator = bpk.PCAGPEmulator(settings, seed=3).fit(
+    data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))  # None unless measurement_sd
 prediction = emulator.predict([[0.3, 1.0]])        # .mean (1, m), .cov (1, m, m), .semantics
 emulator.save("my_emulator")                        # bpk.PCAGPEmulator.load("my_emulator")
 
 problem = bpk.Problem(bpk.UniformPrior.from_parameters(data.parameters), emulator,
                       data.measurement, data.measurement_cov)
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5,
-                       initialization="optimized")
+                       initialization="optimized", moves=[("de", 1.0)])  # moves default: stretch
 print(result.summary_table(data.truth))
 ```
+
+Scale parameters are passed to `Problem` as `scale_powers={"norm": powers}` (one power per
+observable). With a dataset, use `scale_powers=data.scale_powers`; the emulator then sees only
+the other parameters.
 
 `Problem` depends on the emulator only through `predict(points) -> Prediction`. Other
 emulators, or analytic test models, can therefore be plugged in without changing the
@@ -374,12 +511,12 @@ The suite checks:
 
 ## Limitations
 
-- **Training noise.** It is treated as known, its correlation matrix is shared by all
-  design points, and replicated design points are not supported.
+- **Priors.** Only independent uniform priors are supported, scale parameters included.
+- **Training noise.** It is treated as known, and replicated design points are not supported.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
   is no model-discrepancy term.
-- **Sampler.** There is one emcee ensemble with the stretch move. Separated posterior modes
-  are flagged but not sampled correctly.
+- **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
+  Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single
   check, not a calibration study.
 

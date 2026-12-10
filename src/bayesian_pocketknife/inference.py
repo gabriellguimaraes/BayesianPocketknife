@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -360,6 +361,40 @@ def emcee_diagnostics(
     }
 
 
+#: Offered proposals.  emcee's DESnookerMove is deliberately absent: in emcee 3.1.6 it scales the
+#: snooker step by sqrt(|x - z|) and its acceptance factor does not match, and on a test
+#: posterior it gave sd 0.67x the truth.
+MOVES = {
+    "stretch": ("StretchMove (a = 2)", lambda: emcee.moves.StretchMove()),
+    "de": ("DEMove (gamma0 = 2.38 / sqrt(2 ndim), sigma = 1e-5)", lambda: emcee.moves.DEMove()),
+}
+
+
+def minimum_walkers(ndim: int, move_types: Sequence[str] = ("stretch",)) -> int:
+    """Smallest ensemble for the moves: 2 ndim for the stretch move; 2 (ndim + 1) with DE, whose
+    difference vectors of the other half-ensemble must span all ndim directions."""
+    return 2 * (ndim + 1) if "de" in move_types else 2 * ndim
+
+def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[dict[str, Any]]]:
+    """emcee move mixture and its description; the default is the stretch move alone."""
+    moves = list(moves) if moves is not None else [("stretch", 1.0)]
+    if not moves:
+        raise PocketknifeError("moves must not be empty")
+    types = [t for t, _ in moves]
+    unknown = [t for t in types if t not in MOVES]
+    if unknown:
+        raise PocketknifeError(f"unknown move type(s) {unknown}; use {sorted(MOVES)}")
+    if len(set(types)) != len(types):
+        raise PocketknifeError(f"each move type may appear once; got {types}")
+    weights = np.array([float(w) for _, w in moves])
+    if not np.all(np.isfinite(weights) & (weights > 0)):
+        raise PocketknifeError("move weights must be finite and positive")
+    probabilities = weights / weights.sum()
+    built = [(MOVES[t][1](), float(p)) for t, p in zip(types, probabilities)]
+    info = [{"type": t, "probability": float(p), "emcee": MOVES[t][0]} for t, p in zip(types, probabilities)]
+    return built, info
+
+
 def run_emcee(
     problem: Problem,
     nwalkers: int,
@@ -372,8 +407,14 @@ def run_emcee(
     progress: bool = False,
     initialization: str = "prior",
     optimization: OptimizedStart | None = None,
+    moves: Sequence[tuple[str, float]] | None = None,
 ) -> EmceeResult:
-    """Sample ``problem.log_posterior`` with emcee's default stretch move.
+    """Sample ``problem.log_posterior`` with emcee.
+
+    ``moves`` is a proposal mixture of ``(type, weight)`` pairs with type ``"stretch"``,
+    ``"de"`` (differential evolution) or ``"de_snooker"``; each step uses one move chosen
+    with probability proportional to its weight, drawn from the sampler's random state.
+    The default is emcee's stretch move alone.
 
     Walkers start from independent prior draws (``initialization="prior"``) or near the best
     posterior optimum (``"optimized"``, see :func:`optimized_start`); either way the starting
@@ -382,8 +423,11 @@ def run_emcee(
     (a new file is required).
     """
     ndim = problem.ndim
-    if nwalkers < 2 * ndim:
-        raise PocketknifeError(f"nwalkers = {nwalkers} must be at least 2 x n_parameter = {2 * ndim}")
+    emcee_moves, move_info = build_moves(moves)
+    needed = minimum_walkers(ndim, [m["type"] for m in move_info])
+    if nwalkers < needed:
+        rule = "2 x (n_parameter + 1) with DE moves" if needed > 2 * ndim else "2 x n_parameter"
+        raise PocketknifeError(f"nwalkers = {nwalkers} must be at least {rule} = {needed}")
     if not 0 <= discard < nsteps:
         raise PocketknifeError("discard must satisfy 0 <= discard < nsteps")
     if initialization not in ("prior", "optimized"):
@@ -404,7 +448,8 @@ def run_emcee(
     if backend_path is not None:
         backend = emcee.backends.HDFBackend(str(backend_path))
         backend.reset(nwalkers, ndim)
-    sampler = emcee.EnsembleSampler(nwalkers, ndim, problem.log_posterior, vectorize=True, backend=backend)
+    sampler = emcee.EnsembleSampler(nwalkers, ndim, problem.log_posterior, vectorize=True, backend=backend,
+                                    moves=emcee_moves)
     state = emcee.State(initial, random_state=np.random.RandomState(sampler_seed).get_state())
     sampler.run_mcmc(state, nsteps, progress=progress)
 
@@ -414,7 +459,7 @@ def run_emcee(
     settings = {
         "sampler": "emcee",
         "emcee_version": emcee.__version__,
-        "move": "StretchMove (emcee default, a = 2)",
+        "moves": move_info,
         "vectorize": True,
         "nwalkers": nwalkers,
         "nsteps": nsteps,

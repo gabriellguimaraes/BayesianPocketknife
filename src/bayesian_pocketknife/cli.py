@@ -14,10 +14,13 @@ def _print_check(result) -> None:
     s = result.summary
     print(f"configuration: {result.config.path}")
     print(f"  parameters ({s['n_parameter']}): {', '.join(result.dataset.parameter_names)}")
+    for name, terms in s["scale_parameters"].items():
+        print(f"  scale parameter {name} (not emulated): multiplies {'; '.join(terms)}")
     print(f"  observables: {s['n_observable']}")
     print(f"  design points: {s['n_design']} ({s['n_train']} training / {s['n_test']} held out)")
     print(f"  PCA components: {s['pca_components']}")
     print(f"  training noise: {s['training_noise']}")
+    print(f"  output scaling before PCA: {s['output_scaling']}")
     if "simulation_se_over_measurement_sd" in s:
         r = s["simulation_se_over_measurement_sd"]
         print(
@@ -27,6 +30,7 @@ def _print_check(result) -> None:
     print(f"  measurement covariance: {s['measurement_covariance']}")
     print(f"  truth given: {'yes' if s['truth_given'] else 'no'}")
     print(f"  walker initialization: {s['walker_initialization']}; sampler flags: {s['on_diagnostic_flags']}")
+    print(f"  emcee moves: {s['moves']}")
     print(f"  output root: {result.config.output_root}")
     far = result.coverage["prior_fraction_far_from_design"]
     print(f"  prior volume far from design points: {far:.1%}")

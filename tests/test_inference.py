@@ -291,3 +291,52 @@ def test_nonfinite_autocorrelation_time_is_flagged():
         diag = emcee_diagnostics(chain, log_prob, acceptance, discard=0)
     assert not np.all(np.isfinite(diag["autocorrelation_time"]))
     assert any("could not be estimated" in flag for flag in diag["flags"])
+
+
+# ----------------------------------------------------------------------------- proposal moves
+
+
+@pytest.mark.parametrize("moves", [[("de", 1.0)], [("stretch", 1.0), ("de", 1.0)]], ids=["de", "stretch + de"])
+def test_move_mixtures_sample_the_same_posterior(linear_reference, moves):
+    problem, _, reference = linear_reference
+    result = run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=1, sampler_seed=2, moves=moves)
+    samples = result.flat_samples()
+    ess = np.array(result.diagnostics["effective_sample_size"])
+    for j, dist in enumerate(reference):
+        assert abs(samples[:, j].mean() - dist.mean()) < 4 * dist.std() / np.sqrt(ess[j])
+        assert samples[:, j].std() == pytest.approx(dist.std(), rel=0.1)
+    assert result.diagnostics["flags"] == []
+    total = sum(w for _, w in moves)
+    assert result.settings["moves"] == [
+        {"type": t, "probability": w / total, "emcee": result.settings["moves"][k]["emcee"]}
+        for k, (t, w) in enumerate(moves)]
+
+
+def test_default_moves_are_the_stretch_move(linear_reference):
+    problem, result, _ = linear_reference
+    explicit = run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=1, sampler_seed=2,
+                         moves=[("stretch", 3.0)])
+    np.testing.assert_array_equal(explicit.chain, result.chain)
+    assert result.settings["moves"][0]["type"] == "stretch" and result.settings["moves"][0]["probability"] == 1.0
+
+
+def test_move_mixture_is_reproducible(linear_reference):
+    problem, _, _ = linear_reference
+    runs = [run_emcee(problem, nwalkers=8, nsteps=200, discard=50, init_seed=4, sampler_seed=5,
+                      moves=[("stretch", 0.5), ("de", 0.5)]) for _ in range(2)]
+    np.testing.assert_array_equal(runs[0].chain, runs[1].chain)
+
+
+@pytest.mark.parametrize("moves, nwalkers, message", [
+    ([("hmc", 1.0)], 8, "unknown move type"),
+    ([("de_snooker", 1.0)], 8, "unknown move type"),
+    ([("de", 1.0), ("de", 2.0)], 8, "appear once"),
+    ([("de", 0.0)], 8, "finite and positive"),
+    ([], 8, "must not be empty"),
+    ([("de", 1.0)], 4, "2 x \\(n_parameter \\+ 1\\) with DE moves = 6"),
+])
+def test_invalid_moves_rejected(linear_reference, moves, nwalkers, message):
+    """The 2-parameter problem: the stretch move needs 4 walkers, DE needs 6."""
+    problem, _, _ = linear_reference
+    with pytest.raises(PocketknifeError, match=message):
+        run_emcee(problem, nwalkers=nwalkers, nsteps=10, discard=1, moves=moves)

@@ -3,15 +3,17 @@
 Pipeline (all fitted on the training data only):
 
 1. inputs scaled to [0, 1] with the training design's per-parameter bounds;
-2. outputs standardized per observable, z = (y - m) / s  (``ddof=0``);
+2. outputs scaled per observable, z = (y - m) / s, with m the training mean and s either
+   the training spread (``output_scaling: standard``, ``ddof=0``) or the measurement standard
+   error (``output_scaling: measurement_sd``); "standardized" below means these units;
 3. ``PCA(n_components=k, svd_solver="full")`` on z: scores t = (z - c) W^T;
 4. one independent GP per retained score (constant x ARD Matern-5/2 kernel).
 
 With noisy training data each simulated value y_il carries a known standard error e_il;
 at one design point the noise covariance in standardized units is
-N_i = A_i R A_i with A_i = diag(e_i / s) and R the noise correlation between observables
-(the identity for ``independent_standard_errors``; supplied and shared by all design points
-for ``correlated_standard_errors``).  Its projection onto each score, (W N_i W^T)_jj, enters
+N_i = A_i R_i A_i with A_i = diag(e_i / s) and R_i the noise correlation between observables
+(the identity for ``independent_standard_errors``; supplied for ``correlated_standard_errors``,
+either one matrix shared by all design points or one per design point).  Its projection onto each score, (W N_i W^T)_jj, enters
 that component's GP as fixed per-point observation noise; the expected noise contribution
 P mean_i(N_i) P (P = I - W^T W) is subtracted from the training-residual truncation covariance.
 
@@ -90,15 +92,40 @@ def uncertainty_semantics(training_noise: str) -> str:
 
 
 def _projected_noise_variance(A: np.ndarray, M: np.ndarray, R: np.ndarray | None) -> np.ndarray:
-    """diag(M A_i R A_i M^T) for every row A_i = diag(A[i]): shape (n, rows of M).
+    """diag(M A_i R_i A_i M^T) for every row A_i = diag(A[i]): shape (n, rows of M).
 
-    ``A`` (n, m) holds standardized standard errors, ``M`` (r, m) a projection and ``R`` (m, m)
-    the noise correlation (None: identity, i.e. independent noise).
+    ``A`` (n, m) holds standardized standard errors, ``M`` (r, m) a projection and ``R`` the
+    noise correlation: (m, m) shared by all rows, (n, m, m) per row, or None (identity, i.e.
+    independent noise).
     """
     if R is None:
         return (A**2) @ (M**2).T
     V = A[:, None, :] * M[None, :, :]
+    if R.ndim == 3:
+        return np.einsum("irl,ilq,irq->ir", V, R, V)
     return np.einsum("irl,lq,irq->ir", V, R, V)
+
+
+def _mean_noise_covariance(A: np.ndarray, R: np.ndarray | None) -> np.ndarray:
+    """mean_i A_i R_i A_i in standardized units, (m, m); R as in _projected_noise_variance."""
+    if R is None:
+        return np.diag((A**2).mean(axis=0))
+    if R.ndim == 3:
+        return np.einsum("il,iq,ilq->lq", A, A, R) / A.shape[0]
+    return (A.T @ A) / A.shape[0] * R
+
+
+def output_scale_for(settings: PCAGPSettings, measurement_cov: np.ndarray | None) -> np.ndarray | None:
+    """The ``output_scale`` that :meth:`PCAGPEmulator.fit` needs for ``settings``.
+
+    None for ``output_scaling: standard``; the measurement standard errors for ``measurement_sd``.
+    Only the measurement covariance is used, never the measured values.
+    """
+    if settings.output_scaling != "measurement_sd":
+        return None
+    if measurement_cov is None:
+        raise PocketknifeError("output_scaling 'measurement_sd' needs the measurement covariance")
+    return np.sqrt(np.diag(np.asarray(measurement_cov, dtype=float)))
 
 
 class RecordingLBFGSB:
@@ -165,7 +192,12 @@ class PCAGPEmulator:
 
     # ------------------------------------------------------------------ fitting
 
-    def fit(self, training: TrainingData) -> PCAGPEmulator:
+    def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> PCAGPEmulator:
+        """Fit to ``training``.
+
+        ``output_scale`` (one positive value per observable) is required with
+        ``output_scaling: measurement_sd`` (see :func:`output_scale_for`) and rejected otherwise.
+        """
         settings = self.settings
         X = np.asarray(training.design, dtype=float)
         Y = np.asarray(training.outputs, dtype=float)
@@ -202,10 +234,25 @@ class PCAGPEmulator:
         unit_X = (X - lower) / (upper - lower)
 
         y_mean = Y.mean(axis=0)
-        y_scale = Y.std(axis=0, ddof=0)
-        if np.any(y_scale == 0.0):
-            constant = [training.observable_ids[j] for j in np.flatnonzero(y_scale == 0.0)]
+        spread = Y.std(axis=0, ddof=0)
+        if np.any(spread == 0.0):
+            constant = [training.observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
             raise PocketknifeError(f"observable(s) constant over the training points: {constant}")
+        if settings.output_scaling == "measurement_sd":
+            if output_scale is None:
+                raise PocketknifeError(
+                    "emulator.settings.output_scaling = 'measurement_sd' requires the measurement standard "
+                    "errors as output_scale (see output_scale_for)"
+                )
+            y_scale = np.array(output_scale, dtype=float)
+            if y_scale.shape != (m,) or not np.all(np.isfinite(y_scale) & (y_scale > 0)):
+                raise PocketknifeError(f"output_scale must hold {m} finite positive values")
+        else:
+            if output_scale is not None:
+                raise PocketknifeError(
+                    "output_scale was given but emulator.settings.output_scaling is 'standard'; it must not be ignored"
+                )
+            y_scale = spread
         Z = (Y - y_mean) / y_scale
 
         pca = PCA(n_components=k, svd_solver="full").fit(Z)
@@ -227,17 +274,17 @@ class PCAGPEmulator:
         if noisy:
             A = np.asarray(training.output_se, dtype=float) / y_scale  # (n, m) standardized standard errors
             score_noise = _projected_noise_variance(A, W, noise_corr)  # (n, k): diag(W N_i W^T)
-            mean_noise = (A.T @ A) / n  # mean_i A_i A_i^T, elementwise times R below
-            mean_noise = mean_noise * noise_corr if correlated else np.diag(np.diag(mean_noise))
+            mean_noise = _mean_noise_covariance(A, noise_corr)  # mean_i N_i
             truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (A**2).mean(axis=0).tolist()
             noise_info["mean_noise_variance_over_output_variance"] = float((A**2).mean())
             if correlated:
                 off = ~np.eye(m, dtype=bool)
+                batch = noise_corr if noise_corr.ndim == 3 else noise_corr[None]
                 noise_info["noise_correlation"] = {
-                    "shared_by_all_design_points": True,
-                    "max_abs_offdiagonal": float(np.abs(noise_corr[off]).max()) if off.any() else 0.0,
-                    "min_eigenvalue": float(np.linalg.eigvalsh(noise_corr)[0]),
+                    "shared_by_all_design_points": noise_corr.ndim == 2,
+                    "max_abs_offdiagonal": float(np.abs(batch[:, off]).max()) if off.any() else 0.0,
+                    "min_eigenvalue": float(np.linalg.eigvalsh(batch)[:, 0].min()),
                 }
 
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
@@ -353,25 +400,43 @@ class PCAGPEmulator:
 
     @property
     def noise_correlation(self) -> np.ndarray | None:
-        """Training-noise correlation between observables (None: independent or no noise)."""
+        """Training-noise correlation between observables: (m, m) if shared by all design points,
+        (n_train, m, m) if given per training point, None for independent or no noise."""
         corr = self._require_fitted().get("noise_correlation")
         return None if corr is None else corr.copy()
 
-    def component_noise_variance(self, output_se: np.ndarray) -> np.ndarray:
-        """Variance that output noise with standard errors ``output_se`` (n, m), and the training-noise
-        correlation, adds to each retained score, (n, k): the diagonal of W N_i W^T."""
+    def _target_correlation(self, n: int, noise_corr: np.ndarray | None) -> np.ndarray | None:
+        """Noise correlation of ``n`` target points: given, or the shared training one."""
+        if noise_corr is not None:
+            noise_corr = np.asarray(noise_corr, dtype=float)
+            if self.training_noise != "correlated_standard_errors":
+                raise PocketknifeError("a noise correlation was given, but the emulator models independent noise")
+            return noise_corr
+        stored = self._require_fitted().get("noise_correlation")
+        if stored is not None and stored.ndim == 3:
+            raise PocketknifeError(
+                "the training-noise correlation was given per design point: pass the targets' own "
+                f"correlation matrices ({n}, m, m) as noise_corr"
+            )
+        return stored
+
+    def component_noise_variance(self, output_se: np.ndarray, noise_corr: np.ndarray | None = None) -> np.ndarray:
+        """Variance that output noise with standard errors ``output_se`` (n, m) adds to each retained
+        score, (n, k): the diagonal of W N_i W^T.  ``noise_corr`` is the targets' noise correlation,
+        (m, m) or (n, m, m); by default the shared training correlation (identity if independent)."""
         state = self._require_fitted()
         A = np.atleast_2d(output_se) / state["output_scale"]
-        return _projected_noise_variance(A, state["components"], state.get("noise_correlation"))
+        R = self._target_correlation(len(A), noise_corr)
+        return _projected_noise_variance(A, state["components"], R)
 
-    def residual_noise_variance(self, output_se: np.ndarray) -> np.ndarray:
+    def residual_noise_variance(self, output_se: np.ndarray, noise_corr: np.ndarray | None = None) -> np.ndarray:
         """Variance that output noise adds to each standardized PCA-reconstruction residual, (n, m):
-        the diagonal of P N_i P with P = I - W^T W."""
+        the diagonal of P N_i P with P = I - W^T W.  ``noise_corr`` as in component_noise_variance."""
         state = self._require_fitted()
         A = np.atleast_2d(output_se) / state["output_scale"]
         W = state["components"]
         P = np.eye(W.shape[1]) - W.T @ W
-        return _projected_noise_variance(A, P, state.get("noise_correlation"))
+        return _projected_noise_variance(A, P, self._target_correlation(len(A), noise_corr))
 
     @property
     def truncation_cov_standardized(self) -> np.ndarray:
@@ -480,10 +545,12 @@ class PCAGPEmulator:
                 "note": "fixed at fit time; prior changes do not alter it",
             },
             "output_scaling": {
-                "method": "standard",
+                "method": self.settings.output_scaling,
                 "mean": state["output_mean"].tolist(),
                 "scale": state["output_scale"].tolist(),
-                "ddof": 0,
+                **({"ddof": 0} if self.settings.output_scaling == "standard" else
+                   {"note": "scale = measurement standard errors (sqrt of the measurement covariance diagonal); "
+                            "measured values are not used"}),
             },
             "pca": {
                 "n_components": int(pca.n_components_),
@@ -503,7 +570,9 @@ class PCAGPEmulator:
                         "model": "simulated value = latent simulator mean + Gaussian noise with the supplied "
                         "standard error, "
                         + (
-                            "correlated between observables by the supplied matrix (shared by all design points)"
+                            "correlated between observables by the supplied "
+                            + ("matrix (shared by all design points)"
+                               if state["noise_correlation"].ndim == 2 else "per-design-point matrices")
                             if self.training_noise == "correlated_standard_errors"
                             else "independent between observables"
                         )

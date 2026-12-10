@@ -19,6 +19,17 @@ def test_example_config_resolves_defaults(example_dir):
     assert resolved["inference"]["settings"]["initialization"] == "prior"
     assert resolved["inference"]["settings"]["optimization"] is None
     assert resolved["inference"]["settings"]["on_diagnostic_flags"] == "warn"
+    assert resolved["inference"]["settings"]["moves"] == [{"type": "stretch", "weight": 1.0}]
+
+
+def test_move_mixture_is_parsed(example_dir):
+    path = example_dir / "config.yaml"
+    edit_yaml(path, lambda c: c["inference"]["settings"].update(
+        moves=[{"type": "de", "weight": 0.8}, {"type": "stretch", "weight": 0.2}]))
+    moves = load_config(path).inference.settings.moves
+    assert [(m.type, m.weight) for m in moves] == [("de", 0.8), ("stretch", 0.2)]
+    edit_yaml(path, lambda c: c["inference"]["settings"].update(moves=[{"type": "de"}]))
+    assert load_config(path).inference.settings.moves[0].weight == 1.0
 
 
 def test_optimized_initialization_gets_default_settings(example_dir):
@@ -67,6 +78,12 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"restarts": 2}),
          "inference.settings.optimization.restarts: unknown key"),
         (lambda c: c["inference"]["settings"].update(on_diagnostic_flags="ignore"), "inference.settings.on_diagnostic_flags"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "walk"}]), "inference.settings.moves.0.type"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "weight": 0}]), "inference.settings.moves.0.weight"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "a": 2}]), "inference.settings.moves.0.a: unknown key"),
+        (lambda c: c["inference"]["settings"].update(moves=[]), "inference.settings.moves"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "de"}, {"type": "de", "weight": 2}]), "appear once"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "de_snooker"}]), "inference.settings.moves.0.type"),
         (lambda c: c["validation"].update(fraction=1.0), "validation.fraction"),
         (lambda c: c["likelihood"].update(measurement_covariance="full"), "inputs.measurement_covariance is not given"),
         (lambda c: c["inputs"].update(measurement_covariance="cov.csv"), "set it to 'full'"),
@@ -98,3 +115,15 @@ def test_exponent_floats_are_numbers(example_dir):
 def test_missing_config_file(tmp_path):
     with pytest.raises(ConfigError, match="not found"):
         load_config(tmp_path / "nope.yaml")
+
+
+def test_de_moves_need_more_walkers_than_parameters(example_dir):
+    """Preflight: DE needs 2 (n_parameter + 1) walkers (the synthetic example has 2 parameters)."""
+    from bayesian_pocketknife.runner import check_inputs
+
+    path = example_dir / "config.yaml"
+    edit_yaml(path, lambda c: c["inference"]["settings"].update(nwalkers=4, moves=[{"type": "de"}]))
+    with pytest.raises(ConfigError, match="must be at least 2 x \\(n_parameter \\+ 1\\) with DE moves = 6"):
+        check_inputs(path)
+    edit_yaml(path, lambda c: c["inference"]["settings"].update(nwalkers=6))
+    assert check_inputs(path).summary["moves"] == "de"

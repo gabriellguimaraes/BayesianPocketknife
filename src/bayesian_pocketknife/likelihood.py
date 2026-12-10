@@ -1,10 +1,19 @@
 """The statistical problem: prior and Gaussian likelihood, independent of any sampler.
 
-For measurement vector d, emulator mean mu(theta) and covariances::
+For measurement vector d, model mean mu(theta) and covariances::
 
-    C_total(theta) = C_measurement + C_emulator(theta)
+    C_total(theta) = C_measurement + C_model(theta)
     r = d - mu(theta)
     log L = -1/2 [ r^T C_total^-1 r + log det C_total + n_obs log(2 pi) ]
+
+The model is the emulator evaluated at the emulated parameters, multiplied per
+observable by the scale factors F_l(theta) = prod_k lambda_k ** p_kl of the scale
+parameters lambda_k (none by default)::
+
+    mu(theta) = F * mu_emulator(theta_emulated)
+    C_model(theta) = diag(F) C_emulator(theta_emulated) diag(F)
+
+The measurement covariance is not scaled.
 
 evaluated with a Cholesky factorization (no explicit inverse; the log-determinant
 is kept).  The sum of covariances assumes independent measurement and emulator
@@ -13,7 +22,8 @@ errors.  No regularization is added: a failed factorization is an error.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Protocol
 
 import numpy as np
@@ -86,6 +96,12 @@ class Problem:
 
     ``emulator_uncertainty=False`` drops the whole emulator covariance (GP and
     PCA truncation terms) and treats the emulator mean as exact.
+
+    ``scale_powers`` maps the names of *scale parameters* to their power per
+    observable.  Scale parameters are sampled like the others but not passed to
+    the emulator; they multiply observable l of the prediction by
+    ``value ** power[l]``.  All other prior parameters are the emulator inputs, in
+    prior order.
     """
 
     def __init__(
@@ -96,6 +112,7 @@ class Problem:
         measurement_cov: np.ndarray,
         emulator_uncertainty: bool = True,
         observable_ids: Sequence[str] | None = None,
+        scale_powers: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self.prior = prior
         self.emulator = emulator
@@ -105,9 +122,25 @@ class Problem:
         m = self.data.shape[0]
         if self.measurement_cov.shape != (m, m):
             raise ValueError(f"measurement covariance must be ({m}, {m})")
+        scale_powers = dict(scale_powers or {})
+        unknown = [name for name in scale_powers if name not in prior.names]
+        if unknown:
+            raise ValueError(f"scale parameters {unknown} are not prior parameters")
+        self.scale_index = np.array([j for j, n in enumerate(prior.names) if n in scale_powers], dtype=int)
+        self.emulated_index = np.array([j for j, n in enumerate(prior.names) if n not in scale_powers], dtype=int)
+        if self.emulated_index.size == 0:
+            raise ValueError("at least one parameter must be an emulator input")
+        if np.any(prior.lower[self.scale_index] <= 0):
+            raise ValueError("scale parameters need a positive prior support")
+        self.scale_powers = np.zeros((self.scale_index.size, m))
+        for row, j in enumerate(self.scale_index):
+            power = np.asarray(scale_powers[prior.names[j]], dtype=float)
+            if power.shape != (m,) or not np.all(np.isfinite(power)):
+                raise ValueError(f"scale powers of {prior.names[j]!r} must be {m} finite values")
+            self.scale_powers[row] = power
         check = getattr(emulator, "check_compatible", None)
         if check is not None and observable_ids is not None:
-            check(prior.names, observable_ids)
+            check(self.emulated_names, observable_ids)
         try:
             self._measurement_chol = np.linalg.cholesky(self.measurement_cov)
         except np.linalg.LinAlgError:
@@ -116,6 +149,42 @@ class Problem:
     @property
     def parameter_names(self) -> tuple[str, ...]:
         return self.prior.names
+
+    @property
+    def emulated_names(self) -> tuple[str, ...]:
+        return tuple(self.prior.names[j] for j in self.emulated_index)
+
+    @property
+    def scale_names(self) -> tuple[str, ...]:
+        return tuple(self.prior.names[j] for j in self.scale_index)
+
+    def scale_factors(self, theta) -> np.ndarray:
+        """Per-observable factors prod_k lambda_k ** p_kl, shape (n_point, n_observable)."""
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        if self.scale_index.size == 0:
+            return np.ones((theta.shape[0], self.data.shape[0]))
+        return np.exp(np.log(theta[:, self.scale_index]) @ self.scale_powers)
+
+    def predict(self, theta) -> Prediction:
+        """Model prediction at full parameter points: emulator output times the scale factors.
+
+        The covariance is the emulator covariance (zero with ``emulator_uncertainty=False``),
+        scaled by the same factors.
+        """
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        prediction = self.emulator.predict(theta[:, self.emulated_index])
+        cov = self.emulator_covariance(prediction)
+        if self.scale_index.size == 0:
+            return replace(prediction, cov=cov)
+        factors = self.scale_factors(theta)
+        return replace(
+            prediction,
+            mean=prediction.mean * factors,
+            cov=cov * factors[:, :, None] * factors[:, None, :],
+            semantics=prediction.semantics + " Multiplied per observable by the scale factors of the scale parameters.",
+            component_mean=None,
+            component_var=None,
+        )
 
     @property
     def measurement_chol(self) -> np.ndarray:
@@ -137,7 +206,7 @@ class Problem:
     def log_likelihood(self, theta) -> np.ndarray:
         """Log likelihood for each row of ``theta`` (no prior check)."""
         theta = np.atleast_2d(np.asarray(theta, dtype=float))
-        prediction = self.emulator.predict(theta)
+        prediction = self.predict(theta)
         if not self.emulator_uncertainty:
             return gaussian_loglike(self.data, prediction.mean, self.measurement_cov)
         total = self.measurement_cov + prediction.cov

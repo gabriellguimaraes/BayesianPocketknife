@@ -2,7 +2,8 @@
 
 For posterior draws theta_s:
 
-* ``emulator_mean``: mu(theta_s) — parameter uncertainty only;
+* ``emulator_mean``: mu(theta_s) — parameter uncertainty only (with scale
+  parameters, mu is the emulator mean times the scale factors);
 * ``latent``: f_s ~ N(mu(theta_s), C_emulator(theta_s)) — the (deterministic)
   simulator output, including emulator uncertainty;
 * ``replicate``: y_s ~ N(f_s, C_measurement) — a new measurement with the same
@@ -81,11 +82,10 @@ def posterior_predictive(
     out = {level: np.empty((n_draws, m)) for level in LEVELS}
     for start in range(0, n_draws, chunk):
         part = slice(start, min(start + chunk, n_draws))
-        prediction = problem.emulator.predict(thetas[part])
+        prediction = problem.predict(thetas[part])  # emulator times scale factors, if any
         mean = prediction.mean
         n = mean.shape[0]
-        emulator_cov = problem.emulator_covariance(prediction)
-        latent = mean + np.einsum("pij,pj->pi", _psd_sqrt(emulator_cov), rng.standard_normal((n, m)))
+        latent = mean + np.einsum("pij,pj->pi", _psd_sqrt(prediction.cov), rng.standard_normal((n, m)))
         replicate = latent + rng.standard_normal((n, m)) @ problem.measurement_chol.T
         out["emulator_mean"][part] = mean
         out["latent"][part] = latent

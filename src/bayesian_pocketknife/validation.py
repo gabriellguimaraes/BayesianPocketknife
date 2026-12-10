@@ -21,7 +21,7 @@ from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
 from .data import Dataset, TrainingData
-from .emulator import PCAGPEmulator, Prediction, check_pca_components
+from .emulator import PCAGPEmulator, Prediction, check_pca_components, output_scale_for
 from .errors import ConfigError, PocketknifeWarning
 
 #: Heuristic thresholds (recorded in outputs).
@@ -157,7 +157,7 @@ def validate_holdout(
     """Fit on a holdout training subset and evaluate predictions on the held-out points."""
     train_ids, test_ids = holdout_split(training.design_ids, fraction, split_seed)
     train, test = training.subset(train_ids), training.subset(test_ids)
-    emulator = PCAGPEmulator(settings, seed=fit_seed).fit(train)
+    emulator = PCAGPEmulator(settings, seed=fit_seed).fit(train, output_scale_for(settings, measurement_cov))
     prediction = emulator.predict(test.design)
     component_truth, residual_truth = emulator.transform_outputs(test.outputs)
     metrics, by_observable, by_point = _holdout_metrics(
@@ -214,14 +214,16 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
     # Retained components: GP calibration in score space.
     u, v = prediction.component_mean, prediction.component_var
     k = u.shape[1]
-    target_component_var = emulator.component_noise_variance(target_se) if noisy else np.zeros_like(v)
+    target_corr = test.output_corr  # the held-out points' own noise correlation (shared or per point)
+    target_component_var = emulator.component_noise_variance(target_se, target_corr) if noisy else np.zeros_like(v)
     component_z2 = (component_truth - u) ** 2 / (v + target_component_var)
     retained = _chi2_band(float(component_z2.sum()), n_test * k)
     retained["rms_z_by_component"] = np.sqrt(component_z2.mean(axis=0)).tolist()
 
     # Discarded components: held-out projection residual vs training-residual covariance.
     S = emulator.truncation_cov_standardized
-    target_residual_var = emulator.residual_noise_variance(target_se) if noisy else np.zeros_like(residual_truth)
+    target_residual_var = (emulator.residual_noise_variance(target_se, target_corr) if noisy
+                           else np.zeros_like(residual_truth))
     trace = float(np.trace(S))
     expected_energy = trace + float(target_residual_var.sum(axis=1).mean())
     energy = (residual_truth**2).sum(axis=1)
@@ -294,10 +296,15 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
         if noisy:
             L_inv = np.linalg.solve(L, np.eye(m))
             C_inv = L_inv.T @ L_inv
-            R = emulator.noise_correlation
-            # tr(C^-1 diag(se) R diag(se)) = se^T (C^-1 o R) se; R = identity for independent noise.
-            weight = np.diag(np.diag(C_inv)) if R is None else C_inv * R
-            from_noise = float(np.einsum("il,lq,iq->i", target_se, weight, target_se).mean() / m)
+            R = test.output_corr
+            # tr(C^-1 diag(se) R_i diag(se)) = se^T (C^-1 o R_i) se; R = identity for independent noise.
+            if R is None:
+                per_point = np.einsum("il,l,il->i", target_se, np.diag(C_inv), target_se)
+            elif R.ndim == 3:
+                per_point = np.einsum("il,lq,ilq,iq->i", target_se, C_inv, R, target_se)
+            else:
+                per_point = np.einsum("il,lq,iq->i", target_se, C_inv * R, target_se)
+            from_noise = float(per_point.mean() / m)
             metrics["error_vs_measurement"]["expected_from_target_noise"] = from_noise
             metrics["error_vs_measurement"]["note"] += (
                 "; the held-out targets are noisy, and expected_from_target_noise is the part of "
@@ -338,15 +345,17 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
 
 
 def _unit_by_prior(points: np.ndarray, dataset: Dataset) -> np.ndarray:
-    return (points - dataset.prior_lower) / (dataset.prior_upper - dataset.prior_lower)
+    """Emulated-parameter points scaled to the unit cube of their prior."""
+    lower, upper = dataset.design_prior_lower, dataset.design_prior_upper
+    return (points - lower) / (upper - lower)
 
 
 def design_coverage(dataset: Dataset, rng: np.random.Generator, n_samples: int = 20000) -> dict[str, Any]:
-    """Compare prior support with design coverage (prior-scaled unit cube)."""
+    """Compare prior support with design coverage (prior-scaled unit cube of the emulated parameters)."""
     design = _unit_by_prior(dataset.design, dataset)
     per_parameter = {}
     messages = []
-    for j, parameter in enumerate(dataset.parameters):
+    for j, parameter in enumerate(dataset.emulated_parameters):
         below = float(np.clip(design[:, j].min(), 0.0, 1.0))
         above = float(np.clip(1.0 - design[:, j].max(), 0.0, 1.0))
         per_parameter[parameter.name] = {
@@ -361,7 +370,7 @@ def design_coverage(dataset: Dataset, rng: np.random.Generator, n_samples: int =
             )
     tree = cKDTree(design)
     spacing = float(np.median(tree.query(design, k=2)[0][:, 1]))
-    samples = rng.uniform(size=(n_samples, dataset.n_parameter))
+    samples = rng.uniform(size=(n_samples, len(dataset.emulated_parameters)))
     distance = tree.query(samples)[0]
     far = float(np.mean(distance > THRESHOLDS["far_from_design_factor"] * spacing))
     if far > THRESHOLDS["far_from_design_fraction_max"]:
@@ -385,7 +394,12 @@ def design_coverage(dataset: Dataset, rng: np.random.Generator, n_samples: int =
 
 
 def posterior_coverage(samples: np.ndarray, dataset: Dataset, training_bounds) -> dict[str, Any]:
-    """Fraction of posterior samples outside the emulator's training bounds, and distance to design."""
+    """Fraction of posterior samples outside the emulator's training bounds, and distance to design.
+
+    ``samples`` hold all parameters; only the emulated ones are checked (scale parameters are not
+    emulator inputs).
+    """
+    samples = np.asarray(samples)[:, dataset.emulated_index]
     lower, upper = training_bounds
     outside = (samples < lower) | (samples > upper)
     design = _unit_by_prior(dataset.design, dataset)
@@ -395,7 +409,7 @@ def posterior_coverage(samples: np.ndarray, dataset: Dataset, training_bounds) -
     result = {
         "fraction_outside_training_bounds": float(outside.any(axis=1).mean()),
         "fraction_outside_by_parameter": dict(
-            zip(dataset.parameter_names, outside.mean(axis=0).astype(float).tolist())
+            zip(dataset.emulated_names, outside.mean(axis=0).astype(float).tolist())
         ),
         "distance_to_design_over_spacing_quantiles": {
             q: float(np.quantile(distance, float(q)) / spacing) for q in ("0.5", "0.95", "1.0")
