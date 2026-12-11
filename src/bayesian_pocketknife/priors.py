@@ -152,8 +152,15 @@ class Distribution:
 
     @property
     def search_spread(self) -> float:
-        """Search-coordinate length of one prior width (uniform) or sqrt(12) prior sds (normal)."""
-        return 1.0 if self.kind == "uniform" else float(np.sqrt(12.0))
+        """Search-coordinate length of one prior width (uniform) or of sqrt(12) sds of the truncated
+        underlying normal (normal, lognormal): sqrt(12) without truncation, about the truncated width
+        when the truncation is narrow, so the walker ball scales like the uniform case."""
+        if self.kind == "uniform":
+            return 1.0
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            sd = float(self._normal.std()) / self._scale
+        return float(np.sqrt(12.0) * sd) if np.isfinite(sd) and sd > 0 else float(np.sqrt(12.0))
 
     def unit_to_search(self, u) -> np.ndarray:
         """Search coordinates of the prior quantiles ``u`` (identity for uniform priors)."""

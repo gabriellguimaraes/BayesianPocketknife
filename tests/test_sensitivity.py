@@ -265,6 +265,28 @@ def test_leave_out_information_matches_direct_solves(dataset, fitted):
         np.testing.assert_allclose(without[u], direct(np.setdiff1d(everything, idx)), rtol=1e-6, atol=1e-9 * scale)
 
 
+def test_leave_out_of_a_dominant_observable_stays_accurate(dataset):
+    """One observable 1e8 times more precise (1e16 in information): the Schur subtraction would cancel."""
+    import dataclasses
+
+    from bayesian_pocketknife.sensitivity import _information_terms, _jacobian, constraint_units
+
+    cov = np.array(dataset.measurement_cov, copy=True)
+    cov[0, :] *= 1e-8
+    cov[:, 0] *= 1e-8
+    precise = dataclasses.replace(dataset, measurement_cov=cov)
+    emulator = _linear(precise)
+    points = np.random.default_rng(4).uniform([0, 0], [1, 2], size=(5, 2))
+    J = _jacobian(precise, emulator, points)
+    units = [u for u in constraint_units(precise, by_observable=True) if u[0] == "observable"][:1]
+    assert list(units[0][2]) == [0]
+    _, _, without = _information_terms(precise, emulator, points, J, False, units)
+    rest = np.arange(1, precise.n_observable)
+    Jr = J[:, rest, :]
+    direct = np.mean(np.swapaxes(Jr, 1, 2) @ np.linalg.solve(cov[np.ix_(rest, rest)], Jr), axis=0)
+    np.testing.assert_allclose(without[0], direct, rtol=1e-8)
+
+
 def test_sobol_indices_do_not_depend_on_the_output_units(dataset):
     """Observables in small units (1e-13) are not mistaken for constant outputs."""
     from bayesian_pocketknife.sensitivity import _analyze, _salib_problem, sobol_bounds

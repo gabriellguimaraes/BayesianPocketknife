@@ -195,6 +195,18 @@ def test_optimized_start_reaches_a_posterior_in_the_prior_tail(target):
     assert np.all(np.isfinite(problem.log_posterior(positions)))
 
 
+def test_start_ball_follows_a_narrow_truncation():
+    """normal(0, 10) cut to [0, 1] behaves like uniform [0, 1]: the ball is a small fraction of the width."""
+    narrow = Distribution("normal", {"mean": 0.0, "sd": 10.0}, 0.0, 1.0)
+    a, b = narrow.search_bounds
+    assert narrow.search_spread == pytest.approx(b - a, rel=0.01)
+    assert Distribution("normal", {"mean": 0.0, "sd": 1.0}).search_spread == pytest.approx(np.sqrt(12))
+    problem = Problem(Prior(["t"], [narrow]), Identity(), np.array([0.4]), np.array([[0.05**2]]))
+    positions, info = optimized_start(problem, 16, np.random.default_rng(0))
+    assert info["initial_scale_used"] == 0.02  # no halving needed
+    assert positions[:, 0].std() < 0.05  # 2% of the width, not most of it
+
+
 def test_optimized_start_works_with_an_unbounded_prior():
     prior = Prior(["t", "lam"], [Distribution.uniform(0, 2), LOGNORMAL])
 

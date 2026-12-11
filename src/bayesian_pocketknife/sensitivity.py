@@ -339,6 +339,9 @@ def _likelihood_covariances(dataset: Dataset, emulator, theta: np.ndarray, emula
 
 #: Points per chunk when forming the (points, m, m) likelihood covariances (bounds the memory).
 POINT_CHUNK = 16
+#: Below this ratio of the leave-out information to the full information (largest entries), the
+#: Schur-complement subtraction has lost too many digits and the direct solve is used instead.
+SCHUR_CANCELLATION = 1e-4
 
 
 def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.ndarray, emulator_uncertainty: bool,
@@ -347,7 +350,9 @@ def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.nda
 
     With A = C^-1 at a point, leaving out the observables g gives, by the Schur complement,
     J_r^T C_rr^-1 J_r = J^T A J - V_g^T A_gg^-1 V_g with V_g = (A J)_g, so each leave-out costs
-    O(|g|^3) instead of a new O(m^3) solve.  Points are processed in chunks of POINT_CHUNK.
+    O(|g|^3) instead of a new O(m^3) solve.  Where the subtraction cancels (the left-out observables
+    carry almost all the information) it falls back to the direct solve.  Points are processed in
+    chunks of POINT_CHUNK.
     """
     n, m, D = J.shape
     total = np.zeros((D, D))
@@ -365,7 +370,18 @@ def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.nda
             only[u] += (np.swapaxes(Js, 1, 2) @ np.linalg.solve(C[:, idx][:, :, idx], Js)).sum(axis=0)
             if idx.size < m:
                 V = AJ[:, idx, :]
-                without[u] += (full - np.swapaxes(V, 1, 2) @ np.linalg.solve(A[:, idx][:, :, idx], V)).sum(axis=0)
+                rest_info = full - np.swapaxes(V, 1, 2) @ np.linalg.solve(A[:, idx][:, :, idx], V)
+                rest_info = 0.5 * (rest_info + np.swapaxes(rest_info, 1, 2))
+                # When the left-out observables carry nearly all the information, the subtraction
+                # cancels: solve directly on the remaining observables at those points.
+                size = np.abs(full).max(axis=(1, 2))
+                lossy = np.abs(rest_info).max(axis=(1, 2)) < SCHUR_CANCELLATION * size
+                if lossy.any():
+                    rest = np.setdiff1d(np.arange(m), idx)
+                    Jr = Jc[lossy][:, rest, :]
+                    Cr = C[lossy][:, rest][:, :, rest]
+                    rest_info[lossy] = np.swapaxes(Jr, 1, 2) @ np.linalg.solve(Cr, Jr)
+                without[u] += rest_info.sum(axis=0)
     return total / n, [x / n for x in only], [x / n for x in without]
 
 
