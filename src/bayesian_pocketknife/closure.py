@@ -260,8 +260,9 @@ def prior_weights(dataset: Dataset, truths: np.ndarray) -> np.ndarray:
 
 
 def design_evenness(dataset: Dataset) -> dict[str, float]:
-    """KS p-value, per emulated parameter, that the design points inside the prior are spread evenly
-    between their smallest and largest value.
+    """KS p-value, per emulated parameter, that the design values inside the prior are spread evenly
+    between their smallest and largest value.  Distinct values are tested, so the repeated levels of
+    a grid or factorial design count once.
 
     The prior weights assume an evenly spread design (Latin hypercube or similar).  A design drawn
     from a non-uniform prior fails this test; then the weights would count the prior twice.
@@ -270,7 +271,7 @@ def design_evenness(dataset: Dataset) -> dict[str, float]:
     design = dataset.design[inside]
     out = {}
     for j, name in enumerate(dataset.emulated_names):
-        x = design[:, j]
+        x = np.unique(design[:, j])
         span = x.max() - x.min()
         out[name] = 1.0 if span <= 0 or len(x) < 3 else float(stats.kstest((x - x.min()) / span, "uniform").pvalue)
     return out

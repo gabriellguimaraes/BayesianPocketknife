@@ -24,10 +24,19 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
-from scipy import stats
+from scipy import special, stats
 
 #: Unit-cube margin for the prior transform of unbounded priors (F^-1(0) = -inf).
 UNIT_EPS = 1e-12
+
+
+def _log_gauss_mass(a: float, b: float) -> float:
+    """log(Phi(b) - Phi(a)) for a < b, accurate in both tails."""
+    if b <= 0:
+        return float(special.log_ndtr(b) + np.log1p(-np.exp(special.log_ndtr(a) - special.log_ndtr(b))))
+    if a >= 0:
+        return _log_gauss_mass(-b, -a)
+    return float(np.log1p(-special.ndtr(a) - special.ndtr(-b)))
 
 
 @dataclass(frozen=True)
@@ -128,6 +137,46 @@ class Distribution:
     def sample(self, rng: np.random.Generator, n: int) -> np.ndarray:
         return self.ppf(rng.uniform(size=n))
 
+    # -- coordinates for the optimized walker start ------------------------------
+    #
+    # Uniform: the position as a fraction of the prior width, in [0, 1].  Normal and lognormal:
+    # the standardized underlying normal, (theta - mean) / sd or (ln theta - ln median) / sigma,
+    # bounded by the truncation.  Unlike prior quantiles, these do not squeeze a posterior in the
+    # prior's tail into a sliver near 0 or 1.
+
+    @property
+    def search_bounds(self) -> tuple[float, float]:
+        if self.kind == "uniform":
+            return 0.0, 1.0
+        return float(self._normal.a), float(self._normal.b)
+
+    @property
+    def search_spread(self) -> float:
+        """Search-coordinate length of one prior width (uniform) or sqrt(12) prior sds (normal)."""
+        return 1.0 if self.kind == "uniform" else float(np.sqrt(12.0))
+
+    def unit_to_search(self, u) -> np.ndarray:
+        """Search coordinates of the prior quantiles ``u`` (identity for uniform priors)."""
+        u = np.asarray(u, dtype=float)
+        if self.kind == "uniform":
+            return u
+        return (self._normal.ppf(np.clip(u, UNIT_EPS, 1.0 - UNIT_EPS)) - self._loc) / self._scale
+
+    def from_search(self, x) -> np.ndarray:
+        x = np.asarray(x, dtype=float)
+        if self.kind == "uniform":
+            return np.clip(self.lower + x * (self.upper - self.lower), self.lower, self.upper)
+        with np.errstate(over="ignore"):
+            return np.clip(self._from_normal(self._loc + self._scale * x), self.lower, self.upper)
+
+    @property
+    def _loc(self) -> float:
+        return float(self.params["mean"]) if self.kind == "normal" else float(np.log(self.params["median"]))
+
+    @property
+    def _scale(self) -> float:
+        return float(self.params["sd"]) if self.kind == "normal" else float(self.params["sigma"])
+
     @property
     def positive(self) -> bool:
         """Whether every value of the support is > 0 (needed by scale parameters)."""
@@ -146,10 +195,18 @@ class Distribution:
                 mu, sigma = np.log(self.params["median"]), self.params["sigma"]
                 mean = np.exp(mu + sigma**2 / 2)
                 return float(mean), float(mean * np.sqrt(np.expm1(sigma**2)))
-            # E[x^k] = E[exp(k y)] under the truncated normal in y
-            mean = float(self._normal.expect(np.exp))
-            second = float(self._normal.expect(lambda y: np.exp(2 * y)))
-            return mean, float(np.sqrt(max(second - mean**2, 0.0)))
+            # E[x^k] = E[exp(k y)] for y ~ N(mu, sigma^2) truncated to standardized [a, b]:
+            # exp(k mu + k^2 sigma^2 / 2) [Phi(b - k sigma) - Phi(a - k sigma)] / [Phi(b) - Phi(a)]
+            mu, sigma = np.log(self.params["median"]), self.params["sigma"]
+            a, b = float(self._normal.a), float(self._normal.b)
+            log_mass = _log_gauss_mass(a, b)
+
+            def log_moment(k: int) -> float:
+                return k * mu + 0.5 * (k * sigma) ** 2 + _log_gauss_mass(a - k * sigma, b - k * sigma) - log_mass
+
+            mean = float(np.exp(log_moment(1)))
+            var = mean**2 * np.expm1(log_moment(2) - 2 * log_moment(1))
+            return mean, float(np.sqrt(max(var, 0.0)))
 
     @property
     def mean(self) -> float:
@@ -228,6 +285,21 @@ class Prior:
         """Map the unit cube to the parameters: theta_j = F_j^-1(u_j)."""
         unit = np.atleast_2d(np.asarray(unit, dtype=float))
         return np.column_stack([d.ppf(unit[:, j]) for j, d in enumerate(self.distributions)])
+
+    def search_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        bounds = np.array([d.search_bounds for d in self.distributions])
+        return bounds[:, 0], bounds[:, 1]
+
+    def search_spread(self) -> np.ndarray:
+        return np.array([d.search_spread for d in self.distributions])
+
+    def unit_to_search(self, unit) -> np.ndarray:
+        unit = np.atleast_2d(np.asarray(unit, dtype=float))
+        return np.column_stack([d.unit_to_search(unit[:, j]) for j, d in enumerate(self.distributions)])
+
+    def from_search(self, x) -> np.ndarray:
+        x = np.atleast_2d(np.asarray(x, dtype=float))
+        return np.column_stack([d.from_search(x[:, j]) for j, d in enumerate(self.distributions)])
 
     def to_unit(self, theta) -> np.ndarray:
         """Inverse of :meth:`prior_transform`: u_j = F_j(theta_j)."""

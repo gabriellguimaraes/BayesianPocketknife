@@ -49,7 +49,7 @@ INITIAL_SCALE_HALVINGS = 6
 #: Optimized initialization: a dip of more than this many nats along the straight segment between the
 #: best optimum and another optimum marks them as separate modes.
 MODE_SEPARATION_BARRIER = 3.0
-#: Central finite-difference step for the L-BFGS-B gradient, in prior-quantile units (prior widths).
+#: Central finite-difference step for the L-BFGS-B gradient, in search coordinates (see optimized_start).
 FINITE_DIFFERENCE_STEP = 1.0e-6
 #: Points per log-posterior call when scoring many candidates.
 EVALUATION_CHUNK = 256
@@ -161,9 +161,12 @@ def optimized_start(
 
     1. ``candidates`` prior draws are scored by the log posterior.
     2. The best ``starts`` of them are refined by bounded L-BFGS-B, with batched central
-       finite-difference gradients, in prior-quantile coordinates u_j = F_j(theta_j) (for a
-       uniform prior: the position as a fraction of the prior width).
-    3. Walkers are drawn from a Gaussian ball (sd ``initial_scale`` in those coordinates, halved when
+       finite-difference gradients, in search coordinates: for a uniform prior the position as a
+       fraction of the prior width; for normal and lognormal priors the standardized underlying
+       normal, (theta - mean) / sd or (ln theta - ln median) / sigma (so a posterior in the prior's
+       tail is not squeezed against a boundary).
+    3. Walkers are drawn from a Gaussian ball (sd ``initial_scale`` prior widths, or
+       ``initial_scale`` x sqrt(12) prior sds for normal and lognormal priors, halved when
        needed) around the best optimum and the optima connected to it (within ``window`` nats and
        with no log-posterior dip between them), and kept only within ``window`` nats of the best.
 
@@ -175,14 +178,18 @@ def optimized_start(
     settings = settings or OptimizedStart()
     prior, ndim = problem.prior, problem.ndim
     evaluations = 0
+    # Search coordinates per parameter (Prior.from_search): fraction of the prior width for uniform
+    # priors, the standardized underlying normal for normal and lognormal priors.
+    low, high = prior.search_bounds()
+    spread = prior.search_spread()
 
-    def log_post(unit: np.ndarray) -> np.ndarray:
+    def log_post(x: np.ndarray) -> np.ndarray:
         nonlocal evaluations
-        unit = np.atleast_2d(unit)
-        evaluations += len(unit)
-        return _evaluate(problem.log_posterior, prior.prior_transform(unit))
+        x = np.atleast_2d(x)
+        evaluations += len(x)
+        return _evaluate(problem.log_posterior, prior.from_search(x))
 
-    candidates = rng.uniform(size=(settings.candidates, ndim))
+    candidates = prior.unit_to_search(rng.uniform(size=(settings.candidates, ndim)))
     scores = log_post(candidates)
     finite = np.flatnonzero(np.isfinite(scores))
     if finite.size == 0:
@@ -192,7 +199,7 @@ def optimized_start(
     eye = np.eye(ndim) * FINITE_DIFFERENCE_STEP
 
     def objective(x: np.ndarray) -> tuple[float, np.ndarray]:
-        up, down = np.clip(x + eye, 0.0, 1.0), np.clip(x - eye, 0.0, 1.0)
+        up, down = np.clip(x + eye, low, high), np.clip(x - eye, low, high)
         values = log_post(np.vstack([x[None, :], up, down]))
         if not np.isfinite(values[0]):
             return 1.0e300, np.zeros(ndim)
@@ -203,8 +210,9 @@ def optimized_start(
 
     optima = []
     for index in best_candidates:
-        result = minimize(objective, candidates[index], jac=True, method="L-BFGS-B", bounds=[(0.0, 1.0)] * ndim)
-        optima.append({"unit": np.clip(result.x, 0.0, 1.0), "log_posterior": -float(result.fun),
+        bounds = [(a if np.isfinite(a) else None, b if np.isfinite(b) else None) for a, b in zip(low, high)]
+        result = minimize(objective, candidates[index], jac=True, method="L-BFGS-B", bounds=bounds)
+        optima.append({"x": np.clip(result.x, low, high), "log_posterior": -float(result.fun),
                        "converged": bool(result.success), "iterations": int(result.nit)})
     optima.sort(key=lambda o: -o["log_posterior"])
     best = optima[0]
@@ -220,17 +228,17 @@ def optimized_start(
         if optimum is best:
             optimum["separated_from_best"] = False
         elif optimum["within_window"]:
-            segment = log_post(best["unit"] + along * (optimum["unit"] - best["unit"]))
+            segment = log_post(best["x"] + along * (optimum["x"] - best["x"]))
             dip = min(level, optimum["log_posterior"]) - float(np.min(segment))
             optimum["separated_from_best"] = bool(dip > MODE_SEPARATION_BARRIER)
-    centers = np.array([o["unit"] for o in optima if o["separated_from_best"] is False])
+    centers = np.array([o["x"] for o in optima if o["separated_from_best"] is False])
 
     n_trial = 40 * nwalkers
     positions = None
     for halving in range(INITIAL_SCALE_HALVINGS + 1):
         scale = settings.initial_scale / 2**halving
-        trial = centers[rng.integers(len(centers), size=n_trial)] + rng.normal(0.0, scale, size=(n_trial, ndim))
-        trial = trial[np.all((trial > 0.0) & (trial < 1.0), axis=1)]
+        trial = centers[rng.integers(len(centers), size=n_trial)] + rng.normal(0.0, scale, size=(n_trial, ndim)) * spread
+        trial = trial[np.all((trial > low) & (trial < high), axis=1)]
         if len(trial) == 0:
             continue
         keep = trial[log_post(trial) >= level - settings.window]
@@ -241,6 +249,7 @@ def optimized_start(
         raise PocketknifeError(
             f"optimized initialization: could not place {nwalkers} walkers within {settings.window:g} nats of the "
             f"best log posterior, even with an initial ball of {scale:.3g} x the prior width"
+            " (sqrt(12) prior sds for normal and lognormal priors)"
         )
 
     names = list(problem.parameter_names)
@@ -254,7 +263,7 @@ def optimized_start(
             {"log_posterior": o["log_posterior"], "relative_to_best": o["relative_to_best"],
              "within_window": o["within_window"], "separated_from_best": o["separated_from_best"],
              "converged": o["converged"], "iterations": o["iterations"],
-             "position": dict(zip(names, prior.prior_transform(o["unit"])[0].tolist()))}
+             "position": dict(zip(names, prior.from_search(o["x"])[0].tolist()))}
             for o in optima
         ],
         "centers": int(len(centers)),
@@ -265,7 +274,7 @@ def optimized_start(
         "mode_separation_barrier": MODE_SEPARATION_BARRIER,
         "truth_used": False,
     }
-    return prior.prior_transform(positions), info
+    return prior.from_search(positions), info
 
 
 def stranded_walker_limit(ndim: int) -> float:

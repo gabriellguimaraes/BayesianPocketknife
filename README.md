@@ -211,7 +211,7 @@ inference:
     #   starts: 16            #   best candidates refined by L-BFGS-B
     #   window: 20.0          #   nats below the best optimum
     #   initial_scale: 0.02   #   initial ball sd, as a fraction of each prior width
-    #                         #   (in prior-quantile units for non-uniform priors)
+    #                         #   (normal, lognormal: x sqrt(12) prior sds)
     on_diagnostic_flags: warn # or: fail
     moves:                    # proposal mixture (see "Proposal moves"); default: stretch only
       - {type: stretch, weight: 1.0}   # types: stretch, de
@@ -229,7 +229,8 @@ sensitivity:                  # optional
   bootstrap: 200
   emulator_draws: 0           # e.g. 20: emulator-uncertainty bands for the indices
   draw_samples: 256           # Sobol base sample size per emulator draw (power of 2)
-  constraints: fast           # fast | exact | both
+  constraints: fast           # fast | exact | both (exact needs a posterior: prior-based
+                              # `bpk sensitivity config.yaml` then computes fast only)
   constraint_points: 200
   by_observable: true         # linearized constraints per observable too, not only per group
 ```

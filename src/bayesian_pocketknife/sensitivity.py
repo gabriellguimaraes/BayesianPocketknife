@@ -143,8 +143,9 @@ def _analyze(problem, Y: np.ndarray, second_order: bool, resamples: int, seed: i
         out["S2"] = np.zeros((n_out, D, D))
         out["S2_conf"] = np.zeros((n_out, D, D))
     for i in range(n_out):
-        if np.ptp(Y[:, i]) <= 1e-12 * max(1.0, float(np.abs(Y[:, i]).max())):
-            continue  # constant output: no variance to apportion
+        size = float(np.abs(Y[:, i]).max())
+        if size == 0 or np.ptp(Y[:, i]) <= 1e-12 * size:
+            continue  # constant output (relative to its own size): no variance to apportion
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             r = sobol.analyze(problem, Y[:, i], calc_second_order=second_order, num_resamples=resamples,
@@ -336,11 +337,36 @@ def _likelihood_covariances(dataset: Dataset, emulator, theta: np.ndarray, emula
     return C + prediction.cov * factors[:, :, None] * factors[:, None, :]
 
 
-def _information(J: np.ndarray, C: np.ndarray, subset: np.ndarray) -> np.ndarray:
-    """Mean over points of J_S^T C_SS^-1 J_S."""
-    Js = J[:, subset, :]
-    Cs = C[:, subset][:, :, subset]
-    return np.mean(np.swapaxes(Js, 1, 2) @ np.linalg.solve(Cs, Js), axis=0)
+#: Points per chunk when forming the (points, m, m) likelihood covariances (bounds the memory).
+POINT_CHUNK = 16
+
+
+def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.ndarray, emulator_uncertainty: bool,
+                       units: list[tuple[str, str, np.ndarray]]) -> tuple[np.ndarray, list, list]:
+    """Mean information (over points) of all observables, of each unit alone and without each unit.
+
+    With A = C^-1 at a point, leaving out the observables g gives, by the Schur complement,
+    J_r^T C_rr^-1 J_r = J^T A J - V_g^T A_gg^-1 V_g with V_g = (A J)_g, so each leave-out costs
+    O(|g|^3) instead of a new O(m^3) solve.  Points are processed in chunks of POINT_CHUNK.
+    """
+    n, m, D = J.shape
+    total = np.zeros((D, D))
+    only = [np.zeros((D, D)) for _ in units]
+    without = [np.zeros((D, D)) for _ in units]
+    for start in range(0, n, POINT_CHUNK):
+        Jc = J[start:start + POINT_CHUNK]
+        C = _likelihood_covariances(dataset, emulator, points[start:start + POINT_CHUNK], emulator_uncertainty)
+        A = np.linalg.inv(C)
+        AJ = A @ Jc  # (k, m, D)
+        full = np.swapaxes(Jc, 1, 2) @ AJ  # (k, D, D)
+        total += full.sum(axis=0)
+        for u, (_, _, idx) in enumerate(units):
+            Js = Jc[:, idx, :]
+            only[u] += (np.swapaxes(Js, 1, 2) @ np.linalg.solve(C[:, idx][:, :, idx], Js)).sum(axis=0)
+            if idx.size < m:
+                V = AJ[:, idx, :]
+                without[u] += (full - np.swapaxes(V, 1, 2) @ np.linalg.solve(A[:, idx][:, :, idx], V)).sum(axis=0)
+    return total / n, [x / n for x in only], [x / n for x in without]
 
 
 def _gaussian_sd(information: np.ndarray, prior_sd: np.ndarray) -> np.ndarray:
@@ -375,11 +401,11 @@ def linearized_constraints(dataset: Dataset, emulator, points: np.ndarray, emula
     """Approximate posterior sd of each parameter with each observable set alone, and without it."""
     if J is None:
         J = _jacobian(dataset, emulator, points)
-    C = _likelihood_covariances(dataset, emulator, points, emulator_uncertainty)
+    units = constraint_units(dataset, by_observable)
+    total, only, without = _information_terms(dataset, emulator, points, J, emulator_uncertainty, units)
     prior_sd = _prior_sd(dataset)
     m = dataset.n_observable
-    everything = np.arange(m)
-    sd_all = _gaussian_sd(_information(J, C, everything), prior_sd)
+    sd_all = _gaussian_sd(total, prior_sd)
     rows = []
 
     def add(kind, name, subset_kind, sd):
@@ -389,11 +415,9 @@ def linearized_constraints(dataset: Dataset, emulator, points: np.ndarray, emula
                          "sd_over_sd_all": sd[j] / sd_all[j]})
 
     add("all", ALL, "all", sd_all)
-    for kind, name, idx in constraint_units(dataset, by_observable):
-        add(kind, name, "only", _gaussian_sd(_information(J, C, idx), prior_sd))
-        rest = np.setdiff1d(everything, idx)
-        sd_without = prior_sd.copy() if rest.size == 0 else _gaussian_sd(_information(J, C, rest), prior_sd)
-        add(kind, name, "without", sd_without)
+    for u, (kind, name, idx) in enumerate(units):
+        add(kind, name, "only", _gaussian_sd(only[u], prior_sd))
+        add(kind, name, "without", prior_sd.copy() if idx.size == m else _gaussian_sd(without[u], prior_sd))
     return pd.DataFrame(rows)
 
 
@@ -504,12 +528,18 @@ def analyse(
     """Sobol indices and constraints.  With posterior ``samples`` the constraints are evaluated at
     posterior draws; without, at prior draws inside the training bounds (no data used)."""
     settings = config.sensitivity
+    requested = exact
     if exact is None:
         exact = settings.constraints in ("exact", "both")
-    fast = exact is False or settings.constraints in ("fast", "both")
     if exact and samples is None:
-        raise ConfigError("exact constraints rerun the inference and need a posterior: use them in `bpk run` or "
-                          "with `bpk sensitivity --run <run directory>`")
+        if requested:
+            raise ConfigError("exact constraints rerun the inference and need a posterior: use them in `bpk run` "
+                              "or with `bpk sensitivity --run <run directory>`")
+        warnings.warn(f"sensitivity.constraints is {settings.constraints!r}, but exact constraints need a posterior; "
+                      "this prior-based analysis computes the linearized constraints only", PocketknifeWarning,
+                      stacklevel=2)
+        exact = False
+    fast = exact is False or settings.constraints in ("fast", "both")
     seeds = np.random.SeedSequence(seed).generate_state(3)
     logger.info("sensitivity: Sobol indices (%d base samples)", settings.samples)
     sobol = sobol_analysis(dataset, emulator, settings, int(seeds[0]))
@@ -849,8 +879,8 @@ def summary_lines(result: SensitivityResult, figure_dir: str = "figures") -> lis
             row.update({r.parameter: f"{getattr(r, column):.2f}" for r in part.itertuples()})
             rows.append(row)
         lines += [markdown_table(pd.DataFrame(rows)[["group", "measure"] + params]), ""]
-    if "mcmc" in set(c["method"]) and method == "linearized":
-        exact = c[(c["method"] == "mcmc") & (c["subset"] == "without")]
+    exact = c[(c["method"] == "mcmc") & (c["subset"] == "without")]
+    if len(exact) and method == "linearized":
         rows = []
         for group, part in exact.groupby("unit", sort=False):
             row = {"group": group}

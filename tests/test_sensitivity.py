@@ -228,6 +228,70 @@ def test_exact_constraints_need_a_posterior(dataset, fitted):
 
     with pytest.raises(ConfigError, match="need a posterior"):
         analyse(config, dataset, emulator, seed=1, samples=None, exact=True)
+    # exact constraints asked for by the configuration (for `bpk run`): a prior analysis falls back
+    both = config.model_copy(update={"sensitivity": config.sensitivity.model_copy(
+        update={"constraints": "both", "samples": 256, "bootstrap": 20, "constraint_points": 20})})
+    with pytest.warns(Warning, match="linearized constraints only"):
+        result = analyse(both, dataset, emulator, seed=1, samples=None)
+    assert set(result.constraints["method"]) == {"linearized"}
+
+
+def test_leave_out_information_matches_direct_solves(dataset, fitted):
+    """Schur-complement leave-outs (chunked over points) equal solving each remaining subset."""
+    from bayesian_pocketknife.sensitivity import (
+        POINT_CHUNK,
+        _information_terms,
+        _jacobian,
+        _likelihood_covariances,
+        constraint_units,
+    )
+
+    _, emulator = fitted
+    points = np.random.default_rng(3).uniform([0, 0], [1, 2], size=(2 * POINT_CHUNK + 3, 2))
+    J = _jacobian(dataset, emulator, points)
+    units = constraint_units(dataset, by_observable=True)
+    total, only, without = _information_terms(dataset, emulator, points, J, True, units)
+    C = _likelihood_covariances(dataset, emulator, points, True)
+
+    def direct(subset):
+        Js = J[:, subset, :]
+        return np.mean(np.swapaxes(Js, 1, 2) @ np.linalg.solve(C[:, subset][:, :, subset], Js), axis=0)
+
+    everything = np.arange(dataset.n_observable)
+    np.testing.assert_allclose(total, direct(everything), rtol=1e-8)
+    for u, (_, _, idx) in enumerate(units):
+        scale = np.abs(total).max()
+        np.testing.assert_allclose(only[u], direct(idx), rtol=1e-8, atol=1e-10 * scale)
+        np.testing.assert_allclose(without[u], direct(np.setdiff1d(everything, idx)), rtol=1e-6, atol=1e-9 * scale)
+
+
+def test_sobol_indices_do_not_depend_on_the_output_units(dataset):
+    """Observables in small units (1e-13) are not mistaken for constant outputs."""
+    from bayesian_pocketknife.sensitivity import _analyze, _salib_problem, sobol_bounds
+    from SALib.sample import sobol as sobol_sample
+
+    problem = _salib_problem(sobol_bounds(dataset, _linear(dataset)))
+    X = sobol_sample.sample(problem, 1024, calc_second_order=False, seed=1)
+    Y = (X[:, 0] + 0.5 * X[:, 1])[:, None]
+    unit = _analyze(problem, Y, False, 10, 1)["ST"]
+    tiny = _analyze(problem, Y * 1e-13, False, 10, 1)["ST"]
+    assert unit[0, 0] > 0.5
+    np.testing.assert_allclose(tiny, unit, rtol=1e-6)
+    assert np.all(_analyze(problem, np.full_like(Y, 3.0), False, 10, 1)["ST"] == 0)  # truly constant
+
+
+def test_summary_without_exact_leave_outs(dataset, fitted):
+    """Exact constraints with a single group produce only the 'all' rows: the summary must not fail."""
+    from bayesian_pocketknife.sensitivity import SensitivityResult, summary_lines
+
+    config, emulator = fitted
+    small = config.model_copy(update={"sensitivity": config.sensitivity.model_copy(
+        update={"samples": 256, "bootstrap": 20, "constraint_points": 20})})
+    result = analyse(small, dataset, emulator, seed=1, samples=None)
+    mcmc_all = result.constraints[result.constraints["kind"] == "all"].assign(method="mcmc")
+    result = SensitivityResult(mode=result.mode, sobol=result.sobol, info=result.info,
+                               constraints=pd.concat([result.constraints, mcmc_all], ignore_index=True))
+    assert "Exact (MCMC) check" not in "\n".join(summary_lines(result))
 
 
 # ----------------------------------------------------------------------------- command line

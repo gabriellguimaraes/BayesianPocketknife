@@ -462,7 +462,7 @@ def _describe_initialization(info: dict[str, Any]) -> str:
     text = (
         f"walkers started near the best posterior optimum (log posterior {_fmt(info['best_log_posterior'], 6)}), "
         f"found by L-BFGS-B from the best {len(info['optima'])} of {settings['candidates']} prior draws; initial "
-        f"ball sd {info['initial_scale_used']:.3g} (prior-quantile units: fractions of the prior width for uniform "
+        f"ball sd {info['initial_scale_used']:.3g} x the prior width (x sqrt(12) prior sds for normal and lognormal "
         f"priors) around {info['centers']} connected optimum/optima, "
         f"every walker within {settings['window']:g} nats of the best."
     )

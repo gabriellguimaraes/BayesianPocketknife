@@ -20,21 +20,28 @@ from bayesian_pocketknife.priors import Distribution, Prior, UniformPrior
 
 from .conftest import edit_yaml
 
+LOGNORMAL_NARROW = Distribution("lognormal", {"median": 1.0, "sigma": 0.05}, 0.0, np.inf)
 TRUNCATED_NORMAL = Distribution("normal", {"mean": 0.3, "sd": 0.2}, 0.0, 1.0)
 LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.1}, 0.0, np.inf)
 TRUNCATED_LOGNORMAL = Distribution("lognormal", {"median": 0.8, "sigma": 0.5}, 0.5, 2.0)
 
 
+LOWER_CUT_LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.5}, 0.8, np.inf)
 FAR_TAIL_NORMAL = Distribution("normal", {"mean": 0.0, "sd": 1.0}, 8.0, 10.0)
 FAR_TAIL_LOGNORMAL = Distribution("lognormal", {"median": 1.0, "sigma": 0.1}, 3.0, 4.0)  # ln 3 = 11 sigma
 
 
 @pytest.mark.parametrize("dist", [TRUNCATED_NORMAL, LOGNORMAL, TRUNCATED_LOGNORMAL, FAR_TAIL_NORMAL, FAR_TAIL_LOGNORMAL,
+                                  LOWER_CUT_LOGNORMAL, Distribution("lognormal", {"median": 1.0, "sigma": 0.05}, 0.8, np.inf),
                                   Distribution("normal", {"mean": -1.0, "sd": 2.0}), Distribution.uniform(-1, 3)])
 def test_distributions_are_normalized_and_invertible(dist):
-    lo = dist.lower if np.isfinite(dist.lower) else dist.mean - 12 * dist.sd
-    hi = dist.upper if np.isfinite(dist.upper) else dist.mean + 12 * dist.sd
-    assert integrate.quad(lambda x: np.exp(dist.logpdf(x)), lo, hi, points=[dist.mean])[0] == pytest.approx(1, abs=1e-6)
+    lo, hi = dist.lower, dist.upper
+    density = lambda x: np.exp(dist.logpdf(x))  # noqa: E731
+    if np.isfinite(lo) and np.isfinite(hi):
+        mass = integrate.quad(density, lo, hi, points=[dist.mean])[0]
+    else:  # split at the mean, so quad sees the peak on a finite piece
+        mass = integrate.quad(density, lo, dist.mean)[0] + integrate.quad(density, dist.mean, hi)[0]
+    assert mass == pytest.approx(1, abs=1e-6)
     u = np.linspace(0.01, 0.99, 21)
     x = dist.ppf(u)
     assert np.all((x >= dist.lower) & (x <= dist.upper)) and np.all(np.diff(x) > 0)
@@ -124,6 +131,13 @@ def test_parameters_yaml_accepts_normal_and_lognormal(example_dir):
         UniformPrior.from_parameters(data.parameters)
 
 
+def test_a_lognormal_scale_prior_with_only_a_minimum_loads(example_dir):
+    _non_uniform(example_dir)
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][2]["prior"].update(minimum=0.8))
+    norm = load_dataset(load_config(example_dir / "config.yaml")).parameters[2]
+    assert (norm.lower, norm.upper) == (0.8, np.inf) and norm.prior.sd > 0
+
+
 def test_a_normal_scale_prior_must_be_positive(example_dir):
     _non_uniform(example_dir)
     edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][2].update(
@@ -162,6 +176,23 @@ def test_gaussian_prior_and_likelihood_give_the_conjugate_posterior():
         assert result.diagnostics["flags"] == []
     table = result.samples_table()
     np.testing.assert_allclose(table["log_likelihood"], problem.log_likelihood(table[["t"]].to_numpy()), rtol=1e-10)
+
+
+@pytest.mark.parametrize("target", [1.15, 1.3, 1.6])
+def test_optimized_start_reaches_a_posterior_in_the_prior_tail(target):
+    """Data pull a lognormal(1, 0.05) normalization 3-12 prior sds out: the start must still work."""
+    prior = Prior(["t", "lam"], [Distribution.uniform(0, 2), LOGNORMAL_NARROW])
+
+    class Scaled:
+        def predict(self, points):
+            t = np.atleast_2d(points)
+            return Prediction(mean=t[:, :1].repeat(2, axis=1), cov=np.zeros((len(t), 2, 2)), observable_ids=("a", "b"))
+
+    problem = Problem(prior, Scaled(), np.array([1.0, target]), np.eye(2) * 0.005**2,
+                      scale_powers={"lam": np.array([0.0, 1.0])})
+    positions, info = optimized_start(problem, 8, np.random.default_rng(0))
+    assert info["optima"][0]["position"]["lam"] == pytest.approx(target, rel=0.02)
+    assert np.all(np.isfinite(problem.log_posterior(positions)))
 
 
 def test_optimized_start_works_with_an_unbounded_prior():
@@ -282,6 +313,17 @@ def test_a_design_drawn_from_the_prior_is_flagged(example_dir):
     assert any("not spread evenly" in f and "theta_1" in f for f in flags)
     unweighted = calibration_summary(mocks.drop(columns="prior_weight"), ("a",), p_values)
     assert not any("not spread evenly" in f for f in unweighted["flags"])  # uniform priors: no assumption
+
+
+def test_grid_designs_count_as_even(example_dir):
+    """Repeated levels of a grid are tested once (a continuous KS test would reject the ties)."""
+    import dataclasses
+
+    data = load_dataset(load_config(_non_uniform(example_dir, scale=False)))
+    levels = np.linspace(0.05, 0.95, 8)
+    grid = np.array([(a, 2 * b) for a in levels for b in levels])
+    gridded = dataclasses.replace(data, design=grid, design_ids=tuple(f"g{i}" for i in range(len(grid))))
+    assert min(design_evenness(gridded).values()) > 0.5
 
 
 def test_weighted_ks_corrects_a_non_uniform_sample():
