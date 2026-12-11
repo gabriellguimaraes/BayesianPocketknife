@@ -1,4 +1,5 @@
-"""Minimal command-line interface: ``bpk validate``, ``bpk run``, ``bpk closure`` and ``bpk sensitivity``."""
+"""Minimal command-line interface: ``bpk validate``, ``bpk run``, ``bpk resume``, ``bpk closure`` and
+``bpk sensitivity``."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ import logging
 import sys
 
 from . import __version__
-from .errors import CalibrationCheckError, PocketknifeError, SamplerCheckError
+from .errors import CalibrationCheckError, PocketknifeError, RunInterrupted, SamplerCheckError
 
 
 def _print_check(result) -> None:
@@ -41,6 +42,10 @@ def _print_check(result) -> None:
     print("inputs and configuration are valid")
 
 
+EXIT_STATUS = ("Exit status: 0 completed, 2 invalid configuration or inputs, 3 sampler checks failed (with "
+               "inference.settings.on_diagnostic_flags: fail), 4 interrupted (resumable with `bpk resume`).")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="bpk", description="BayesianPocketknife: emulator-based Bayesian inference")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -50,12 +55,27 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser(
         "run",
         help="run the full analysis into a new run directory",
-        description="Exit status: 0 completed, 2 invalid configuration or inputs, "
-        "3 sampler checks failed (with inference.settings.on_diagnostic_flags: fail).",
+        description="Ctrl-C or SIGTERM stops the run (during sampling, after the current step) and marks it "
+        "interrupted; `bpk resume` continues it. " + EXIT_STATUS,
     )
     run.add_argument("config", help="path to config.yaml")
     run.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
     run.add_argument("--progress", action="store_true", help="show the emcee progress bar (needs tqdm)")
+    resume = commands.add_parser(
+        "resume",
+        help="finish an interrupted run, or extend a run's chain into a new run directory",
+        description="Without options: finish an interrupted or failed run in its own directory, from its saved "
+        "emulators and chain (the outputs equal those of an uninterrupted run). With --nsteps/--discard: copy "
+        "the run (completed or not) into a new run directory with these values and continue its chain. "
+        + EXIT_STATUS,
+    )
+    resume.add_argument("run_dir", help="a `bpk run` directory (only one you trust: its emulators are loaded with "
+                                        "joblib, i.e. pickle, which can run code)")
+    resume.add_argument("--nsteps", type=int, help="new total number of steps (writes a new run directory)")
+    resume.add_argument("--discard", type=int, help="new burn-in (writes a new run directory)")
+    resume.add_argument("--output-root", help="with --nsteps/--discard: put the new run in "
+                                              "<output root>/<run name>/ instead of next to the source run")
+    resume.add_argument("--progress", action="store_true", help="show the emcee progress bar (needs tqdm)")
     closure = commands.add_parser(
         "closure",
         help="closure study: analyse held-out design points as mock data and check calibration",
@@ -104,12 +124,22 @@ def main(argv: list[str] | None = None) -> int:
             from .runner import check_inputs
 
             _print_check(check_inputs(args.config))
+        elif args.command == "resume":
+            from .runner import resume_run
+
+            record = resume_run(args.run_dir, nsteps=args.nsteps, discard=args.discard, progress=args.progress,
+                                output_root=args.output_root)
+            print(f"run completed: {record.run_dir}")
+            print(f"summary: {record.run_dir / 'summary.md'}")
         else:
             from .runner import run_analysis
 
             record = run_analysis(args.config, output_root=args.output_root, progress=args.progress)
             print(f"run completed: {record.run_dir}")
             print(f"summary: {record.run_dir / 'summary.md'}")
+    except RunInterrupted as error:
+        print(f"interrupted: {error}", file=sys.stderr)
+        return 4
     except SamplerCheckError as error:
         print(f"sampler checks failed: {error}", file=sys.stderr)
         return 3

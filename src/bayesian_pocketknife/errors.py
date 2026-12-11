@@ -27,3 +27,11 @@ class SamplerCheckError(PocketknifeError):
 
 class CalibrationCheckError(PocketknifeError):
     """A closure study found miscalibrated posteriors and ``closure.on_diagnostic_flags`` is ``fail``."""
+
+
+class RunInterrupted(KeyboardInterrupt):
+    """A run stopped on SIGINT (Ctrl-C) or SIGTERM; ``bpk resume <run directory>`` continues it.
+
+    It derives from KeyboardInterrupt, not Exception, so that best-effort ``except Exception``
+    handlers never swallow an interruption.
+    """

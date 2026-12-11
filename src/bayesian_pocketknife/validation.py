@@ -145,6 +145,8 @@ class ValidationResult:
         self.predictions_table().to_csv(directory / "predictions.csv", index=False)
         np.savez(
             directory / "predictions.npz",
+            train_ids=np.array(self.train_ids, dtype=str),
+            noisy=np.array(self.test.output_se is not None),
             design_ids=np.array(self.test.design_ids),
             observable_ids=np.array(self.test.observable_ids),
             parameter_names=np.array(self.test.parameter_names),
@@ -162,6 +164,48 @@ class ValidationResult:
         (directory / "metrics.json").write_text(json.dumps(self.metrics, indent=2) + "\n")
         if self.cross_validation is not None:
             self.cross_validation.to_csv(directory / "cross_validation.csv", index=False)
+
+    @classmethod
+    def load(cls, directory: str | Path, emulator: PCAGPEmulator) -> ValidationResult:
+        """Read a result written by :meth:`save`; ``emulator`` is the holdout emulator, loaded separately.
+
+        The noise correlations of the held-out points are not stored (they are only used while
+        validating), so the loaded ``test.output_corr`` is None.
+        """
+        directory = Path(directory)
+        with np.load(directory / "predictions.npz") as saved:
+            arrays = {key: saved[key] for key in saved.files}
+
+        def ids(key: str) -> tuple[str, ...]:
+            return tuple(str(v) for v in arrays[key])
+
+        test = TrainingData(
+            design_ids=ids("design_ids"),
+            parameter_names=ids("parameter_names"),
+            observable_ids=ids("observable_ids"),
+            design=arrays["design"],
+            outputs=arrays["simulated"],
+            output_se=arrays["simulated_se"] if bool(arrays["noisy"]) else None,
+        )
+        prediction = Prediction(mean=arrays["mean"], cov=arrays["cov"], observable_ids=test.observable_ids,
+                                component_mean=arrays["component_mean"], component_var=arrays["component_var"])
+
+        def table(name: str) -> pd.DataFrame:
+            return pd.read_csv(directory / name, dtype={"design_id": str, "observable_id": str},
+                               float_precision="round_trip")
+
+        cross_validation = directory / "cross_validation.csv"
+        return cls(
+            emulator=emulator,
+            train_ids=ids("train_ids"),
+            test=test,
+            prediction=prediction,
+            metrics=json.loads((directory / "metrics.json").read_text()),
+            by_observable=table("metrics_by_observable.csv"),
+            by_point=table("metrics_by_point.csv"),
+            component_truth=arrays["component_simulated"],
+            cross_validation=table("cross_validation.csv") if cross_validation.is_file() else None,
+        )
 
 
 def validate_holdout(

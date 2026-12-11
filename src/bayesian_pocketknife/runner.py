@@ -4,6 +4,10 @@ Each run gets a new directory ``<output_root>/<run.name>/<UTC timestamp>``; a
 completed run is never overwritten.  Inputs are copied into the run, and
 ``config/resolved.yaml`` points at those copies, so ``bpk run
 <run>/config/resolved.yaml`` repeats the analysis from the archived inputs.
+
+A run stopped by Ctrl-C or SIGTERM is marked ``interrupted``; :func:`resume_run` finishes it in
+place from its saved emulators and chain, with the same result as an uninterrupted run, or
+extends a run's chain into a new run directory.
 """
 
 from __future__ import annotations
@@ -11,14 +15,19 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import platform
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import warnings
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib import metadata
@@ -28,12 +37,20 @@ from typing import Any
 import numpy as np
 
 from . import __version__
-from ._yaml import dump_yaml
+from ._yaml import dump_yaml, load_yaml
 from .config import Config, load_config
 from .data import Dataset, load_dataset
 from .emulator import PCAGPEmulator, output_scale_for
-from .errors import ConfigError, PocketknifeWarning, SamplerCheckError
-from .inference import EmceeResult, OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
+from .errors import ConfigError, PocketknifeWarning, RunInterrupted, SamplerCheckError
+from .inference import (
+    EmceeResult,
+    OptimizedStart,
+    check_continuation,
+    minimum_walkers,
+    read_chain_file,
+    run_emcee,
+    truth_credible_level,
+)
 from .likelihood import Problem
 from .priors import Prior
 from .predictive import PosteriorPredictive, posterior_predictive
@@ -62,6 +79,12 @@ SEED_STREAMS = {
     "cross_validation": 7,
     "sensitivity": 8,
 }
+#: Version of the run-directory layout; resume_run accepts only runs written in this layout.
+RUN_FORMAT = 2
+#: Advisory lock file held by the process working in a run directory.
+LOCK_FILE = ".bpk.lock"
+#: Stages before inference (their outputs are reused when a run is resumed or extended).
+_PREPARATION_STAGES = ("inputs", "archive", "coverage", "validation", "emulator")
 PACKAGES = ["numpy", "scipy", "pandas", "scikit-learn", "emcee", "h5py", "PyYAML", "pydantic",
             "matplotlib", "corner", "joblib", "SALib"]
 _IGNORED_WARNINGS = (DeprecationWarning, PendingDeprecationWarning)
@@ -199,6 +222,11 @@ class RunRecord:
     figures: list[str] = field(default_factory=list)
     failed_stage: str | None = None
     error: str | None = None
+    error_type: str | None = None
+    #: One entry per `bpk resume` of this run directory.
+    resumed: list[dict[str, Any]] = field(default_factory=list)
+    #: Set when this run extends the chain of another run (`bpk resume --nsteps/--discard`).
+    extended_from: dict[str, Any] | None = None
 
     def add_warnings(self, stage: str, caught) -> None:
         seen = {(w["stage"], w["message"]) for w in self.warnings}
@@ -217,8 +245,12 @@ class RunRecord:
             "finished": self.finished,
             "failed_stage": self.failed_stage,
             "error": self.error,
+            "error_type": self.error_type,
             "timings_seconds": self.timings,
             "n_warnings": len(self.warnings),
+            "warnings": self.warnings,
+            "resumed": self.resumed,
+            "extended_from": self.extended_from,
         }
         _write_json(self.run_dir / "status.json", status)
 
@@ -235,8 +267,118 @@ def _stage(record: RunRecord, name: str):
             record.failed_stage = name
             raise
         finally:
-            record.timings[name] = round(time.perf_counter() - start, 3)
+            # Accumulated: a resumed run adds the time of each attempt.
+            record.timings[name] = round(record.timings.get(name, 0.0) + time.perf_counter() - start, 3)
             record.add_warnings(name, caught)
+            # After every stage, so that a run killed later (SIGKILL, node failure) keeps its warnings and timings.
+            record.write_status()
+
+
+# --------------------------------------------------------------------------- lock and signals
+
+
+def _lock_owner(handle) -> str:
+    handle.seek(0)
+    return handle.read().strip() or "owner unknown"
+
+
+@contextmanager
+def _run_lock(run_dir: Path, warn_if_unsupported: bool = False) -> Iterator[None]:
+    """Hold an advisory lock on ``run_dir`` while this process works in it.
+
+    `bpk resume` uses it to tell a killed run (status still "running", lock free) from a live one.
+    Where file locks are unsupported (some network file systems) the run goes ahead unlocked.
+    """
+    try:
+        handle = open(run_dir / LOCK_FILE, "a+", encoding="utf-8")
+    except OSError as error:
+        raise ConfigError(f"cannot write in {run_dir} ({error})") from error
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError(f"{run_dir} is in use by another process ({_lock_owner(handle)})") from None
+        except (ImportError, OSError) as error:
+            message = (f"could not lock {run_dir} ({error}); make sure no other process works in this run "
+                       "directory")
+            if warn_if_unsupported:
+                warnings.warn(message, PocketknifeWarning, stacklevel=3)
+            else:
+                logger.info(message)
+        else:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"pid {os.getpid()} on {platform.node()} since {_now()}\n")
+            handle.flush()
+        yield
+    finally:
+        handle.close()  # releases the lock
+
+
+@contextmanager
+def _read_lock(run_dir: Path) -> Iterator[None]:
+    """Shared lock on a run that is only read (the source of an extension); writes nothing.
+
+    Refuses a run that a live process works in; a missing or unusable lock file gives a warning.
+    """
+    try:
+        handle = open(run_dir / LOCK_FILE, encoding="utf-8")
+    except OSError as error:
+        warnings.warn(f"could not lock {run_dir} ({error}); make sure no other process works in this run directory",
+                      PocketknifeWarning, stacklevel=3)
+        yield
+        return
+    with handle:
+        try:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError(f"{run_dir} is in use by another process ({_lock_owner(handle)})") from None
+        except (ImportError, OSError) as error:
+            warnings.warn(f"could not lock {run_dir} ({error}); make sure no other process works in this run "
+                          "directory", PocketknifeWarning, stacklevel=3)
+        yield
+
+
+def run_in_use(run_dir: str | Path) -> str | None:
+    """The process holding ``run_dir``'s lock (a description), or None if no live process holds it."""
+    path = Path(run_dir) / LOCK_FILE
+    if not path.is_file():
+        return None
+    try:
+        import fcntl
+
+        with open(path, encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return _lock_owner(handle)
+            return None
+    except (ImportError, OSError):
+        return None
+
+
+@contextmanager
+def _sigterm_interrupts() -> Iterator[None]:
+    """Turn SIGTERM (batch time limits, scancel) into RunInterrupted, so the run is marked and resumable.
+
+    During sampling, run_emcee defers it to the end of the current step instead.
+    """
+    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) == signal.SIG_IGN:
+        yield  # signal handlers can only be set in the main thread; an ignored SIGTERM stays ignored
+        return
+
+    def handler(signum, frame):
+        raise RunInterrupted("SIGTERM received")
+
+    previous = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
 
 
 # --------------------------------------------------------------------------- provenance
@@ -255,7 +397,10 @@ def _sha256(path: Path) -> str:
 
 
 def _write_json(path: Path, data: Any) -> None:
-    path.write_text(json.dumps(data, indent=2, default=str) + "\n")
+    """Write ``data`` as JSON; atomically, so a killed process never leaves a truncated file."""
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(data, indent=2, default=str) + "\n")
+    os.replace(partial, path)
 
 
 def code_revision() -> dict[str, Any]:
@@ -337,6 +482,7 @@ def _archive_inputs(record: RunRecord) -> None:
     dump_yaml(resolved, run_dir / "config" / "resolved.yaml")
     record.provenance = {
         "bayesian_pocketknife_version": __version__,
+        "run_format": RUN_FORMAT,
         "started": record.started,
         "command": sys.argv,
         "configuration": config_info,
@@ -365,12 +511,69 @@ def _archive_inputs(record: RunRecord) -> None:
 # --------------------------------------------------------------------------- the run
 
 
+@contextmanager
+def _logging_to(run_dir: Path) -> Iterator[None]:
+    """Append the package log to ``run_dir/run.log`` while active."""
+    handler = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
+def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
+    """Run ``work`` on ``record`` and finalize status.json (and summary.md for a stopped run).
+
+    The caller holds the run's lock and log handler.
+    """
+    try:
+        with _sigterm_interrupts():
+            work()
+        record.status = "completed"
+    except BaseException as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        record.status = "interrupted" if interrupted else "failed"
+        record.error_type = type(error).__name__
+        record.error = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        if interrupted:
+            logger.error("run interrupted in stage %s (%s); resume it with: bpk resume %s",
+                         record.failed_stage, record.error, record.run_dir)
+            raise RunInterrupted(
+                f"run interrupted in stage {record.failed_stage} ({record.error}); resume it with "
+                f"`bpk resume {record.run_dir}`"
+            ) from error
+        logger.error("run failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
+        raise
+    finally:
+        record.finished = record.finished or _now()
+        record.write_status()
+        if record.status != "completed":
+            try:
+                from .report import write_summary
+
+                write_summary(record)
+            except Exception:  # noqa: BLE001 - best effort on an already stopped run
+                logger.error("could not write the summary of the stopped run:\n%s", traceback.format_exc())
+    logger.info("run completed: %s", record.run_dir)
+    return record
+
+
 def run_analysis(
     config: str | Path | Config,
     output_root: str | Path | None = None,
     progress: bool = False,
 ) -> RunRecord:
-    """Run the full analysis described by a configuration file (or validated ``Config``)."""
+    """Run the full analysis described by a configuration file (or validated ``Config``).
+
+    Ctrl-C or SIGTERM stops the run (during sampling, at the end of the current step), marks it
+    ``interrupted`` and raises :class:`~bayesian_pocketknife.errors.RunInterrupted`;
+    :func:`resume_run` continues it.
+    """
     started = _now()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -382,38 +585,18 @@ def run_analysis(
         summary = preflight(config, dataset)
 
     run_dir = create_run_directory(config.output_root / config.run.name)
-    handler = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > logging.INFO:
-        logger.setLevel(logging.INFO)
-    record = RunRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
-                       preflight=summary, started=started)
-    record.add_warnings("inputs", caught)
-    record.write_status()
-    logger.info("run directory: %s", run_dir)
-    try:
-        _execute(record, progress)
-        record.status = "completed"
-    except BaseException as error:
-        record.status = "failed"
-        record.error = f"{type(error).__name__}: {error}"
-        logger.error("run failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
-        raise
-    finally:
-        record.finished = record.finished or _now()
+    with _run_lock(run_dir), _logging_to(run_dir):
+        record = RunRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
+                           preflight=summary, started=started)
+        record.add_warnings("inputs", caught)
         record.write_status()
-        if record.status == "failed":
-            try:
-                from .report import write_summary
+        logger.info("run directory: %s", run_dir)
 
-                write_summary(record)
-            except Exception:  # noqa: BLE001 - best effort on an already failed run
-                logger.error("could not write the failure summary:\n%s", traceback.format_exc())
-        logger.removeHandler(handler)
-        handler.close()
-    logger.info("run completed: %s", run_dir)
-    return record
+        def work() -> None:
+            _prepare(record)
+            _analyse(record, progress, resume=False)
+
+        return _drive(record, work)
 
 
 def _trace_for_diagnosis(record: RunRecord) -> None:
@@ -428,7 +611,8 @@ def _trace_for_diagnosis(record: RunRecord) -> None:
         logger.error("could not draw the trace plot of the failed chain:\n%s", traceback.format_exc())
 
 
-def _execute(record: RunRecord, progress: bool) -> None:
+def _prepare(record: RunRecord) -> None:
+    """Stages before inference: archive, design coverage, emulator validation, final emulator."""
     config, dataset, run_dir, seeds = record.config, record.dataset, record.run_dir, record.seeds
     settings = config.emulator.settings
 
@@ -474,17 +658,49 @@ def _execute(record: RunRecord, progress: bool) -> None:
             record.emulator = record.validation.emulator
         record.emulator.save(run_dir / "emulator")
 
+
+def _build_problem(record: RunRecord) -> Problem:
+    config, dataset = record.config, record.dataset
+    return Problem(
+        Prior.from_parameters(dataset.parameters),
+        record.emulator,
+        dataset.measurement,
+        dataset.measurement_cov,
+        emulator_uncertainty=config.likelihood.emulator_uncertainty,
+        observable_ids=dataset.observable_ids,
+        scale_powers=dataset.scale_powers,
+    )
+
+
+def _sampler_arguments(record: RunRecord) -> dict[str, Any]:
+    """Keyword arguments of run_emcee for this run (also those of check_continuation)."""
+    settings = record.config.inference.settings
+    return {
+        "nwalkers": settings.nwalkers,
+        "nsteps": settings.nsteps,
+        "discard": settings.discard,
+        "thin": settings.thin,
+        "init_seed": record.seeds["walkers"],
+        "sampler_seed": record.seeds["emcee"],
+        "backend_path": record.run_dir / "inference" / "chain.h5",
+        "initialization": settings.initialization,
+        "optimization": (OptimizedStart(**settings.optimization.model_dump())
+                         if settings.optimization is not None else None),
+        "moves": [(m.type, m.weight) for m in settings.moves],
+    }
+
+
+def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
+    """Inference and the stages after it; ``resume`` continues an existing chain file."""
+    config, dataset, run_dir, seeds = record.config, record.dataset, record.run_dir, record.seeds
+
     with _stage(record, "inference"):
+        if resume:
+            # extrapolation.json is written last and marks a finished inference stage (bpk sensitivity --run
+            # relies on it); the outputs of an earlier attempt are about to be rewritten.
+            (run_dir / "inference" / "extrapolation.json").unlink(missing_ok=True)
         emcee_settings = config.inference.settings
-        record.problem = Problem(
-            Prior.from_parameters(dataset.parameters),
-            record.emulator,
-            dataset.measurement,
-            dataset.measurement_cov,
-            emulator_uncertainty=config.likelihood.emulator_uncertainty,
-            observable_ids=dataset.observable_ids,
-            scale_powers=dataset.scale_powers,
-        )
+        record.problem = _build_problem(record)
         if not config.likelihood.emulator_uncertainty:
             warnings.warn(
                 "likelihood.emulator_uncertainty is false: emulator (GP and PCA truncation) uncertainty is "
@@ -492,22 +708,9 @@ def _execute(record: RunRecord, progress: bool) -> None:
                 PocketknifeWarning,
                 stacklevel=1,
             )
-        (run_dir / "inference").mkdir()
-        record.inference = run_emcee(
-            record.problem,
-            nwalkers=emcee_settings.nwalkers,
-            nsteps=emcee_settings.nsteps,
-            discard=emcee_settings.discard,
-            thin=emcee_settings.thin,
-            init_seed=seeds["walkers"],
-            sampler_seed=seeds["emcee"],
-            backend_path=run_dir / "inference" / "chain.h5",
-            progress=progress,
-            initialization=emcee_settings.initialization,
-            optimization=(OptimizedStart(**emcee_settings.optimization.model_dump())
-                          if emcee_settings.optimization is not None else None),
-            moves=[(m.type, m.weight) for m in emcee_settings.moves],
-        )
+        (run_dir / "inference").mkdir(exist_ok=resume)
+        record.inference = run_emcee(record.problem, **_sampler_arguments(record), progress=progress, resume=resume,
+                                     interruptible=True)
         record.inference.save(run_dir / "inference")
         record.inference.summary_table(dataset.truth).to_csv(run_dir / "inference" / "posterior_summary.csv",
                                                              index=False)
@@ -564,3 +767,210 @@ def _execute(record: RunRecord, progress: bool) -> None:
     record.status = "completed"
     record.finished = _now()
     write_summary(record)
+
+
+# --------------------------------------------------------------------------- resuming and extending
+
+
+def _require_run_directory(run_dir: Path) -> None:
+    if not (run_dir / "status.json").is_file() or not (run_dir / "config" / "resolved.yaml").is_file():
+        raise ConfigError(f"{run_dir} is not a run directory (no status.json and config/resolved.yaml)")
+
+
+def _read_run(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """status.json and provenance.json of a run that can be resumed (current layout, emulator saved)."""
+    status = json.loads((run_dir / "status.json").read_text())
+    provenance_path = run_dir / "provenance.json"
+    provenance = json.loads(provenance_path.read_text()) if provenance_path.is_file() else {}
+    rerun = f"rerun it with `bpk run {run_dir / 'config' / 'resolved.yaml'}`"
+    if provenance.get("run_format") != RUN_FORMAT:
+        version = provenance.get("bayesian_pocketknife_version", "an earlier version")
+        raise ConfigError(f"{run_dir} was written by bayesian-pocketknife {version}, which does not record what "
+                          f"resuming needs; {rerun}")
+    if not (run_dir / "emulator" / "metadata.json").is_file():
+        raise ConfigError(f"{run_dir} stopped before its emulator was saved (status {status.get('status')!r}, stage "
+                          f"{status.get('failed_stage')!r}); there is nothing to resume: {rerun}")
+    return status, provenance
+
+
+def _check_archived_inputs(run_dir: Path, provenance: dict[str, Any]) -> None:
+    for info in provenance.get("inputs", {}).values():
+        path = run_dir / info["stored_as"]
+        if not path.is_file() or _sha256(path) != info["sha256"]:
+            raise ConfigError(f"the archived input {path} is missing or differs from the file the run started with "
+                              "(sha256 in provenance.json)")
+
+
+def _restore(run_dir: Path, provenance: dict[str, Any], started: str) -> RunRecord:
+    """Rebuild a run's record from its directory, up to and including the emulator stage, and check
+    that its chain file (if any) can be continued.
+
+    Warnings are left to the caller's ``warnings.catch_warnings``.
+    """
+    config = load_config(run_dir / "config" / "resolved.yaml")
+    dataset = load_dataset(config)
+    summary = preflight(config, dataset)
+    validation = ValidationResult.load(run_dir / "validation", PCAGPEmulator.load(run_dir / "emulator_validation"))
+    emulator = PCAGPEmulator.load(run_dir / "emulator")
+    coverage = json.loads((run_dir / "coverage.json").read_text())
+    previous = provenance.get("packages", {})
+    changed = {name: [previous.get(name), version] for name, version in package_versions().items()
+               if previous.get(name) != version}
+    if changed:
+        warnings.warn(
+            "package versions differ from those the run started with ("
+            + ", ".join(f"{name} {old} -> {new}" for name, (old, new) in changed.items())
+            + "); the continued chain is checked against the log posterior stored in the chain file",
+            PocketknifeWarning, stacklevel=2)
+    record = RunRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
+                       preflight=summary, started=started, provenance=provenance, coverage=coverage,
+                       validation=validation, emulator=emulator)
+    arguments = _sampler_arguments(record)
+    if arguments["backend_path"].is_file():  # refuse now, before the run directory is touched
+        check_continuation(_build_problem(record), **arguments)
+    return record
+
+
+def _add_new_warnings(record: RunRecord, stage: str, caught) -> None:
+    """Record warnings under ``stage``, except those already recorded in an earlier attempt."""
+    known = {w["message"] for w in record.warnings}
+    record.add_warnings(stage, [w for w in caught if str(w.message) not in known])
+
+
+def _resume_note(command: list[str]) -> dict[str, Any]:
+    return {"at": _now(), "command": command, "packages": package_versions(), "python": sys.version,
+            "code_revision": code_revision()}
+
+
+def resume_run(
+    run_dir: str | Path,
+    nsteps: int | None = None,
+    discard: int | None = None,
+    progress: bool = False,
+    output_root: str | Path | None = None,
+) -> RunRecord:
+    """Finish an interrupted or failed run in place, or extend a run's chain into a new run directory.
+
+    Without ``nsteps`` and ``discard``, the run (status ``interrupted``, ``failed`` in the inference
+    stage or later, or ``running`` but killed) is finished in its own directory from its archived
+    configuration, inputs, emulators and chain; the outputs equal those of an uninterrupted run.
+
+    With ``nsteps`` and/or ``discard``, a new run directory receives a copy of the run with these
+    values (in its ``config/resolved.yaml``) and of its chain, which is continued to ``nsteps``; the
+    result equals a fresh run with these values.  The source run, completed or not, is only read.
+    The new run goes next to ``run_dir``, or to ``<output_root>/<run.name>/`` if given.
+
+    The chain continues only if the log posterior at its last saved walker positions is unchanged
+    (see :func:`~bayesian_pocketknife.inference.run_emcee`).  The emulators are loaded with joblib
+    (pickle): resume only runs you trust.
+    """
+    source = Path(run_dir).absolute()
+    _require_run_directory(source)
+    if nsteps is not None or discard is not None:
+        return _extend(source, nsteps, discard, progress, output_root)
+    if output_root is not None:
+        raise ConfigError("output_root only applies when a run is extended (with nsteps or discard); an "
+                          "interrupted run is finished in its own directory")
+    with ExitStack() as stack:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            stack.enter_context(_run_lock(source, warn_if_unsupported=True))
+            status, provenance = _read_run(source)
+            state, stage = status.get("status"), status.get("failed_stage")
+            longer = f"to sample longer, `bpk resume {source} --nsteps N` writes a new run"
+            if state == "completed":
+                raise ConfigError(f"{source} has completed, and a completed run is never changed; {longer}")
+            if status.get("error_type") == SamplerCheckError.__name__:
+                raise ConfigError(f"{source} failed its sampler checks on a complete chain, and resuming would "
+                                  f"repeat that; {longer}")
+            _check_archived_inputs(source, provenance)
+            record = _restore(source, provenance, started=status["started"])
+        stack.enter_context(_logging_to(source))
+        record.timings = dict(status.get("timings_seconds") or {})
+        record.warnings = list(status.get("warnings") or [])
+        record.resumed = list(status.get("resumed") or [])
+        record.extended_from = status.get("extended_from")
+        note = _resume_note(sys.argv)
+        record.resumed.append({"at": note["at"], "command": note["command"], "previous_status": state,
+                               "previous_failed_stage": stage, "previous_error": status.get("error")})
+        _add_new_warnings(record, "resume", caught)
+        provenance.setdefault("resumed", []).append(note)
+        _write_json(source / "provenance.json", provenance)
+        record.write_status()
+        logger.info("resuming %s (status %s, stage %s)", source, state, stage)
+        return _drive(record, lambda: _analyse(record, progress, resume=True))
+
+
+#: Copied from the source run when a chain is extended into a new run directory.
+_EXTENSION_COPIES = ("config", "inputs", "data", "coverage.json", "validation", "emulator_validation", "emulator",
+                     "provenance.json")
+
+
+def _extend(source: Path, nsteps: int | None, discard: int | None, progress: bool,
+            output_root: str | Path | None) -> RunRecord:
+    """`bpk resume --nsteps/--discard`: a new run with the source's emulators and chain, sampled further."""
+    with ExitStack() as stack:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with _read_lock(source):
+                status, provenance = _read_run(source)
+                _check_archived_inputs(source, provenance)
+                resolved = load_yaml(source / "config" / "resolved.yaml")
+                sampling = resolved["inference"]["settings"]
+                old = {"nsteps": sampling["nsteps"], "discard": sampling["discard"]}
+                new = {"nsteps": old["nsteps"] if nsteps is None else int(nsteps),
+                       "discard": old["discard"] if discard is None else int(discard)}
+                if new["nsteps"] < 1:
+                    raise ConfigError(f"nsteps must be positive, not {new['nsteps']}")
+                if new == old:
+                    raise ConfigError(f"nsteps {old['nsteps']} and discard {old['discard']} are those of {source} "
+                                      "already; to finish an interrupted run, resume it without --nsteps/--discard")
+                chain = source / "inference" / "chain.h5"
+                steps = read_chain_file(chain)["steps"] if chain.is_file() else 0
+                if new["nsteps"] < steps:
+                    raise ConfigError(f"{chain} already holds {steps} steps; nsteps must be at least that")
+                if not 0 <= new["discard"] < new["nsteps"]:
+                    raise ConfigError(f"discard ({new['discard']}) must satisfy 0 <= discard < nsteps "
+                                      f"({new['nsteps']})")
+                sampling.update(new)
+                base = source.parent if output_root is None else Path(output_root).absolute() / resolved["run"]["name"]
+                resolved["run"]["output_root"] = str(base.parent)
+                try:
+                    run_dir = create_run_directory(base)
+                except OSError as error:
+                    raise ConfigError(f"cannot create a run directory in {base} ({error}); choose another place "
+                                      "with --output-root") from error
+                stack.enter_context(_run_lock(run_dir))
+                try:
+                    for name in _EXTENSION_COPIES:
+                        origin = source / name
+                        if origin.is_dir():
+                            shutil.copytree(origin, run_dir / name)
+                        elif origin.is_file():
+                            shutil.copy2(origin, run_dir / name)
+                    if chain.is_file():
+                        (run_dir / "inference").mkdir()
+                        shutil.copy2(chain, run_dir / "inference" / "chain.h5")
+                    for path in run_dir.rglob("*"):  # copies of a read-only run keep its permissions
+                        path.chmod(path.stat().st_mode | stat.S_IWUSR)
+                    dump_yaml(resolved, run_dir / "config" / "resolved.yaml")
+                    record = _restore(run_dir, provenance, started=_now())
+                except BaseException:
+                    stack.close()
+                    shutil.rmtree(run_dir, ignore_errors=True)  # the incomplete directory created above
+                    raise
+        stack.enter_context(_logging_to(run_dir))
+        record.timings = {k: v for k, v in (status.get("timings_seconds") or {}).items() if k in _PREPARATION_STAGES}
+        record.warnings = [w for w in status.get("warnings") or [] if w["stage"] in _PREPARATION_STAGES]
+        note = _resume_note(sys.argv)
+        record.extended_from = {"run": str(source), "at": note["at"], "command": note["command"],
+                                "source_status": status.get("status"), "chain_steps_copied": steps,
+                                "nsteps": [old["nsteps"], new["nsteps"]], "discard": [old["discard"], new["discard"]]}
+        _add_new_warnings(record, "resume", caught)
+        provenance.pop("resumed", None)  # the source's own resumptions (its chain file keeps their record)
+        provenance["extended_from"] = {**record.extended_from, **note}
+        _write_json(run_dir / "provenance.json", provenance)
+        record.write_status()
+        logger.info("run directory: %s (extends %s: nsteps %d -> %d, discard %d -> %d, %d chain steps copied)",
+                    run_dir, source, old["nsteps"], new["nsteps"], old["discard"], new["discard"], steps)
+        return _drive(record, lambda: _analyse(record, progress, resume=True))

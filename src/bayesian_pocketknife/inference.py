@@ -8,23 +8,33 @@ strand walkers).  Walkers in one ensemble are not independent chains, so no
 Gelman-Rubin statistic is computed; diagnostics use the integrated
 autocorrelation time, acceptance fractions and per-walker log-posterior levels,
 with explicit heuristic thresholds.
+
+A chain stored in an HDF5 file can be continued after an interruption: emcee saves the walker
+positions, log posteriors and its random state after every step, so the continued chain is
+identical to an uninterrupted one.  The file also records the sampling settings and the
+walker-start summary (root attributes ``bpk_*``), which a continuation checks and reuses.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import signal
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import emcee
+import h5py
 import numpy as np
 import pandas as pd
 from scipy import stats
 from scipy.optimize import minimize
 
-from .errors import PocketknifeError
+from .errors import PocketknifeError, RunInterrupted
 from .likelihood import Problem
 
 #: Heuristic thresholds for flagging insufficient runs (recorded in outputs).
@@ -53,6 +63,16 @@ MODE_SEPARATION_BARRIER = 3.0
 FINITE_DIFFERENCE_STEP = 1.0e-6
 #: Points per log-posterior call when scoring many candidates.
 EVALUATION_CHUNK = 256
+#: Continuing a chain: the log posterior recomputed at the last saved walker positions may differ from
+#: the stored value by RESUME_TOLERANCE_ABSOLUTE + RESUME_TOLERANCE_RELATIVE x |stored value| (nats),
+#: per walker.  Batched linear algebra rounds differently with the batch size (emcee evaluates
+#: half-ensembles, the check the whole ensemble) and across CPUs: up to about 1e-9 relative was
+#: measured.  A changed emulator, data or code changes it far more, and continuing would then mix two
+#: posteriors in one chain; differences within the tolerance cannot matter for the posterior.
+RESUME_TOLERANCE_ABSOLUTE = 1.0e-6
+RESUME_TOLERANCE_RELATIVE = 1.0e-7
+#: Root attributes of the chain file written by run_emcee (JSON strings).
+CHAIN_ATTRIBUTES = {"sampling": "bpk_sampling", "initialization": "bpk_initialization", "resumes": "bpk_resumes"}
 
 
 @dataclass(frozen=True)
@@ -403,6 +423,221 @@ def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[d
     return built, info
 
 
+class _StopRequest:
+    """Signal handler that asks the sampling loop to stop at the end of the current step.
+
+    A second signal stops at once, except while a step is being written to the chain file: then
+    it takes effect when the write is complete, so the file is never left half-updated.
+    """
+
+    def __init__(self) -> None:
+        self.signal_name: str | None = None
+        self.saving = False
+        self.pending: str | None = None
+
+    def __call__(self, signum, frame) -> None:
+        name = signal.Signals(signum).name
+        if self.signal_name is None:
+            self.signal_name = name
+        elif self.saving:
+            self.pending = name
+        else:
+            raise RunInterrupted(f"{name} received twice: sampling stopped mid-step")
+
+
+class _ChainFile(emcee.backends.HDFBackend):
+    """emcee's HDF5 backend; a stop request never interrupts the writing of a step."""
+
+    stop: _StopRequest | None = None
+
+    def save_step(self, state, accepted):
+        stop = self.stop
+        if stop is None:
+            return super().save_step(state, accepted)
+        stop.saving = True
+        try:
+            super().save_step(state, accepted)
+        finally:
+            stop.saving = False
+        if stop.pending is not None:
+            raise RunInterrupted(f"{stop.pending} received twice: sampling stopped after step {self.iteration}, "
+                                 "which is saved in the chain file")
+
+
+@contextmanager
+def _deferred_interrupts(enabled: bool) -> Iterator[_StopRequest]:
+    """While active, SIGINT and SIGTERM only set a stop request (main thread only; else a no-op).
+
+    A signal the process ignores (e.g. SIGINT of a background job started from a script) stays ignored.
+    """
+    stop = _StopRequest()
+    if not enabled or threading.current_thread() is not threading.main_thread():
+        yield stop
+        return
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    for sig, handler in previous.items():
+        if handler != signal.SIG_IGN:
+            signal.signal(sig, stop)
+    try:
+        yield stop
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+
+
+def _advance(sampler: emcee.EnsembleSampler, state: emcee.State, steps: int, progress: bool,
+             interruptible: bool, resumed: bool) -> None:
+    """Run ``steps`` emcee steps; with ``interruptible``, SIGINT/SIGTERM stop after the current step."""
+    if steps <= 0:
+        return
+    chain_file = sampler.backend if isinstance(sampler.backend, _ChainFile) else None
+    with _deferred_interrupts(interruptible) as stop:
+        # A continued chain skips emcee's initial-state check, as an uninterrupted chain never repeats it.
+        steps_iter = sampler.sample(state, iterations=steps, progress=progress, skip_initial_state_check=resumed)
+        if chain_file is not None:
+            chain_file.stop = stop
+        try:
+            for _ in steps_iter:
+                if stop.signal_name is not None:
+                    break
+        finally:
+            steps_iter.close()
+            if chain_file is not None:
+                chain_file.stop = None
+    if stop.signal_name is not None:
+        raise RunInterrupted(f"{stop.signal_name} received: sampling stopped after step {sampler.iteration}, "
+                             "which is saved in the chain file")
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, (np.generic, np.ndarray)):
+        return value.tolist()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _write_chain_attributes(path: Path, **values: Any) -> None:
+    with h5py.File(path, "a") as handle:
+        for key, value in values.items():
+            handle.attrs[CHAIN_ATTRIBUTES[key]] = json.dumps(value, default=_json_default)
+
+
+def _create_chain_file(path: Path, nwalkers: int, ndim: int, **attributes: Any) -> _ChainFile:
+    """A new chain file with its records, created under a temporary name and then renamed, so that
+    ``path`` never exists without them (whenever the process is stopped)."""
+    partial = path.with_name(path.name + ".partial")
+    partial.unlink(missing_ok=True)
+    try:
+        _ChainFile(str(partial)).reset(nwalkers, ndim)
+        _write_chain_attributes(partial, **attributes)
+    except Exception:
+        partial.unlink(missing_ok=True)
+        raise
+    os.replace(partial, path)
+    return _ChainFile(str(path))
+
+
+def _log_posterior_change(recomputed: np.ndarray, stored: np.ndarray) -> np.ndarray:
+    """|recomputed - stored| per walker; equal values, including equal infinities, count as unchanged."""
+    with np.errstate(invalid="ignore"):
+        return np.where(recomputed == stored, 0.0, np.abs(recomputed - stored))
+
+
+def read_chain_file(path: str | Path) -> dict[str, Any]:
+    """Saved steps, shape and BayesianPocketknife records of a chain file written by :func:`run_emcee`."""
+    path = Path(path)
+    try:
+        backend = emcee.backends.HDFBackend(str(path), read_only=True)
+        with h5py.File(path, "r") as handle:
+            attributes = {key: json.loads(handle.attrs[name]) for key, name in CHAIN_ATTRIBUTES.items()
+                          if name in handle.attrs}
+        initialized = backend.initialized
+        steps = int(backend.iteration) if initialized else 0
+        shape = tuple(int(n) for n in backend.shape) if initialized else None
+    except (OSError, KeyError) as error:
+        raise PocketknifeError(f"cannot read the chain file {path} ({error}); it may have been damaged when the "
+                               "run was stopped. Deleting it makes `bpk resume` sample the chain again from its "
+                               "start") from error
+    if "sampling" not in attributes:
+        raise PocketknifeError(f"{path} has no BayesianPocketknife sampling record (attribute "
+                               f"{CHAIN_ATTRIBUTES['sampling']}); it was not written by this version of run_emcee")
+    return {"steps": steps, "shape": shape, **attributes}
+
+
+def _sampling_record(problem: Problem, nwalkers: int, move_info: list[dict[str, Any]], initialization: str,
+                     optimization: OptimizedStart | None, init_seed: int | None,
+                     sampler_seed: int | None) -> dict[str, Any]:
+    """Everything that determines the chain apart from its length; a continuation must match it.
+
+    Plain JSON values (numpy integers such as seeds become ints), as stored in the chain file.
+    """
+    record = {
+        "nwalkers": nwalkers,
+        "parameter_names": [str(name) for name in problem.parameter_names],
+        "moves": [[m["type"], m["probability"]] for m in move_info],
+        "initialization": initialization,
+        "optimization": asdict(optimization) if optimization is not None else None,
+        "init_seed": init_seed,
+        "sampler_seed": sampler_seed,
+    }
+    return json.loads(json.dumps(record, default=_json_default))
+
+
+def _continuation(problem: Problem, path: Path, sampling: dict[str, Any], nsteps: int) -> dict[str, Any] | None:
+    """Check that the chain in ``path`` can be continued to ``nsteps``; None if it holds no step yet."""
+    saved = read_chain_file(path)
+    shape = (sampling["nwalkers"], problem.ndim)
+    if saved["shape"] is not None and saved["shape"] != shape:
+        raise PocketknifeError(f"{path} holds {saved['shape']} (walkers, parameters), but the run has {shape}")
+    changed = sorted(key for key in sampling if saved["sampling"].get(key) != sampling[key])
+    if changed:
+        details = "; ".join(f"{key}: {saved['sampling'].get(key)!r} in the file, {sampling[key]!r} now"
+                            for key in changed)
+        raise PocketknifeError(f"{path} was sampled with different settings ({details}); it cannot be continued")
+    if saved["steps"] > nsteps:
+        raise PocketknifeError(f"{path} already holds {saved['steps']} steps, more than nsteps = {nsteps}")
+    if saved["steps"] == 0:
+        return None
+    last = emcee.backends.HDFBackend(str(path), read_only=True).get_last_sample()
+    stored = np.asarray(last.log_prob, dtype=float)
+    change = _log_posterior_change(np.asarray(problem.log_posterior(last.coords), dtype=float), stored)
+    size = np.abs(np.where(np.isfinite(stored), stored, 0.0))
+    allowed = RESUME_TOLERANCE_ABSOLUTE + RESUME_TOLERANCE_RELATIVE * size
+    if not np.all(change <= allowed):  # also catches NaN
+        raise PocketknifeError(
+            f"the log posterior at the last saved walker positions of {path} differs from the stored values by up "
+            f"to {np.max(change):.3g} nats (tolerance {RESUME_TOLERANCE_ABSOLUTE:g} + {RESUME_TOLERANCE_RELATIVE:g} x "
+            "|log posterior|): the emulator, the data or the code changed since the chain was sampled, so it cannot "
+            "be continued"
+        )
+    return {**saved, "log_posterior_max_abs_difference": float(np.max(change))}
+
+
+def check_continuation(
+    problem: Problem,
+    backend_path: str | Path,
+    nwalkers: int,
+    nsteps: int,
+    init_seed: int | None = None,
+    sampler_seed: int | None = None,
+    initialization: str = "prior",
+    optimization: OptimizedStart | None = None,
+    moves: Sequence[tuple[str, float]] | None = None,
+    **_: Any,
+) -> dict[str, Any] | None:
+    """The check ``run_emcee(..., resume=True)`` makes before continuing the chain in ``backend_path``.
+
+    Raises PocketknifeError if the chain cannot be continued with these arguments (settings,
+    shape, length, or a changed log posterior at the last saved walker positions); returns None
+    if the file holds no step yet (the chain would start afresh), else what the file records.
+    Other ``run_emcee`` arguments are accepted and ignored.
+    """
+    _, move_info = build_moves(moves)
+    if initialization == "optimized":
+        optimization = optimization or OptimizedStart()
+    sampling = _sampling_record(problem, nwalkers, move_info, initialization, optimization, init_seed, sampler_seed)
+    return _continuation(problem, Path(backend_path), sampling, nsteps)
+
+
 def run_emcee(
     problem: Problem,
     nwalkers: int,
@@ -416,19 +651,29 @@ def run_emcee(
     initialization: str = "prior",
     optimization: OptimizedStart | None = None,
     moves: Sequence[tuple[str, float]] | None = None,
+    resume: bool = False,
+    interruptible: bool = False,
 ) -> EmceeResult:
     """Sample ``problem.log_posterior`` with emcee.
 
-    ``moves`` is a proposal mixture of ``(type, weight)`` pairs with type ``"stretch"``,
-    ``"de"`` (differential evolution) or ``"de_snooker"``; each step uses one move chosen
-    with probability proportional to its weight, drawn from the sampler's random state.
-    The default is emcee's stretch move alone.
+    ``moves`` is a proposal mixture of ``(type, weight)`` pairs with type ``"stretch"`` or
+    ``"de"`` (differential evolution); each step uses one move chosen with probability
+    proportional to its weight, drawn from the sampler's random state.  The default is emcee's
+    stretch move alone.
 
     Walkers start from independent prior draws (``initialization="prior"``) or near the best
     posterior optimum (``"optimized"``, see :func:`optimized_start`); either way the starting
     positions come from ``init_seed``.  The sampler's own random state is set from
     ``sampler_seed``.  With ``backend_path`` the chain is stored in emcee's native HDF5 format
-    (a new file is required).
+    (a new file is required, unless ``resume``).
+
+    ``resume=True`` continues the chain in ``backend_path`` from its last saved step up to
+    ``nsteps``; the result is identical to an uninterrupted run.  The sampling settings must
+    match those in the file, and the log posterior recomputed at the last saved walker positions
+    must match the stored values (:data:`RESUME_TOLERANCE_ABSOLUTE`, :data:`RESUME_TOLERANCE_RELATIVE`).  A missing file, or one
+    with no saved step, starts the chain afresh.  ``interruptible=True`` (main thread only) makes
+    SIGINT and SIGTERM stop the sampling at the end of the current step and raise
+    :class:`~bayesian_pocketknife.errors.RunInterrupted`; a second signal stops at once.
     """
     ndim = problem.ndim
     emcee_moves, move_info = build_moves(moves)
@@ -442,24 +687,46 @@ def run_emcee(
         raise PocketknifeError(f"initialization must be 'prior' or 'optimized', not {initialization!r}")
     if initialization == "prior" and optimization is not None:
         raise PocketknifeError("optimization settings are only used with initialization='optimized'")
+    if resume and backend_path is None:
+        raise PocketknifeError("resume=True needs the chain file (backend_path)")
     optimization = (optimization or OptimizedStart()) if initialization == "optimized" else None
-    backend = None
+    sampling = _sampling_record(problem, nwalkers, move_info, initialization, optimization, init_seed, sampler_seed)
+    saved = None
     if backend_path is not None:
         backend_path = Path(backend_path)
         if backend_path.exists():
-            raise PocketknifeError(f"refusing to overwrite existing chain file {backend_path}")
-    init_rng = np.random.default_rng(init_seed)
-    if initialization == "optimized":
-        initial, init_info = optimized_start(problem, nwalkers, init_rng, optimization)
+            if not resume:
+                raise PocketknifeError(f"refusing to overwrite existing chain file {backend_path}")
+            saved = _continuation(problem, backend_path, sampling, nsteps)
+            if saved is None:  # stopped before the first step was saved: start afresh
+                backend_path.unlink()
+
+    resumes: list[dict[str, Any]] = []
+    if saved is None:
+        init_rng = np.random.default_rng(init_seed)
+        if initialization == "optimized":
+            initial, init_info = optimized_start(problem, nwalkers, init_rng, optimization)
+        else:
+            initial, init_info = problem.prior.sample(init_rng, nwalkers), None
+        backend = None
+        if backend_path is not None:
+            backend = _create_chain_file(backend_path, nwalkers, ndim, sampling=sampling, initialization=init_info,
+                                         resumes=resumes)
+        sampler = emcee.EnsembleSampler(nwalkers, ndim, problem.log_posterior, vectorize=True, backend=backend,
+                                        moves=emcee_moves)
+        state = emcee.State(initial, random_state=np.random.RandomState(sampler_seed).get_state())
+        _advance(sampler, state, nsteps, progress, interruptible, resumed=False)
     else:
-        initial, init_info = problem.prior.sample(init_rng, nwalkers), None
-    if backend_path is not None:
-        backend = emcee.backends.HDFBackend(str(backend_path))
-        backend.reset(nwalkers, ndim)
-    sampler = emcee.EnsembleSampler(nwalkers, ndim, problem.log_posterior, vectorize=True, backend=backend,
-                                    moves=emcee_moves)
-    state = emcee.State(initial, random_state=np.random.RandomState(sampler_seed).get_state())
-    sampler.run_mcmc(state, nsteps, progress=progress)
+        init_info, resumes = saved.get("initialization"), list(saved.get("resumes", []))
+        backend = _ChainFile(str(backend_path))
+        last = backend.get_last_sample()
+        if saved["steps"] < nsteps:
+            resumes.append({"from_step": saved["steps"], "to_step": nsteps,
+                            "log_posterior_max_abs_difference": saved["log_posterior_max_abs_difference"]})
+            _write_chain_attributes(backend_path, resumes=resumes)
+        sampler = emcee.EnsembleSampler(nwalkers, ndim, problem.log_posterior, vectorize=True, backend=backend,
+                                        moves=emcee_moves)
+        _advance(sampler, last, nsteps - saved["steps"], progress, interruptible, resumed=True)
 
     chain = sampler.get_chain()
     log_prob = sampler.get_log_prob()
@@ -469,24 +736,27 @@ def run_emcee(
         "emcee_version": emcee.__version__,
         "moves": move_info,
         "vectorize": True,
-        "nwalkers": nwalkers,
+        "nwalkers": sampling["nwalkers"],
         "nsteps": nsteps,
         "discard": discard,
         "thin": thin,
         "initialization": initialization,
-        "optimization": asdict(optimization) if optimization is not None else None,
-        "init_seed": init_seed,
-        "sampler_seed": sampler_seed,
-        "parameter_names": list(problem.parameter_names),
+        "optimization": sampling["optimization"],
+        "init_seed": sampling["init_seed"],
+        "sampler_seed": sampling["sampler_seed"],
+        "parameter_names": sampling["parameter_names"],
         "backend": str(backend_path) if backend_path is not None else None,
     }
+    settings = json.loads(json.dumps(settings, default=_json_default))  # plain values for settings.json
+    diagnostics = emcee_diagnostics(chain, log_prob, acceptance, discard, init_info)
+    diagnostics["resumes"] = resumes
     return EmceeResult(
         parameter_names=problem.parameter_names,
         chain=chain,
         log_prob=log_prob,
         acceptance_fraction=acceptance,
         settings=settings,
-        diagnostics=emcee_diagnostics(chain, log_prob, acceptance, discard, init_info),
+        diagnostics=diagnostics,
         backend_path=backend_path,
         log_prior=problem.prior.log_prob,
     )

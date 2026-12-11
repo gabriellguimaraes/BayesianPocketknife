@@ -505,7 +505,16 @@ def _section_inference(record: RunRecord) -> list[str]:
     else:
         lines.append("No sampler diagnostic flags (thresholds in `inference/diagnostics.json`).")
     lines.append("")
-    if record.failed_stage == "inference":
+    for resume in diag.get("resumes", []):
+        lines.append(
+            f"The chain was interrupted and continued from step {resume['from_step']} to {resume['to_step']}, from "
+            "the saved walker positions, log posteriors and random state, as an uninterrupted chain would continue. "
+            f"The log posterior recomputed at the restart agreed with the stored values to "
+            f"{resume['log_posterior_max_abs_difference']:.2g} nats."
+        )
+    if diag.get("resumes"):
+        lines.append("")
+    if record.error_type == "SamplerCheckError":
         lines += ["**The sampler checks failed (`on_diagnostic_flags: fail`). The posterior below comes from "
                   "that chain and is shown for diagnosis only.**", ""]
     summary = record.inference.summary_table(record.dataset.truth)
@@ -561,12 +570,23 @@ def _section_sensitivity(record: RunRecord) -> list[str]:
 
 def write_summary(record: RunRecord) -> Path:
     lines = [f"# Run summary: {record.config.run.name}", ""]
-    status = record.status if record.status != "failed" else "**failed**"
+    status = record.status if record.status in ("completed", "running") else f"**{record.status}**"
     lines.append(f"- Status: {status}")
     lines.append(f"- Run directory: `{record.run_dir}`")
     lines.append(f"- Started: {record.started}; finished: {record.finished or 'n/a'}")
-    if record.error:
+    if record.status == "interrupted":
+        lines.append(f"- Stopped in stage `{record.failed_stage}` ({record.error}); resume with "
+                     f"`bpk resume {record.run_dir}`")
+    elif record.error:
         lines.append(f"- Failed stage: `{record.failed_stage}`; error: `{record.error}` (see `run.log`)")
+    for entry in record.resumed:
+        lines.append(f"- Resumed {entry['at']} (was {entry['previous_status']}"
+                     + (f" in stage `{entry['previous_failed_stage']}`" if entry.get("previous_failed_stage") else "")
+                     + ")")
+    if record.extended_from:
+        e = record.extended_from
+        lines.append(f"- Extends run `{e['run']}` ({e['chain_steps_copied']} chain steps copied; nsteps "
+                     f"{e['nsteps'][0]} -> {e['nsteps'][1]}, discard {e['discard'][0]} -> {e['discard'][1]})")
     revision = record.provenance.get("code_revision", {})
     if revision:
         if revision.get("available"):

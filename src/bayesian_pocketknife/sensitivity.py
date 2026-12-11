@@ -925,15 +925,22 @@ def _check_source_run(run_dir: Path) -> None:
 
     status_path = run_dir / "status.json"
     status = json.loads(status_path.read_text()) if status_path.is_file() else {}
+    from .runner import run_in_use
+
+    owner = run_in_use(run_dir)
+    if owner is not None:
+        raise ConfigError(f"{run_dir} is in use by another process ({owner}); wait until it has finished")
     state, stage = status.get("status"), status.get("failed_stage")
-    if state == "failed" and stage not in _POST_INFERENCE_STAGES:
+    if state in ("failed", "interrupted") and stage not in _POST_INFERENCE_STAGES:
+        what = "was interrupted" if state == "interrupted" else "failed"
+        hint = f"; finish it first with `bpk resume {run_dir}`" if state == "interrupted" else ""
         raise ConfigError(
-            f"{run_dir} failed in its {stage!r} stage ({status.get('error') or 'see its status.json'}); "
-            "its posterior samples are not valid for a sensitivity analysis"
+            f"{run_dir} {what} in its {stage!r} stage ({status.get('error') or 'see its status.json'}); "
+            f"its posterior samples are not valid for a sensitivity analysis{hint}"
         )
     if not (run_dir / "inference" / "posterior_samples.csv").is_file():
         raise ConfigError(f"{run_dir} has no inference/posterior_samples.csv")
-    if state not in ("completed", "failed"):
+    if state not in ("completed", "failed", "interrupted"):
         # Killed (out of memory, a batch time limit) before status.json was finalized.  The inference
         # stage writes extrapolation.json last, after its sampler checks passed: then the posterior is valid.
         if not (run_dir / "inference" / "extrapolation.json").is_file():

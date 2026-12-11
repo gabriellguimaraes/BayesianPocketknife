@@ -78,6 +78,9 @@ its `summary.md` and `figures/`. To repeat the run from the archived copies of i
 bpk run examples/synthetic/results/synthetic_example/<timestamp>/config/resolved.yaml
 ```
 
+A run stopped with Ctrl-C or by a batch time limit continues with `bpk resume <run directory>`
+(see [Interrupting, resuming and extending runs](#interrupting-resuming-and-extending-runs)).
+
 Exit status:
 
 | Code | Meaning |
@@ -85,6 +88,7 @@ Exit status:
 | 0 | The run completed |
 | 2 | Invalid configuration or inputs; the message names the file, key or identifier at fault |
 | 3 | The sampler checks failed, with `on_diagnostic_flags: fail` (see [Sampler start and checks](#sampler-start-and-checks)); for `bpk closure`, calibration flags with `closure.on_diagnostic_flags: fail` |
+| 4 | `bpk run` or `bpk resume` was interrupted (Ctrl-C or SIGTERM); `bpk resume` continues it |
 
 **Performance tip.** For small problems, multithreaded BLAS wastes CPU on tiny matrices.
 `OPENBLAS_NUM_THREADS=1 bpk run ...` takes about the same wall time and uses roughly 10×
@@ -435,6 +439,64 @@ Other sampler flags:
 - extreme acceptance fractions;
 - walkers with very low acceptance.
 
+## Interrupting, resuming and extending runs
+
+Long runs can be stopped and continued. emcee saves the walker positions, log posteriors and
+its random state after every step in `inference/chain.h5`, so a continued chain is identical
+to an uninterrupted one.
+
+- **Stopping.** Ctrl-C, or SIGTERM (sent by batch systems such as SLURM at the time limit and
+  by `scancel`), stops the run.
+  - During sampling, the current step is finished first; a second signal stops at once, but
+    never in the middle of writing a step to the chain file.
+  - A signal the process ignores stays ignored (for example Ctrl-C for `bpk run ... &`
+    started from a script).
+  - The run is marked `interrupted` in `status.json` and in its summary, and `bpk` exits
+    with code 4.
+  - A run killed outright (SIGKILL, a node failure) keeps the status `running`. It can be
+    resumed too: `status.json` is updated after every stage.
+- **Resuming** finishes the run in its own directory:
+
+  ```bash
+  bpk resume <run directory>
+  ```
+
+  It reuses the archived configuration and inputs and the saved emulators and validation
+  results, so nothing is refitted. It continues the chain from its last saved step, then runs
+  the stages after inference. The outputs are those of an uninterrupted run. This works for
+  runs that stopped in the inference stage or later; a run that stopped before its emulator
+  was saved is rerun from its `config/resolved.yaml`.
+- **Extending** a run, completed or not, writes a new run directory next to it, or under
+  `--output-root` (for example when the run sits in a read-only archive):
+
+  ```bash
+  bpk resume <run directory> --nsteps 20000   # sample longer
+  bpk resume <run directory> --discard 4000   # another burn-in, no sampling
+  ```
+
+  The new directory gets a copy of the run, with the new values in its
+  `config/resolved.yaml`, and a copy of its chain, which is continued to `--nsteps`. The
+  result equals a fresh run with these values, so rerunning its `resolved.yaml` reproduces
+  it. The source run is only read. Use this when the sampler checks find too few
+  autocorrelation times, also for runs that failed them with `on_diagnostic_flags: fail`.
+
+Before anything is written, `bpk resume` checks that:
+- no other process works in the run directory (each run holds a lock on `.bpk.lock` while it
+  works);
+- the archived inputs match their sha256 in `provenance.json`;
+- the chain was sampled with the same walkers, seeds, start and moves;
+- the log posterior recomputed at the last saved walker positions matches the values stored
+  in the chain, within 10⁻⁶ nats + 10⁻⁷ × its size (rounding differs with the batch size and
+  the CPU). Otherwise the emulator, the data or the code changed, and continuing would mix
+  two posteriors in one chain.
+
+`status.json` and `provenance.json` record each resumption (time, command, package
+versions), and the summary says where the chain was continued. Runs written by earlier
+versions, which do not store what resuming needs, are refused. The emulators are loaded with
+joblib (pickle): resume only runs you trust. Where file locks are unsupported (some network
+file systems), runs go ahead unlocked and `bpk resume` warns; make sure the run has really
+stopped.
+
 ## Emulator error and small designs
 
 With few design points per parameter, the emulator's error bars are often too small. The
@@ -675,11 +737,12 @@ truncated (and renormalized).
 
 ## Outputs
 
-Each run creates a new directory; existing runs are never overwritten.
+Each run creates a new directory, and a completed run is never changed. `bpk resume`
+finishes an interrupted run in its own directory, and extends a run into a new one.
 
 | Path | Content |
 | --- | --- |
-| `status.json`, `run.log` | Run status (running / completed / failed), stage timings, log with tracebacks |
+| `status.json`, `run.log` | Run status (running / completed / failed / interrupted), stage timings, warnings, resumptions; log with tracebacks |
 | `summary.md` | Report: warnings, inputs, coverage, emulator, validation, sampler diagnostics, posterior, closure, posterior predictive, assumptions |
 | `config/original.yaml`, `config/resolved.yaml` | Original configuration; resolved configuration with all defaults (rerunnable) |
 | `inputs/` | Copies of all input files |
@@ -703,6 +766,7 @@ Emulators are saved with joblib. Load only files you trust.
 import bayesian_pocketknife as bpk
 
 record = bpk.run_analysis("examples/synthetic/config.yaml")   # same as `bpk run`
+longer = bpk.resume_run(record.run_dir, nsteps=10000)          # same as `bpk resume --nsteps`
 
 # Or step by step:
 config = bpk.load_config("examples/synthetic/config.yaml")
@@ -733,7 +797,7 @@ statistical model.
 ## Tests
 
 ```bash
-pytest -q        # about 15 s
+pytest -q        # about 1.5 minutes
 ```
 
 The suite checks:
@@ -746,7 +810,10 @@ The suite checks:
   case that needs the log-determinant and a posterior with a trap optimum in a corner;
 - **closure:** the synthetic example's emulator posterior against the exact-simulator
   posterior;
-- **reproducibility:** a run repeated from its archived configuration matches bit for bit.
+- **reproducibility:** a run repeated from its archived configuration matches bit for bit;
+- **resuming:** runs interrupted during sampling, during the optimized start, or after
+  inference, then resumed, match uninterrupted runs bit for bit, and an extended run matches
+  a fresh longer run.
 
 ## Limitations
 
@@ -759,6 +826,8 @@ The suite checks:
   Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single
   check, not a calibration study.
+- **Resuming.** Only `bpk run` can be resumed; an interrupted `bpk closure` or
+  `bpk sensitivity` is rerun.
 
 ## License
 

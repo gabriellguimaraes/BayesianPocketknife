@@ -5,6 +5,7 @@ Typical Python use::
     import bayesian_pocketknife as bpk
 
     record = bpk.run_analysis("config.yaml")          # full analysis into a run directory
+    record = bpk.resume_run(record.run_dir, nsteps=8000)  # its chain continued, in a new run directory
 
     config = bpk.load_config("config.yaml")           # or step by step
     data = bpk.load_dataset(config)
@@ -16,19 +17,19 @@ Typical Python use::
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .closure import ClosureRecord, run_closure
 from .config import Config, load_config
 from .sensitivity import SensitivityResult, run_sensitivity
 from .data import Dataset, Parameter, TrainingData, load_dataset
 from .emulator import PCAGPEmulator, Prediction, output_scale_for
-from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning
+from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning, RunInterrupted
 from .inference import EmceeResult, run_emcee
 from .likelihood import Problem, gaussian_loglike
 from .priors import Distribution, Prior, UniformPrior
 from .predictive import PosteriorPredictive, posterior_predictive
-from .runner import RunRecord, check_inputs, run_analysis
+from .runner import RunRecord, check_inputs, resume_run, run_analysis
 from .validation import ValidationResult, design_coverage, holdout_split, validate_holdout
 
 __all__ = [
@@ -47,6 +48,7 @@ __all__ = [
     "Prediction",
     "Problem",
     "RunRecord",
+    "RunInterrupted",
     "TrainingData",
     "UniformPrior",
     "Prior",
@@ -60,6 +62,7 @@ __all__ = [
     "load_config",
     "load_dataset",
     "posterior_predictive",
+    "resume_run",
     "run_analysis",
     "run_closure",
     "run_sensitivity",
