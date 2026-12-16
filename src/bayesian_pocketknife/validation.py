@@ -22,7 +22,14 @@ from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
 from .data import Dataset, TrainingData
-from .emulator import PCAGPEmulator, Prediction, check_pca_components, output_scale_for
+from .emulator import (
+    PCAGPEmulator,
+    Prediction,
+    check_pca_components,
+    ignored_noise_error,
+    ignored_noise_message,
+    output_scale_for,
+)
 from .errors import ConfigError, PocketknifeWarning
 
 #: Heuristic thresholds (recorded in outputs).
@@ -104,6 +111,9 @@ class ValidationResult:
     by_point: pd.DataFrame
     component_truth: np.ndarray = field(repr=False)
     cross_validation: pd.DataFrame | None = None
+    #: True with training noise correlated between design points: ``prediction`` is then of the noisy
+    #: held-out values (their noise is correlated with the training noise) and already includes it.
+    prediction_includes_target_noise: bool = False
 
     @property
     def target_se(self) -> np.ndarray:
@@ -115,6 +125,8 @@ class ValidationResult:
     @property
     def comparison_sd(self) -> np.ndarray:
         """Standard deviation of (simulated - predicted mean): emulator sd combined with target noise."""
+        if self.prediction_includes_target_noise:
+            return self.prediction.sd
         return np.sqrt(self.prediction.sd**2 + self.target_se**2)
 
     def predictions_table(self) -> pd.DataFrame:
@@ -147,6 +159,7 @@ class ValidationResult:
             directory / "predictions.npz",
             train_ids=np.array(self.train_ids, dtype=str),
             noisy=np.array(self.test.output_se is not None),
+            prediction_includes_target_noise=np.array(self.prediction_includes_target_noise),
             design_ids=np.array(self.test.design_ids),
             observable_ids=np.array(self.test.observable_ids),
             parameter_names=np.array(self.test.parameter_names),
@@ -169,8 +182,8 @@ class ValidationResult:
     def load(cls, directory: str | Path, emulator: PCAGPEmulator) -> ValidationResult:
         """Read a result written by :meth:`save`; ``emulator`` is the holdout emulator, loaded separately.
 
-        The noise correlations of the held-out points are not stored (they are only used while
-        validating), so the loaded ``test.output_corr`` is None.
+        The noise correlations and factors of the held-out points are not stored (they are only used
+        while validating), so the loaded ``test.output_corr`` and ``test.output_noise_factor`` are None.
         """
         directory = Path(directory)
         with np.load(directory / "predictions.npz") as saved:
@@ -205,6 +218,7 @@ class ValidationResult:
             by_point=table("metrics_by_point.csv"),
             component_truth=arrays["component_simulated"],
             cross_validation=table("cross_validation.csv") if cross_validation.is_file() else None,
+            prediction_includes_target_noise=bool(arrays.get("prediction_includes_target_noise", False)),
         )
 
 
@@ -220,7 +234,13 @@ def validate_holdout(
     train_ids, test_ids = holdout_split(training.design_ids, fraction, split_seed)
     train, test = training.subset(train_ids), training.subset(test_ids)
     emulator = PCAGPEmulator(settings, seed=fit_seed).fit(train, output_scale_for(settings, measurement_cov))
-    prediction = emulator.predict(test.design)
+    # With noise correlated between design points, the held-out values' noise is correlated with the
+    # training noise: predict the noisy values themselves, given the noisy training values.
+    shared = test.output_noise_factor is not None
+    if shared:
+        prediction = emulator.predict(test.design, noise_factor=test.output_noise_factor)
+    else:
+        prediction = emulator.predict(test.design)
     component_truth, residual_truth = emulator.transform_outputs(test.outputs)
     metrics, by_observable, by_point = _holdout_metrics(
         emulator, train, test, prediction, component_truth, residual_truth, measurement_cov
@@ -234,6 +254,7 @@ def validate_holdout(
         by_observable=by_observable,
         by_point=by_point,
         component_truth=component_truth,
+        prediction_includes_target_noise=shared,
     )
 
 
@@ -242,6 +263,9 @@ def _noise_covariances(data: TrainingData) -> np.ndarray:
     n, m = data.outputs.shape
     if data.output_se is None:
         return np.zeros((n, m, m))
+    if data.output_noise_factor is not None:
+        F = np.asarray(data.output_noise_factor)
+        return np.einsum("ilr,iqr->ilq", F, F)
     se = np.asarray(data.output_se)
     corr = np.broadcast_to(np.eye(m) if data.output_corr is None else data.output_corr, (n, m, m))
     return se[:, :, None] * corr * se[:, None, :]
@@ -264,6 +288,13 @@ def cross_validate(
     chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a calibrated emulator its mean over
     points is m (chi2/m = 1); an excess means the likelihood is too narrow there and the posterior is
     likely overconfident.  Scale parameters are taken at 1.
+
+    With training noise correlated between design points, a point's noise is correlated with the
+    noise of the other folds, so the emulator predicts the point's noisy value given them, and S is
+    that prediction's covariance (with the emulator uncertainty off: only its part driven by the
+    noise, ``PCAGPEmulator.noise_covariance``). That combination cannot see the error the shared noise
+    leaves in the latent emulator mean, which the likelihood ignores: its size is measured instead
+    (``ignored_noise_error``, at each fold's held-out points) and reported in a warning.
     """
     n, m = training.outputs.shape
     order = np.random.default_rng([split_seed, 1]).permutation(n)
@@ -275,13 +306,24 @@ def cross_validate(
     C = np.asarray(measurement_cov)
     ids = np.array(training.design_ids)
     rows = []
+    ignored: list[np.ndarray] = []
     for k in range(folds):
         test = np.flatnonzero(fold == k)
         emulator = PCAGPEmulator(settings, seed=int(seeds[k])).fit(training.subset(ids[fold != k].tolist()),
                                                                    output_scale)
-        prediction = emulator.predict(training.design[test])
+        shared = training.output_noise_factor is not None
+        if shared:
+            prediction = emulator.predict(training.design[test], noise_factor=training.output_noise_factor[test])
+        else:
+            prediction = emulator.predict(training.design[test])
+        if shared and not emulator_uncertainty:
+            noise_part = emulator.noise_covariance(training.design[test], training.output_noise_factor[test])
+            ignored.append(emulator.noise_covariance(training.design[test]))
         for j, i in enumerate(test):
-            S = noise[i] + (prediction.cov[j] if emulator_uncertainty else 0.0)
+            if shared:
+                S = prediction.cov[j] if emulator_uncertainty else noise_part[j]
+            else:
+                S = noise[i] + (prediction.cov[j] if emulator_uncertainty else 0.0)
             A = np.linalg.inv(C + S)
             e = training.outputs[i] - prediction.mean[j]
             AS = A @ S
@@ -322,6 +364,12 @@ def cross_validate(
             + ("" if emulator_uncertainty else ", or include the emulator uncertainty in the likelihood")
         )
         _warn(metrics["warning"])
+    if ignored:
+        metrics["ignored_shared_noise_error"] = ignored_noise_error(
+            np.concatenate(ignored), C, training.observable_ids
+        )
+        metrics["caveat"] = ignored_noise_message(metrics["ignored_shared_noise_error"])
+        warnings.warn(metrics["caveat"], PocketknifeWarning, stacklevel=2)
     return metrics, table
 
 
@@ -334,14 +382,18 @@ def _chi2_band(total: float, dof: int) -> dict[str, Any]:
 
 def _holdout_metrics(emulator, train, test, prediction, component_truth, residual_truth, measurement_cov):
     """Held-out metrics.  With noisy training data the held-out targets are themselves noisy: every
-    comparison adds the target's own noise variance (supplied standard errors) to the predicted one."""
+    comparison adds the target's own noise variance (supplied standard errors) to the predicted one.
+    With noise correlated between design points, ``prediction`` is already of the noisy held-out
+    values (see :meth:`PCAGPEmulator.predict` with ``noise_factor``) and includes their noise."""
     obs_ids = test.observable_ids
     n_test, m = test.outputs.shape
     noisy = test.output_se is not None
+    factor = test.output_noise_factor
+    included = factor is not None
     target_se = np.asarray(test.output_se) if noisy else np.zeros_like(test.outputs)
     error = test.outputs - prediction.mean
     sd = prediction.sd
-    z = error / np.sqrt(sd**2 + target_se**2)
+    z = error / (sd if included else np.sqrt(sd**2 + target_se**2))
     train_sd = train.outputs.std(axis=0, ddof=1)
     baseline = test.outputs - train.outputs.mean(axis=0)
 
@@ -365,14 +417,15 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
     u, v = prediction.component_mean, prediction.component_var
     k = u.shape[1]
     target_corr = test.output_corr  # the held-out points' own noise correlation (shared or per point)
-    target_component_var = emulator.component_noise_variance(target_se, target_corr) if noisy else np.zeros_like(v)
+    target_component_var = (emulator.component_noise_variance(target_se, target_corr) if noisy and not included
+                            else np.zeros_like(v))
     component_z2 = (component_truth - u) ** 2 / (v + target_component_var)
     retained = _chi2_band(float(component_z2.sum()), n_test * k)
     retained["rms_z_by_component"] = np.sqrt(component_z2.mean(axis=0)).tolist()
 
     # Discarded components: held-out projection residual vs training-residual covariance.
     S = emulator.truncation_cov_standardized
-    target_residual_var = (emulator.residual_noise_variance(target_se, target_corr) if noisy
+    target_residual_var = (emulator.residual_noise_variance(target_se, target_corr, noise_factor=factor) if noisy
                            else np.zeros_like(residual_truth))
     trace = float(np.trace(S))
     expected_energy = trace + float(target_residual_var.sum(axis=1).mean())
@@ -425,7 +478,9 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
             "fraction_within_2sd": float((np.abs(z) <= 1.96).mean()),
             "n_values": int(z.size),
             "note": "observables are correlated; the effective number of independent checks is smaller"
-            + ("; z includes the held-out targets' own noise" if noisy else ""),
+            + ("; z includes the held-out targets' own noise" if noisy else "")
+            + ("; predictions are of the noisy held-out values, given the training values their noise is "
+               "correlated with" if included else ""),
         },
         "retained_components": retained,
         "truncation": truncation,
@@ -443,7 +498,12 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
             "note": "emulator mean error in units of the measurement covariance; << 1 means "
             "emulator error is small compared with measurement uncertainty",
         }
-        if noisy:
+        if included:
+            metrics["error_vs_measurement"]["note"] += (
+                "; the errors are of predictions of the noisy held-out values, whose noise is correlated "
+                "with the training noise"
+            )
+        elif noisy:
             L_inv = np.linalg.solve(L, np.eye(m))
             C_inv = L_inv.T @ L_inv
             R = test.output_corr

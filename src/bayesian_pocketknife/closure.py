@@ -37,7 +37,13 @@ from scipy import stats
 
 from .config import Config, EmceeSettings, load_config
 from .data import Dataset, load_dataset
-from .emulator import PCAGPEmulator, check_pca_components, output_scale_for
+from .emulator import (
+    PCAGPEmulator,
+    check_pca_components,
+    ignored_noise_error,
+    ignored_noise_message,
+    output_scale_for,
+)
 from .errors import CalibrationCheckError, ConfigError, PocketknifeWarning
 from .inference import OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
 from .likelihood import Problem
@@ -68,6 +74,7 @@ class ClosureRecord(RunRecord):
     """Everything produced by one closure study; returned by :func:`run_closure`."""
 
     n_mocks: int = 0
+    ignored_noise: dict[str, Any] | None = None
     jobs: int = 1
     inference_settings: EmceeSettings | None = None
     folds: pd.DataFrame | None = None
@@ -152,6 +159,30 @@ def _target_noise_cov(dataset: Dataset, row: int) -> np.ndarray:
     return se[:, None] * corr * se[None, :]
 
 
+class NoisyTarget:
+    """An emulator predicting the simulated (noisy) values of one design point's random numbers.
+
+    With training noise correlated between design points, a mock built from design point i carries
+    i's noise, which is correlated with the noise of the emulator's training values.  At every
+    parameter point this predicts the simulated values *with that noise realization*, given the noisy
+    training values (``PCAGPEmulator.predict`` with i's noise factor).  The noise is taken as fixed
+    while the parameters move away from the design point, which holds while the posterior is narrow
+    compared with how fast the noise changes across the design.
+    """
+
+    def __init__(self, emulator, noise_factor: np.ndarray) -> None:
+        self.emulator = emulator
+        self.noise_factor = np.asarray(noise_factor, dtype=float)
+
+    def check_compatible(self, parameter_names, observable_ids) -> None:
+        self.emulator.check_compatible(parameter_names, observable_ids)
+
+    def predict(self, points):
+        points = np.atleast_2d(np.asarray(points, dtype=float))
+        factor = np.broadcast_to(self.noise_factor, (len(points),) + self.noise_factor.shape)
+        return self.emulator.predict(points, noise_factor=factor)
+
+
 def mock_problem(
     dataset: Dataset,
     emulator,
@@ -171,7 +202,19 @@ def mock_problem(
     measurement_cov = np.asarray(dataset.measurement_cov)
     noise = rng.standard_normal(dataset.n_observable)
     data = factors * dataset.simulations[row] + np.linalg.cholesky(measurement_cov) @ noise
-    cov = measurement_cov + factors[:, None] * _target_noise_cov(dataset, row) * factors[None, :]
+    if dataset.simulation_noise_factor is None:
+        cov = measurement_cov + factors[:, None] * _target_noise_cov(dataset, row) * factors[None, :]
+    else:
+        # The target's noise is correlated with the training noise: the emulator predicts the noisy
+        # values, and its covariance includes their noise.  With the emulator uncertainty off, only
+        # the noise-driven part of that covariance is kept, evaluated at the mock's design point.
+        factor = dataset.simulation_noise_factor[row : row + 1]
+        if emulator_uncertainty:
+            cov = measurement_cov
+        else:
+            noise = emulator.noise_covariance(dataset.design[row : row + 1], factor)[0]
+            cov = measurement_cov + factors[:, None] * noise * factors[None, :]
+        emulator = NoisyTarget(emulator, factor[0])
     problem = Problem(prior, emulator, data, cov, emulator_uncertainty=emulator_uncertainty,
                       observable_ids=dataset.observable_ids, scale_powers=dataset.scale_powers)
     return problem, truth
@@ -459,6 +502,14 @@ def _execute(record: ClosureRecord) -> None:
             ids = record.folds.loc[record.folds["fold"] != k, "design_id"].tolist()
             emulators.append(PCAGPEmulator(settings, seed=int(fold_seeds[k])).fit(training.subset(ids), output_scale))
             logger.info("fold %d: emulator fitted on %d points", k, len(ids))
+        if dataset.simulation_noise_factor is not None and not config.likelihood.emulator_uncertainty:
+            # The mocks cannot show the error the shared noise leaves in the latent emulator mean:
+            # measure it with each fold's emulator at its mocks' design points.
+            mocks = record.folds[record.folds["mock"] >= 0]
+            covs = [emulators[int(r.fold)].noise_covariance(dataset.design[i:i + 1])[0] for i, r in mocks.iterrows()]
+            record.ignored_noise = ignored_noise_error(np.array(covs), dataset.measurement_cov, dataset.observable_ids)
+            _write_json(run_dir / "closure" / "ignored_shared_noise_error.json", record.ignored_noise)
+            warnings.warn(f"closure: {ignored_noise_message(record.ignored_noise)}", PocketknifeWarning, stacklevel=1)
 
     with _stage(record, "mocks"):
         chosen = record.folds[record.folds["mock"] >= 0].sort_values("mock")
@@ -590,7 +641,10 @@ def write_closure_summary(record: ClosureRecord) -> Path:
         f"(each mock is emulated without its own fold). Mock data: simulated outputs"
         + (" times scale factors drawn from the prior" if any(p.is_scale for p in d.parameters) else "")
         + " plus a draw from the measurement covariance"
-        + ("; the likelihood adds the target point's own simulation noise covariance."
+        + ("; the emulator predicts the target point's noisy values, given the training values its noise "
+           "is correlated with (the noise realization taken as fixed across the posterior)."
+           if d.simulation_noise_factor is not None
+           else "; the likelihood adds the target point's own simulation noise covariance."
            if d.simulation_se is not None else ".")
     )
     lines.append("")
@@ -599,6 +653,8 @@ def write_closure_summary(record: ClosureRecord) -> Path:
         f"{s.initialization}, moves {' + '.join(m.type for m in s.moves)}; emulator uncertainty "
         f"{'included' if record.config.likelihood.emulator_uncertainty else 'ignored'}."
     )
+    if record.ignored_noise is not None:
+        lines += ["", f"**Caveat:** {ignored_noise_message(record.ignored_noise)}."]
     if cal.get("weighting"):
         lines += ["", f"Prior weighting: the priors of the emulated parameters are not uniform, so each mock is "
                   f"weighted by the prior density at its truth; {cal['effective_mocks']:.1f} effective mocks "

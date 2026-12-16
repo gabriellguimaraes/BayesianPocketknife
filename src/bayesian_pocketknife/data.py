@@ -16,7 +16,10 @@ Training noise: with ``emulator.settings.training_noise`` set to
 carries a ``standard_error`` column (the standard error of each simulated value as an
 estimate of the simulator mean); the correlated mode adds the noise correlation between
 observables (``simulation_correlation.csv``): one matrix shared by all design points, or,
-with a ``design_id`` column, one matrix per design point.
+with a ``design_id`` column, one matrix per design point.  ``design_correlated_standard_errors``
+also correlates the noise between design points (common random numbers): an HDF5 file gives
+the correlation of all design points and observables in factored form (see
+:func:`load_simulation_noise_factor`).
 With ``deterministic`` a ``standard_error`` column is rejected rather than ignored.
 """
 
@@ -30,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+import h5py
 import numpy as np
 import pandas as pd
 import yaml
@@ -42,7 +46,14 @@ from .priors import Distribution
 if TYPE_CHECKING:
     from .config import Config
 
-NOISE_MODES = ("deterministic", "independent_standard_errors", "correlated_standard_errors")
+NOISE_MODES = (
+    "deterministic",
+    "independent_standard_errors",
+    "correlated_standard_errors",
+    "design_correlated_standard_errors",
+)
+#: The datasets of the HDF5 training-noise correlation file (design_correlated_standard_errors).
+NOISE_FACTOR_DATASETS = ("design_id", "observable_id", "factor")
 #: Largest accepted |R_ii - 1|, |R_ij - R_ji| and negative eigenvalue of a supplied correlation matrix.
 CORRELATION_TOLERANCE = 1e-8
 PARAMETER_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.\-]*$"
@@ -119,6 +130,10 @@ class TrainingData:
     #: Noise correlation between observables: (m, m) shared by all points, (n_design, m, m) per point,
     #: or None (independent noise).
     output_corr: np.ndarray | None = None
+    #: Noise correlated between design points too, (n_design, m, r) in output units: the noise of
+    #: value (i, l) is F[i, l] . xi with xi ~ N(0, I_r) shared by all design points, so
+    #: Cov(noise_il, noise_jq) = F[i, l] . F[j, q] and |F[i, l]| = output_se[i, l].  None otherwise.
+    output_noise_factor: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         n, p, m = len(self.design_ids), len(self.parameter_names), len(self.observable_ids)
@@ -138,6 +153,15 @@ class TrainingData:
                 raise ValueError(
                     f"noise correlation has shape {self.output_corr.shape}, expected {(m, m)} (shared) "
                     f"or {(n, m, m)} (per design point)"
+                )
+        if self.output_noise_factor is not None:
+            if self.output_se is None:
+                raise ValueError("a noise factor requires output standard errors")
+            if self.output_corr is not None:
+                raise ValueError("give either a noise correlation matrix or a noise factor, not both")
+            if self.output_noise_factor.ndim != 3 or self.output_noise_factor.shape[:2] != (n, m):
+                raise ValueError(
+                    f"noise factor has shape {self.output_noise_factor.shape}, expected {(n, m)} + (rank,)"
                 )
 
     @property
@@ -160,6 +184,7 @@ class TrainingData:
             output_se=None if self.output_se is None else self.output_se[rows],
             output_corr=self.output_corr if self.output_corr is None or self.output_corr.ndim == 2
             else self.output_corr[rows],
+            output_noise_factor=None if self.output_noise_factor is None else self.output_noise_factor[rows],
         )
 
 
@@ -180,6 +205,8 @@ class Dataset:
     simulation_se: np.ndarray | None = None
     #: Training-noise correlation between observables: (m, m) shared, (n_design, m, m) per point, or None.
     simulation_corr: np.ndarray | None = None
+    #: Training noise correlated between design points: (n_design, n_observable, r), see TrainingData.
+    simulation_noise_factor: np.ndarray | None = None
     simulation_corr_info: dict[str, Any] | None = None
     covariance_info: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
@@ -256,6 +283,7 @@ class Dataset:
             outputs=self.simulations,
             output_se=self.simulation_se,
             output_corr=self.simulation_corr,
+            output_noise_factor=self.simulation_noise_factor,
         )
 
     def ordering(self) -> dict[str, list[str]]:
@@ -905,6 +933,126 @@ def load_simulation_correlation(
     return _readonly(corr[0]), info
 
 
+def _h5_ids(path: Path, data: Any, name: str) -> list[str]:
+    values = data[()]
+    if np.ndim(values) != 1 or len(values) == 0:
+        raise InputError(f"{path}: dataset {name!r} must be a non-empty 1-D array of identifiers")
+    if values.dtype.kind == "O" or values.dtype.kind == "S":
+        try:
+            ids = [v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in values]
+        except UnicodeDecodeError:
+            raise InputError(f"{path}: dataset {name!r} holds identifiers that are not UTF-8") from None
+    elif values.dtype.kind == "U":
+        ids = [str(v) for v in values]
+    else:
+        raise InputError(f"{path}: dataset {name!r} must hold strings, not {values.dtype}")
+    empty = [k for k, v in enumerate(ids) if not v.strip()]
+    if empty:
+        raise InputError(f"{path}: dataset {name!r} has empty identifier(s) at position(s) {_preview(empty)}")
+    duplicated = sorted(v for v, count in Counter(ids).items() if count > 1)
+    if duplicated:
+        raise InputError(f"{path}: duplicate {name}(s) {_preview(duplicated)}")
+    return ids
+
+
+def load_simulation_noise_factor(
+    path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], simulation_se: np.ndarray
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Read the training-noise correlation between all design points and observables (HDF5).
+
+    The file holds exactly three datasets: ``design_id`` (n,) and ``observable_id`` (m,) strings,
+    and ``factor`` (n, m, r) floats.  The noise correlation of values (i, l) and (j, q) is
+    ``f_il . f_jq / (|f_il| |f_jq|)``: any factor F with F F^T proportional to the noise
+    covariance, such as the deviations of B independent banks from their mean, or an eigen- or
+    Cholesky factor of a full correlation matrix.  Only directions matter; the standard errors
+    come from ``simulations.csv``.  Every design point and observable is required, in any order.
+
+    Returns the factor in output units, (n_design, m, r) in canonical order, scaled so that
+    ``|F[i, l]| = simulation_se[i, l]``, and a summary.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise InputError(f"simulation correlation file not found: {path}")
+    try:
+        handle = h5py.File(path, "r")
+    except OSError as error:
+        raise InputError(
+            f"{path}: cannot read as HDF5 ({error}); training_noise 'design_correlated_standard_errors' "
+            "needs an HDF5 file with datasets design_id, observable_id and factor"
+        ) from None
+    with handle:
+        names = sorted(handle.keys())
+        missing = [n for n in NOISE_FACTOR_DATASETS if n not in names]
+        if missing:
+            raise InputError(f"{path}: missing dataset(s) {missing}; found {names}")
+        extra = [n for n in names if n not in NOISE_FACTOR_DATASETS]
+        if extra:
+            raise InputError(f"{path}: unsupported entries {_preview(extra)}: remove them; they are never ignored")
+        for name in NOISE_FACTOR_DATASETS:
+            if not isinstance(handle[name], h5py.Dataset):
+                raise InputError(f"{path}: {name!r} must be a dataset, not a group")
+        file_designs = _h5_ids(path, handle["design_id"], "design_id")
+        file_observables = _h5_ids(path, handle["observable_id"], "observable_id")
+        raw = handle["factor"][()]
+    if raw.dtype.kind not in "fiu":
+        raise InputError(f"{path}: dataset 'factor' must hold numbers, not {raw.dtype}")
+    expected = (len(file_designs), len(file_observables))
+    if raw.ndim != 3 or raw.shape[:2] != expected or raw.shape[2] < 1:
+        raise InputError(
+            f"{path}: dataset 'factor' has shape {raw.shape}; expected (n_design_id, n_observable_id, rank) = "
+            f"{expected} + (r,) with r >= 1"
+        )
+    raw = np.asarray(raw, dtype=float)
+    if not np.all(np.isfinite(raw)):
+        i, l, _ = (int(x[0]) for x in np.nonzero(~np.isfinite(raw)))
+        raise InputError(f"{path}: non-finite factor entries, e.g. for ({file_designs[i]!r}, {file_observables[l]!r})")
+    _check_known(file_designs, design_ids, path, "design_id")
+    _check_known(file_observables, observable_ids, path, "observable_id")
+    for what, have, known in (("design_id", file_designs, design_ids), ("observable_id", file_observables,
+                                                                          observable_ids)):
+        absent = [k for k in known if k not in set(have)]
+        if absent:
+            raise InputError(f"{path}: every {what} is required; missing {_preview(absent)}")
+    d_index = {d: k for k, d in enumerate(file_designs)}
+    o_index = {o: k for k, o in enumerate(file_observables)}
+    factor = raw[[d_index[d] for d in design_ids]][:, [o_index[o] for o in observable_ids]]
+
+    se = np.asarray(simulation_se, dtype=float)
+    norm = np.sqrt((factor**2).sum(axis=2))
+    lacking = (norm == 0) & (se > 0)
+    if lacking.any():
+        i, l = (int(x[0]) for x in np.nonzero(lacking))
+        raise InputError(
+            f"{path}: the factor of ({design_ids[i]!r}, {observable_ids[l]!r}) is zero, but its standard error is "
+            f"{se[i, l]:.6g}; its noise correlation is undefined ({int(lacking.sum())} such value(s))"
+        )
+    unit = np.divide(factor, norm[:, :, None], out=np.zeros_like(factor), where=norm[:, :, None] > 0)
+    # Mean correlation of each observable's noise between distinct design points:
+    # sum_{i != j} u_i . u_j = |sum_i u_i|^2 - sum_i |u_i|^2.
+    n, m, r = unit.shape
+    present = (norm > 0).sum(axis=0)
+    total = ((unit.sum(axis=0)) ** 2).sum(axis=1)
+    pairs = present * (present - 1)
+    between = np.divide(total - present, pairs, out=np.full(m, np.nan), where=pairs > 0)
+    finite = between[np.isfinite(between)]
+    info: dict[str, Any] = {
+        "between_design_points": True,
+        "form": "factor",
+        "rank": int(r),
+        "file_shape": list(raw.shape),
+        "mean_between_design_point_correlation": (
+            {"min": float(finite.min()), "median": float(np.median(finite)), "max": float(finite.max())}
+            if finite.size else None
+        ),
+        "mean_between_design_point_correlation_by_observable": dict(
+            zip(observable_ids, [None if not np.isfinite(b) else float(b) for b in between])
+        ),
+        "note": "correlation = normalized factor rows; their scale comes from the standard errors in "
+        "simulations.csv",
+    }
+    return _readonly(se[:, :, None] * unit), info
+
+
 def load_truth(path: Path, parameters: Sequence[Parameter]) -> dict[str, float]:
     """Read ``truth.yaml`` (generating parameters of a synthetic closure example)."""
     path = Path(path)
@@ -938,10 +1086,14 @@ def load_dataset(config: Config) -> Dataset:
     simulations, simulation_se = load_simulations(
         paths["simulations"], design_ids, observable_ids, training_noise
     )
-    simulation_corr, simulation_corr_info = None, None
+    simulation_corr, simulation_noise_factor, simulation_corr_info = None, None, None
     if training_noise == "correlated_standard_errors":
         simulation_corr, simulation_corr_info = load_simulation_correlation(
             paths["simulation_correlation"], observable_ids, design_ids
+        )
+    elif training_noise == "design_correlated_standard_errors":
+        simulation_noise_factor, simulation_corr_info = load_simulation_noise_factor(
+            paths["simulation_correlation"], observable_ids, design_ids, simulation_se
         )
     mode = config.likelihood.measurement_covariance
     measurement, standard_errors = load_measurements(paths["measurements"], observable_ids, mode)
@@ -964,6 +1116,7 @@ def load_dataset(config: Config) -> Dataset:
         truth=truth,
         simulation_se=simulation_se,
         simulation_corr=simulation_corr,
+        simulation_noise_factor=simulation_noise_factor,
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,
         sources=paths,

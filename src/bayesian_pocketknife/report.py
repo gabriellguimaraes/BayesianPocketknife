@@ -38,6 +38,17 @@ NOISY_ASSUMPTIONS = {
         "points, whose variation across the design is then neglected, or one matrix per design point); "
         "noise is independent between design points. " + _NOISY_COMMON
     ),
+    "design_correlated_standard_errors": (
+        "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors, "
+        "correlated between observables and between design points (common random numbers) as given by the "
+        "supplied factor, treated as known. The projected noise covariance between design points is the "
+        "fixed GP observation noise of each retained component; the emulator covariance is the error "
+        "covariance of these per-component predictions, including the noise correlations between "
+        "components. The expected noise contribution to the centred training residuals is subtracted from "
+        "the truncation covariance. The emulator predicts the latent mean. Validation, cross-validation and "
+        "closure mocks compare held-out simulations with predictions of their noisy values, given the "
+        "training values their noise is correlated with."
+    ),
 }
 ASSUMPTIONS = [
     "Independent uniform priors on finite intervals.",  # replaced per run by _prior_assumption
@@ -148,7 +159,8 @@ def plot_validation(record: RunRecord, path: Path) -> str:
     fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 2.6 * nrows), squeeze=False)
     flat = axes.ravel()
     sd, se = result.prediction.sd, result.target_se
-    noisy = result.test.output_se is not None
+    included = result.prediction_includes_target_noise
+    noisy = result.test.output_se is not None and not included
     for j, obs in enumerate(result.test.observable_ids):
         ax = flat[j]
         truth, mean = result.test.outputs[:, j], result.prediction.mean[:, j]
@@ -169,6 +181,7 @@ def plot_validation(record: RunRecord, path: Path) -> str:
     fig.suptitle(
         "Held-out emulator predictions (±2 sd) vs simulator outputs"
         + (" (±2 standard errors); z includes both" if noisy else "")
+        + ("; predictions of the noisy values, given the training noise" if included else "")
     )
     fig.supxlabel("simulated", fontsize=9)
     fig.supylabel("predicted", fontsize=9)
@@ -374,9 +387,13 @@ def _section_emulator(record: RunRecord) -> list[str]:
     noise = meta["training_noise"]
     if noise["mode"] != "deterministic":
         lines.append("")
+        shared = noise["mode"] == "design_correlated_standard_errors"
         lines.append(
-            f"Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise "
-            f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
+            ("Training noise: supplied standard errors, correlated between design points (factor of rank "
+             f"{noise['noise_correlation']['rank']}); the projected noise covariance between design points is "
+             "fixed GP observation noise. Mean noise " if shared else
+             "Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise ")
+            + f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
             f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
             f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
             f"contribution ({_fmt(noise['truncation_noise_trace_removed'], 3)})."
@@ -386,6 +403,8 @@ def _section_emulator(record: RunRecord) -> list[str]:
         row = {"component": gp["component"], "signal variance (normalized)": gp["signal_variance_normalized"]}
         if "training_noise_fraction_of_score_variance" in gp:
             row["noise / score variance"] = gp["training_noise_fraction_of_score_variance"]
+        if "training_noise_mean_between_point_correlation" in gp:
+            row["noise correlation between points"] = gp["training_noise_mean_between_point_correlation"]
         row.update({f"length scale {k}": v for k, v in gp["length_scales_unit_inputs"].items()})
         row["log marginal likelihood"] = gp["log_marginal_likelihood"]
         row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
@@ -405,7 +424,10 @@ def _section_validation(record: RunRecord) -> list[str]:
     lines.append(
         f"Fitted on {v['n_train']} training points, evaluated on {v['n_test']} held-out simulator runs."
         + (
-            " The held-out values are noisy: every comparison adds their own noise variance to the "
+            " The held-out values are noisy, and their noise is correlated with the training noise: every "
+            "comparison is with the prediction of the noisy values, given the training values."
+            if v.get("training_noise") == "design_correlated_standard_errors"
+            else " The held-out values are noisy: every comparison adds their own noise variance to the "
             "predicted one."
             if v.get("training_noise", "deterministic") != "deterministic"
             else ""
@@ -447,6 +469,8 @@ def _section_validation(record: RunRecord) -> list[str]:
             f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)})"
             + (". **Posteriors are likely overconfident; check with `bpk closure`.**" if "warning" in cv else ".")
         )
+        if "caveat" in cv:
+            lines.append(f"- **Caveat:** {cv['caveat']}.")
     columns = ["observable_id", "rmse_over_training_sd", "rms_z", "within_2sd", "n_test",
                "truncation_heldout_over_predicted"]
     if "rmse_over_measurement_sd" in record.validation.by_observable:

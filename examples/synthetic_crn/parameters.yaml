@@ -1,0 +1,16 @@
+schema_version: 1
+parameters:
+  - name: theta_1
+    label: Parameter 1
+    unit: dimensionless
+    prior:
+      distribution: uniform
+      minimum: 0
+      maximum: 1
+  - name: theta_2
+    label: Parameter 2
+    unit: dimensionless
+    prior:
+      distribution: uniform
+      minimum: 0
+      maximum: 2

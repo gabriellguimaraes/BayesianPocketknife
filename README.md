@@ -21,8 +21,8 @@ Features:
   component (scikit-learn, ARD Matérn-5/2). Predictions carry a full covariance across
   observables, including the PCA truncation error.
 - **Noisy training data.** Simulators that average over finitely many events can supply
-  standard errors, optionally with a correlation between observables. The emulator then
-  predicts the noise-free mean.
+  standard errors, optionally with a correlation between observables, or also between design
+  points (common random numbers). The emulator then predicts the noise-free mean.
 - **Validation.** A reproducible holdout split, with calibration metrics for the predictive
   uncertainty, plus a cross-validated check that warns when the emulator error is larger
   than the likelihood assumes.
@@ -99,6 +99,9 @@ less CPU.
 - [`examples/synthetic`](examples/synthetic/README.md): a two-parameter toy simulator with
   nine observables. It comes in two variants, diagonal and full measurement covariance,
   and is a closure test against a known truth.
+- [`examples/synthetic_crn`](examples/synthetic_crn/README.md): the same toy simulator with
+  noisy training data simulated with common random numbers, so the noise is correlated between
+  design points.
 - [`examples/trento_pbpb`](examples/trento_pbpb/README.md): TRENTo Pb–Pb initial conditions
   with seven parameters (proton and neutron Woods–Saxon radii and diffusenesses,
   reduced-thickness p, nucleon width w, fluctuation k) and 35 centrality-binned
@@ -116,6 +119,7 @@ All paths are resolved relative to the configuration file.
 | `observables.csv` | `observable_id,label,unit`, optional `group`; extra columns are kept as metadata |
 | `simulations.csv` | Long form: `design_id,observable_id,value`, plus `standard_error` when training noise is modelled. Every design × observable pair is required; no other columns |
 | `simulation_correlation.csv` | `correlated_standard_errors` only: `observable_id_i,observable_id_j,correlation`, every ordered pair. One training-noise correlation shared by all design points or, with an extra `design_id` column, one per design point (every design point required) |
+| `simulation_correlation.h5` | `design_correlated_standard_errors` only: the training-noise correlation between all design points and observables, as a factor (see [Noise correlated between design points](#noise-correlated-between-design-points-common-random-numbers)) |
 | `measurements.csv` | `observable_id,value,standard_error` (diagonal mode), or `observable_id,value` (full mode) |
 | `measurement_covariance.csv` | Full mode only: `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal |
 | `truth.yaml` | Optional, for closure tests: `schema_version: 1`, `parameters: {name: value}` |
@@ -176,7 +180,8 @@ inputs:                       # parameters, design, observables, simulations, me
   simulations: simulations.csv
   measurements: measurements.csv
   measurement_covariance: null   # required iff likelihood.measurement_covariance is "full"
-  simulation_correlation: null   # required iff training_noise is "correlated_standard_errors"
+  simulation_correlation: null   # required iff training_noise is "correlated_standard_errors" (CSV)
+                                 # or "design_correlated_standard_errors" (HDF5)
   truth: truth.yaml              # optional
 emulator:
   backend: sklearn            # only
@@ -187,7 +192,8 @@ emulator:
     output_scaling: standard         # or: measurement_sd (see "Output scaling")
     kernel: matern52                 # only
     optimizer_restarts: 3
-    training_noise: deterministic    # or: independent_standard_errors, correlated_standard_errors
+    training_noise: deterministic    # or: independent_standard_errors, correlated_standard_errors,
+                                     #     design_correlated_standard_errors
     truncation_error: training_residual   # only
     jitter: 1.0e-8                   # numerical regularization, not noise
 validation:
@@ -346,8 +352,9 @@ overfit. Three settings of `emulator.settings.training_noise` cover this:
 | `deterministic` | `value` only | exact simulator evaluations |
 | `independent_standard_errors` | `value`, `standard_error` | independent Gaussian noise per value |
 | `correlated_standard_errors` | as above, plus `simulation_correlation.csv` | Gaussian noise with that correlation between observables at every design point |
+| `design_correlated_standard_errors` | as above, plus `simulation_correlation.h5` | Gaussian noise correlated between observables and between design points (see [below](#noise-correlated-between-design-points-common-random-numbers)) |
 
-Noise is treated as known, and it is independent between design points.
+Noise is treated as known. In the first three settings it is independent between design points.
 - **In the GPs.** At each design point the noise is projected onto every retained principal
   component, and that projected variance becomes the component's GP observation noise. The
   GPs therefore predict the noise-free simulator mean.
@@ -374,6 +381,85 @@ d000,mult_0_5,mult_5_10,0.31
 ```
 
 With per-point matrices, each held-out point in the validation uses its own matrix.
+
+### Noise correlated between design points (common random numbers)
+
+A simulator run at every design point with the *same* random numbers (common random numbers,
+CRN), such as nuclei_sampler's `inverse_cdf_v1` placement with a synchronized TRENTo, produces
+noise that is correlated between design points: neighbouring points see nearly the same
+fluctuations. Differences between design points are then much less noisy than the values
+themselves. Use `training_noise: design_correlated_standard_errors`.
+
+**Input.** `standard_error` stays in `simulations.csv`. The correlation goes in an HDF5 file
+with exactly three datasets:
+
+| Dataset | Shape | Content |
+| --- | --- | --- |
+| `design_id` | (n,) strings | every design point, in any order |
+| `observable_id` | (m,) strings | every observable, in any order |
+| `factor` | (n, m, r) floats | the noise of value (i, l) is `factor[i, l] · ξ`, with ξ ~ N(0, I_r) shared by all values |
+
+The correlation between values (i, l) and (j, q) is the cosine of `factor[i, l]` and
+`factor[j, q]`. Only these directions are used; the size of the noise comes from
+`standard_error`. The factor form scales to large designs: its size grows as n·m·r, while a
+full correlation matrix would grow as (n·m)².
+
+- **From banks.** If each design point is simulated as B banks (sub-batches), and bank b uses
+  the same random numbers at every design point, the value is the mean over banks and
+  `factor[i, :, b]` = (bank-b value − mean) / √(B(B − 1)). The correlation is then estimated from
+  B banks, and its accuracy improves with B.
+- **From a full correlation matrix** C of the n·m values (rows in design-major order):
+  ```python
+  eigval, eigvec = np.linalg.eigh(C)
+  keep = eigval > 1e-12 * eigval.max()
+  factor = (eigvec[:, keep] * np.sqrt(eigval[keep])).reshape(n, m, -1)
+  ```
+- **Writing the file** with h5py:
+  ```python
+  with h5py.File("simulation_correlation.h5", "w") as f:
+      f.create_dataset("design_id", data=design_ids, dtype=h5py.string_dtype())
+      f.create_dataset("observable_id", data=observable_ids, dtype=h5py.string_dtype())
+      f.create_dataset("factor", data=factor)
+  ```
+
+**How it is used.**
+- **Centring.** The emulator centres the outputs on their training mean, and with CRN that
+  mean carries the shared part of the noise. The latent prediction removes this offset and
+  includes its uncertainty. So the emulator's uncertainty on absolute levels stays about as
+  large as the shared noise, which no number of design points averages away. Its dependence on
+  the parameters, which CRN makes precise, is learned well.
+- **GPs.** Each retained component's GP has the projected noise covariance between design
+  points as its observation noise. The predictive covariance is the error covariance of these
+  per-component predictions under the noise model. It therefore keeps the noise correlations
+  between components and with the directions outside them.
+- **Validation, cross-validation and closure.** A held-out point's noise is correlated with the
+  training noise, so the emulator has already partly absorbed it. These checks therefore
+  compare held-out simulations with predictions of their *noisy* values, given the training
+  values. For closure mocks the noise realization of the mock's design point is taken as fixed
+  across the posterior. With `likelihood.emulator_uncertainty: false`, these checks keep only
+  the noise-driven part of the covariance (`emulator.noise_covariance`).
+- **Keep the emulator uncertainty on.** The shared noise leaves an error in the latent emulator
+  mean about as large as the noise itself, and the emulator uncertainty is what carries it into
+  the likelihood. With it off, closure and cross-validation cannot show what is lost: their
+  held-out targets share the training noise. BPK then measures the ignored error instead, with
+  the fold emulators at the held-out points: its variance relative to the measurement variance
+  per observable, and the χ²/m it would add at the true parameters. It reports these in a
+  warning, the run summary and the closure summary (`ignored_shared_noise_error` in the
+  cross-validation metrics and in `closure/ignored_shared_noise_error.json`). On the toy
+  example: 0.4× the measurement variance (median), up to 1.6×, adding about 0.45 to χ²/m.
+- **Sensitivity draws** (`emulator_draws`) use one draw of the shared noise for all components,
+  so they have the same correlations between components as the predictive covariance.
+
+**What to expect.** On the CRN toy example (noise correlated 0.80–0.98 between design points on average),
+the emulator's latent predictions are calibrated against the true noise-free simulator (RMS z
+≈ 1.0–1.1 over noise realizations, at most 1.3 for any observable). The same data declared as `independent_standard_errors`
+give RMS z ≈ 2.4–2.9: the posteriors would be overconfident.
+
+**Caveat: PCA truncation.** PCA chooses its components from the noisy outputs. With shared
+noise the training residuals partly cancel against it, so the in-sample truncation
+covariance can be too small (about 2× on the toy example with 3 components). The held-out
+checks share the same noise and cannot detect this. Choose `pca_components` so that the
+truncation error is small compared with the measurement errors.
 
 ## Sampler start and checks
 
@@ -704,6 +790,24 @@ With D = diag(s):
   - Its projection (W N_i Wᵀ)_jj is the per-point observation noise of GP j.
   - Its expected contribution to the residuals, P N̄ P with P = I − WᵀW, is subtracted from
     S_trunc. The result is clipped to be positive semidefinite.
+- **Training noise correlated between design points.** The noise is εᵢ = Fᵢ ξ with
+  ξ ~ N(0, I_r) shared by every design point; in standardized units Fᵢ becomes Aᵢ. Centring
+  on the training mean leaves (Aᵢ − Ā) ξ in the training values.
+  - GP j has the observation-noise covariance Gⱼ Gⱼᵀ between design points, with rows
+    (Gⱼ)ᵢ = Wⱼ (Aᵢ − Ā).
+  - The latent output at θ has the offset −Ā ξ from the training centre. Its retained part
+    enters GP j as a target noise with xi coefficients cⱼ = −Wⱼ Ā, correlated with the
+    training noise.
+  - Score j is predicted by its own GP. Its error is a signal part, independent between
+    components, plus bⱼ · ξ with bⱼ = cⱼ − Gⱼᵀ Kⱼ⁻¹ k̃ⱼ (k̃ⱼ the GP's covariance between the
+    target and the training points). The signal part has variance vⱼ − |bⱼ|², with vⱼ the GP's
+    predictive variance. Then C_emulator = Wᵀ diag(vⱼ − |bⱼ|²) W + Q Qᵀ + S_trunc, with
+    Q = Wᵀ B − P Ā. It includes every noise correlation between components and with the
+    discarded directions, and is positive semidefinite.
+  - A simulated value with noise factor A* is predicted in the same way with A* − Ā in place of
+    −Ā; the held-out checks and closure mocks use this.
+  - The subtracted noise contribution is P [Σᵢ (Aᵢ − Ā)(Aᵢ − Ā)ᵀ / (n_train − 1)] P, which
+    equals P N̄ P for noise independent between design points.
 - **What the covariance describes.** C_emulator is the uncertainty about the simulator
   output at θ. It excludes measurement noise.
 
@@ -732,8 +836,10 @@ truncated (and renormalized).
 - GP hyperparameters are plug-in maximum-marginal-likelihood estimates.
 - There is no model-discrepancy term.
 - Measurement and emulator errors are independent.
-- Training noise is known, including its correlation (shared across the design or given per point).
-- Noise correlation between principal components is neglected.
+- Training noise is known, including its correlation (shared across the design, given per point,
+  or between design points).
+- Noise correlation between principal components is neglected in the GP fits. With noise
+  correlated between design points, the predictive covariance includes it.
 
 ## Outputs
 
@@ -790,6 +896,11 @@ Scale parameters are passed to `Problem` as `scale_powers={"norm": powers}` (one
 observable). With a dataset, use `scale_powers=data.scale_powers`; the emulator then sees only
 the other parameters.
 
+With `design_correlated_standard_errors`, `emulator.predict(points)` predicts the latent output
+as always, and `emulator.predict(points, noise_factor=F)` (F of shape (n_point, m, r), in output
+units) predicts simulated values whose noise has factor F, such as held-out design points
+(`data.simulation_noise_factor[rows]`), given the noisy training values.
+
 `Problem` depends on the emulator only through `predict(points) -> Prediction`. Other
 emulators, or analytic test models, can therefore be plugged in without changing the
 statistical model.
@@ -820,6 +931,8 @@ The suite checks:
 - **Priors.** Priors are independent: uniform, normal or lognormal. Correlated priors are
   not supported.
 - **Training noise.** It is treated as known, and replicated design points are not supported.
+  With noise correlated between design points, the correlation must be supplied; BPK does not
+  estimate it from banks itself.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
   is no model-discrepancy term.
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.

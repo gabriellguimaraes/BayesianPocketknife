@@ -54,7 +54,10 @@ class PCAGPSettings(_Section):
     kernel: Literal["matern52"] = "matern52"
     optimizer_restarts: NonNegInt = 3
     training_noise: Literal[
-        "deterministic", "independent_standard_errors", "correlated_standard_errors"
+        "deterministic",
+        "independent_standard_errors",
+        "correlated_standard_errors",
+        "design_correlated_standard_errors",
     ] = "deterministic"
     truncation_error: Literal["training_residual"] = "training_residual"
     jitter: Annotated[float, Field(gt=0.0, lt=1.0)] = 1.0e-8
@@ -228,15 +231,18 @@ class Config(_Section):
             )
         noise = self.emulator.settings.training_noise
         has_correlation = self.inputs.simulation_correlation is not None
-        if noise == "correlated_standard_errors" and not has_correlation:
+        correlated = noise in ("correlated_standard_errors", "design_correlated_standard_errors")
+        if correlated and not has_correlation:
             raise ValueError(
-                "emulator.settings.training_noise is 'correlated_standard_errors' but "
+                f"emulator.settings.training_noise is {noise!r} but "
                 "inputs.simulation_correlation is not given; supply the correlation file"
             )
-        if noise != "correlated_standard_errors" and has_correlation:
+        if not correlated and has_correlation:
             raise ValueError(
                 f"inputs.simulation_correlation is given but emulator.settings.training_noise is {noise!r}; "
-                "set it to 'correlated_standard_errors' to use the file, or remove the file entry"
+                "set it to 'correlated_standard_errors' (correlation between observables, CSV) or "
+                "'design_correlated_standard_errors' (also between design points, HDF5) to use the file, "
+                "or remove the file entry"
             )
         self.closure_inference_settings()  # validate the overrides now
         return self
