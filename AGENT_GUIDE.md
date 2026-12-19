@@ -1,0 +1,451 @@
+# BayesianPocketknife: a guide for coding agents
+
+Version 0.4.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+set up, run and check an analysis without reading the source. [README.md](README.md) is the
+full reference; section 9 points into it.
+
+## 1. What it is for
+
+BPK fits an emulator to simulator outputs at design points, then samples the posterior of the
+parameters given measurements. The emulator is PCA on standardized outputs plus one
+scikit-learn Gaussian process (ARD Matérn-5/2) per retained component; its predictions carry a
+full covariance across observables, including the PCA truncation error. The likelihood is
+Gaussian (measurement plus emulator covariance), and the sampler is emcee. BPK also validates
+the emulator, tests calibration (`bpk closure`) and computes sensitivities.
+
+It does not run a simulator, generate designs, take correlated priors (each prior is uniform,
+normal or lognormal) or model discrepancy. You supply training-noise correlations. Missing
+outputs, replicated design points and fixed parameters are not supported.
+
+## 2. Install and run
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e <path to your clone>/BayesianPocketknife
+# or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
+bpk --version                       # bpk 0.4.0
+```
+
+Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
+PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
+pytest (`pip install -e '.[dev]'`).
+
+| Command | What it does | Main flags |
+| --- | --- | --- |
+| `bpk validate CONFIG` | Loads and cross-checks the config and inputs; prints a summary and warnings. Writes nothing | |
+| `bpk run CONFIG` | Full analysis into a new run directory | `--output-root DIR`, `--progress` |
+| `bpk resume RUN_DIR` | Finishes an interrupted run in its own directory | `--nsteps N`, `--discard N` (extend into a new directory), `--output-root` (with those) |
+| `bpk closure CONFIG` | Calibration study with held-out design points as mock data | `--mocks N`, `--jobs N` (processes, default 1), `--output-root` |
+| `bpk sensitivity CONFIG` | Sobol indices and constraints at prior draws (no measured values used) | `--output-root` |
+| `bpk sensitivity --run RUN_DIR` | The same with a completed run's emulator and posterior | `--exact` (leave-one-group-out MCMC reruns) |
+
+**Threads.** BPK never sets BLAS threads, and NumPy/SciPy otherwise use every core. The
+matrices are small: one thread per process (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+`MKL_NUM_THREADS` = 1) is about as fast and uses about 10× less CPU. `bpk closure --jobs N`
+uses N times that many cores.
+
+## 3. The inputs
+
+Rules for every file:
+- Config paths are relative to the config file. Tables are joined by identifier, so row order
+  never matters. Parameters follow `parameters.yaml`, observables follow `observables.csv`,
+  and design points are sorted by `design_id` as strings.
+- CSV identifiers are read as strings (`001` keeps its zeros). They must be non-empty, unique
+  and without surrounding spaces. Values must be finite plain decimals.
+- Unknown columns (except in `observables.csv`) and unknown or duplicate YAML keys are
+  rejected. YAML types are strict: `32.0` or `'32'` for an integer fails; `1e-6` is a float.
+
+**`parameters.yaml`**
+
+```yaml
+schema_version: 1
+parameters:
+  - name: R_n                  # letters, digits, _ . -; not a reserved column name (step, walker, log_prob ...)
+    label: Neutron radius      # optional, default: name
+    unit: fm                   # optional, default: ""
+    prior: {distribution: uniform, minimum: 6.4, maximum: 7.2}
+  - name: w
+    prior: {distribution: normal, mean: 0.8, sd: 0.15, minimum: 0.4, maximum: 1.2}  # truncated, renormalized
+  - name: norm                 # scale parameter (has `scales`): sampled, not emulated
+    prior: {distribution: lognormal, median: 1.0, sigma: 0.05}                      # sigma: sd of ln(value)
+    scales:
+      - group: multiplicity    # every observable of this group, times norm ** 1
+      - observables: [ratio_a] # listed observables, times norm ** 2
+        power: 2
+```
+
+| Parameter kind | Rules |
+| --- | --- |
+| Emulated (no `scales`) | A column of `design.csv`. Needs finite `minimum` and `maximum` whatever the distribution. At least one parameter must be emulated |
+| Scale (`scales` list) | Each entry has exactly one of `group` or `observables`, and `power` (default 1, non-zero). The prior must be positive: lognormal, or uniform/normal with `minimum > 0`. One power per observable per scale parameter; several scale parameters multiply |
+
+| File | Columns and rules |
+| --- | --- |
+| `design.csv` | `design_id` plus exactly one column per emulated parameter. Rejected: scale-parameter columns, constant columns, repeated rows. Points outside the prior only warn |
+| `observables.csv` | `observable_id,label,unit`, optional `group`, any extra metadata columns. `group` selects scale-parameter targets and sensitivity groups; no group means its own group |
+| `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic`. Every design × observable pair exactly once. Observables constant over the design are rejected |
+| `simulation_correlation.csv` | `training_noise: correlated_standard_errors` only. `observable_id_i,observable_id_j,correlation`, every ordered pair including the diagonal (1). Add a `design_id` column for one matrix per design point (then every point is required). Symmetric and positive semidefinite |
+| `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error` |
+| `measurements.csv` | `observable_id,value,standard_error` with `likelihood.measurement_covariance: diagonal_from_standard_errors`; `observable_id,value` with `full` (a `standard_error` column is then rejected). Every observable required |
+| `measurement_covariance.csv` | `full` only. `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal; symmetric, positive definite |
+| `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
+
+**Producing inputs.** `hic_observables.write_bpk_inputs(result, directory, noise=...)` writes
+`simulations.csv`, `observables.csv` (with `group`) and the correlation file; its `noise`
+values `"independent"`, `"correlated"` (per-point CSV) and `"design_correlated"` (HDF5) match
+the three noisy `training_noise` modes. You still write `parameters.yaml`, `design.csv` (same
+`design_id`s) and the measurement files.
+
+**Rejections agents hit most** (exit code 2; the message names the file and key):
+
+| Message contains | Fix |
+| --- | --- |
+| `unknown key`, `required key is missing` | Typo, or a missing required key: `run.name`, `run.seed`, `emulator.settings.pca_components`, `validation.fraction`, `validation.seed`, `likelihood.measurement_covariance`, `inference.settings.nwalkers`, `nsteps`, `discard` |
+| `unsupported column(s) 'standard_error'` | The simulations have errors: choose a noise mode |
+| `the simulation table must be complete` | A design × observable pair is missing |
+| `every ordered observable pair ... is required` | Covariance and correlation files need all m² rows; missing entries never count as zero |
+| `design columns must be exactly 'design_id' plus the emulated parameters` | Remove scale-parameter columns from `design.csv` |
+| `parameters must match parameters.yaml exactly` | `truth.yaml` lacks a parameter, often a scale parameter |
+| `pca_components = k is too large` | k ≤ min(n_train − 1, n_observable) |
+| `nwalkers = N must be at least` | ≥ 2 n_parameter (stretch) or 2 (n_parameter + 1) (DE); scale parameters count |
+| `is given but` / `is not given` | File entries must match modes: `full` needs `measurement_covariance`, the two correlated noise modes need `simulation_correlation`, other modes must not have them |
+
+## 4. A minimal config
+
+The common case: full measurement covariance, optimized start, DE moves, and a hard failure
+on sampler flags.
+
+```yaml
+schema_version: 1
+run:
+  name: my_analysis            # runs go to <output_root>/<name>/<UTC timestamp>/
+  seed: 12345                  # every other random stream derives from it
+  output_root: results         # default; relative to this file
+inputs:                        # relative to this file
+  parameters: parameters.yaml
+  design: design.csv
+  observables: observables.csv
+  simulations: simulations.csv
+  measurements: measurements.csv            # observable_id,value
+  measurement_covariance: measurement_covariance.csv
+  # simulation_correlation: ...             # only for the two correlated noise modes
+  # truth: truth.yaml                       # only for synthetic data
+emulator:
+  backend: sklearn             # only value
+  method: pca_gp               # only value
+  settings:
+    pca_components: 3          # required; choose it with recipe 5.3
+    kernel: matern52           # only value
+    output_scaling: standard   # or measurement_sd
+    training_noise: deterministic   # or a noise mode (section 3)
+validation:
+  method: holdout              # only value
+  fraction: 0.2                # required: share of design points held out
+  seed: 24680                  # required: split seed, separate from run.seed
+likelihood:
+  family: gaussian             # only value
+  measurement_covariance: full # or diagonal_from_standard_errors (no covariance file)
+  emulator_uncertainty: true   # default; keep it on
+  discrepancy: none            # only value
+inference:
+  engine: direct               # only value
+  sampler: emcee               # only value
+  settings:
+    nwalkers: 32               # >= 2 (n_parameter + 1) with DE
+    nsteps: 5000
+    discard: 1000              # burn-in, < nsteps
+    initialization: optimized  # walkers start near the best optimum (default: prior)
+    moves: [{type: de}]        # differential evolution (default: stretch)
+    on_diagnostic_flags: fail  # sampler flags end the run with exit code 3 (default: warn)
+closure:                       # read only by `bpk closure`
+  inference: {nsteps: 3000, discard: 1000}  # shorter chains for the mocks
+```
+
+| Option (default) | How to choose |
+| --- | --- |
+| `pca_components` (required) | The smallest k with holdout RMS z ≈ 1, truncation ratio ≈ 1 and emulator error small against the measurement errors (recipe 5.3). At most min(n_train − 1, n_observable) |
+| `output_scaling` (`standard`) | `measurement_sd` divides each observable by its measurement error before PCA: 10–25% lower emulator error in heavy-ion tests. Use it for a final analysis of one settled, mostly uncorrelated measurement set of mixed precision. Keep `standard` if the emulator serves several datasets or the errors may still change (then refit) |
+| `training_noise` (`deterministic`) | Simulator averages over finitely many events: `independent_standard_errors`. Observables from the same events: `correlated_standard_errors`. Design points share random numbers (CRN): `design_correlated_standard_errors` |
+| `nwalkers` (required) | At least 2 (n_parameter + 1) with DE. The examples use 32 for 2 parameters and 64 for 7 |
+| `nsteps`, `discard` (required) | Need nsteps − discard ≥ 50 τ_max and discard ≥ 3 τ_max (τ in `inference/diagnostics.json`). Extend a short chain with `bpk resume --nsteps`. `thin` (1) thins the saved samples |
+| `initialization` (`prior`) | `optimized` whenever the data are informative. Tuning: `optimization: {candidates: 4096, starts: 16, window: 20.0, initial_scale: 0.02}` (the defaults) |
+| `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
+| `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
+| `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
+| `closure` | `mocks` (min(100, design points inside the prior)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags) |
+| `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
+
+## 5. Recipes
+
+### 5.1 Validate and run an example
+
+```bash
+cp -r <clone>/examples/synthetic my_test && cd my_test   # runs then stay out of the clone
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+bpk validate config.yaml       # ends with "inputs and configuration are valid"
+bpk run config.yaml            # about 15 s; prints the run directory and its summary.md
+```
+
+### 5.2 Read the posterior
+
+```python
+import json
+from pathlib import Path
+import pandas as pd
+
+run = sorted(Path("results/my_analysis").iterdir())[-1]        # newest run (UTC timestamps sort)
+status = json.loads((run / "status.json").read_text())
+assert status["status"] == "completed", (status["status"], status["error"])
+names = json.loads((run / "data/ordering.json").read_text())["parameters"]
+
+samples = pd.read_csv(run / "inference/posterior_samples.csv")  # step, walker, <parameters>, log_prob, log_likelihood
+theta = samples[names].to_numpy()                                # (n_sample, n_parameter), burn-in removed
+summary = pd.read_csv(run / "inference/posterior_summary.csv", index_col="parameter")
+print(summary[["mean", "sd", "q025", "q500", "q975"]])          # also q050 q160 q840 q950; truth columns with truth.yaml
+print([w["message"] for w in status["warnings"]])               # read these too
+```
+
+### 5.3 Choose `pca_components`
+
+Validation alone takes about a second per value, without sampling:
+
+```python
+import warnings
+import bayesian_pocketknife as bpk
+
+config = bpk.load_config("config.yaml")
+data = bpk.load_dataset(config)
+for k in (2, 3, 4, 5):
+    settings = config.emulator.settings.model_copy(update={"pca_components": k})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", bpk.PocketknifeWarning)
+        result = bpk.validate_holdout(data.training_data(), settings, config.validation.fraction,
+                                      split_seed=config.validation.seed, fit_seed=1,
+                                      measurement_cov=data.measurement_cov)
+    m = result.metrics
+    print(k, m["marginal"]["rms_z"], m["retained_components"]["ratio"],
+          m["truncation"]["energy_ratio"], m["error_vs_measurement"]["mean_chi2_per_observable"])
+```
+
+The same keys are in every run's `validation/metrics.json`. Want `marginal.rms_z` ≈ 1,
+`truncation.energy_ratio` ≈ 1 (above 2 warns), `retained_components.verdict` `consistent` or
+`too_small` (conservative, a note), and `error_vs_measurement.mean_chi2_per_observable` ≪ 1.
+On the synthetic example the last is 22, 0.46 and 0.010 for k = 2, 3, 4, but k = 4 has
+truncation ratio 2.07 (10 held-out points). If criteria disagree, check with `bpk closure`.
+
+### 5.4 Add a scale parameter
+
+Append it to `parameters.yaml` with a positive prior and a `scales` list (section 3); add it
+to `truth.yaml` if there is one, never to `design.csv`. `bpk validate` then prints
+`scale parameter norm (not emulated): multiplies group 'curve' ^ 1; ...`. Check `nwalkers`.
+
+### 5.5 Declare CRN (design-correlated) training noise
+
+If each design point is simulated as B banks, and bank b uses the same random numbers at every
+design point:
+
+```python
+import h5py
+import numpy as np
+import pandas as pd
+
+banks = np.load("banks.npy")      # (B, n_design, n_observable), rows in design.csv order
+design_ids = list(pd.read_csv("design.csv", dtype=str)["design_id"])
+observable_ids = list(pd.read_csv("observables.csv", dtype=str)["observable_id"])
+B = banks.shape[0]
+mean = banks.mean(axis=0)
+se = banks.std(axis=0, ddof=1) / np.sqrt(B)
+factor = np.moveaxis((banks - mean) / np.sqrt(B * (B - 1)), 0, -1)   # (n_design, n_observable, B)
+
+pd.DataFrame([(d, o, mean[i, l], se[i, l]) for i, d in enumerate(design_ids)
+              for l, o in enumerate(observable_ids)],
+             columns=["design_id", "observable_id", "value", "standard_error"]).to_csv("simulations.csv", index=False)
+with h5py.File("simulation_correlation.h5", "w") as f:
+    f.create_dataset("design_id", data=design_ids, dtype=h5py.string_dtype())
+    f.create_dataset("observable_id", data=observable_ids, dtype=h5py.string_dtype())
+    f.create_dataset("factor", data=factor)
+```
+
+Then set `inputs.simulation_correlation: simulation_correlation.h5` and
+`training_noise: design_correlated_standard_errors`. From a full correlation matrix of the n·m
+values (design-major rows), use eigenvectors × √(positive eigenvalues), reshaped to (n, m, r).
+The run's `data/simulation_correlation_info.json` reports the mean correlation between points.
+
+### 5.6 Closure study
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 bpk closure config.yaml --mocks 50 --jobs 2
+```
+
+It prints the 68% and 95% coverage and a verdict for each parameter and `joint` (about a
+minute on the synthetic example). Results go to `<output_root>/<run.name>-closure/<timestamp>/`
+and do not depend on `--jobs`.
+
+```python
+import json
+from pathlib import Path
+
+study = sorted(Path("results/my_analysis-closure").iterdir())[-1]
+cal = json.loads((study / "closure/calibration.json").read_text())
+for name, q in cal["quantities"].items():        # every parameter, then "joint"
+    print(name, q["verdict"], q["coverage"], q["uniformity_p_value"])
+print(cal["flags"], cal["mocks_with_sampler_flags"], cal["effective_mocks"], cal["binomial_band_95"])
+```
+
+Verdicts: `consistent with calibration`, `overconfident (truth too often in the tails)`,
+`underconfident (truth too often near the centre)`. `closure/mocks.csv` has one row per mock:
+truth, posterior mean, sd and quantile per parameter, `hpd_level`, sampler `flags`, `prior_weight`.
+
+### 5.7 Resume, extend or repeat a run
+
+```bash
+bpk resume RUN_DIR                    # interrupted (exit 4) or killed run: finished in place
+bpk resume RUN_DIR --nsteps 20000     # longer chain: new run directory next to RUN_DIR
+bpk resume RUN_DIR --discard 2000     # new burn-in only, no sampling
+bpk run RUN_DIR/config/resolved.yaml --output-root rerun   # bit-for-bit repeat from archived inputs
+```
+
+`--nsteps` is the new total. Extending also works for completed runs and for runs that failed
+the sampler checks; plain `resume` refuses both.
+
+### 5.8 Python API
+
+```python
+import bayesian_pocketknife as bpk
+from bayesian_pocketknife.errors import SamplerCheckError   # exit code 3 on the CLI
+
+check = bpk.check_inputs("config.yaml")                  # bpk validate: .summary, .warnings
+record = bpk.run_analysis("config.yaml")                 # bpk run; raises SamplerCheckError with `fail`
+longer = bpk.resume_run(record.run_dir, nsteps=8000)     # bpk resume --nsteps
+study = bpk.run_closure("config.yaml", mocks=20, jobs=2) # bpk closure; study.calibration
+
+config = bpk.load_config("config.yaml")                  # step by step, no run directory
+data = bpk.load_dataset(config)
+settings = config.emulator.settings
+emulator = bpk.PCAGPEmulator(settings, seed=1).fit(
+    data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
+prediction = emulator.predict([[0.3, 1.0]])   # emulated parameters only; .mean (n, m), .cov (n, m, m)
+problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator, data.measurement,
+                      data.measurement_cov, scale_powers=data.scale_powers)
+result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_seed=2, sampler_seed=3,
+                       initialization="optimized", moves=[("de", 1.0)])
+print(result.diagnostics["flags"], result.summary_table(data.truth))
+```
+
+`record` has `run_dir`, `status`, `validation.metrics`, `inference` (`flat_samples()`,
+`diagnostics`) and `predictive`. A relative `output_root=` is relative to the current directory.
+
+## 6. Outputs
+
+`bpk run` writes `<output_root>/<run.name>/<UTC timestamp>/`:
+
+| Path | Read it for |
+| --- | --- |
+| `status.json` | First: `status` (running, completed, failed, interrupted), `failed_stage`, `error`, `warnings` (each with stage and message), stage timings, resumptions |
+| `summary.md`, `figures/` | Report: warnings, inputs, coverage, emulator, validation, sampler, posterior, predictive check, sensitivity, assumptions. PNG figures (trace, corner, validation ...) |
+| `inference/posterior_samples.csv` | Samples after burn-in and thinning: `step, walker, <parameters>, log_prob, log_likelihood` |
+| `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
+| `inference/diagnostics.json` | `flags` (list of strings), `autocorrelation_time`, `effective_sample_size`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
+| `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` |
+| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` |
+| `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |
+| `coverage.json` | Prior support against design coverage (`prior_fraction_far_from_design`) |
+| `predictions/posterior_predictive.csv` | Per observable and `level` (`emulator_mean`, `latent`, `replicate`): mean, sd, quantiles, `measured`, `measurement_sd` |
+| `sensitivity/` | `sobol_indices.csv`, `constraints.csv` (`sd_over_prior_sd`, `sd_over_sd_all` per group), `derivatives.csv` |
+| `config/resolved.yaml`, `data/ordering.json` | Every setting with its default, pointing at `inputs/` (rerunnable). Parameter, observable and design orders |
+| `provenance.json`, `run.log` | Input sha256, package versions, git commit and dirty flag, seeds, command. Log with tracebacks |
+| `inference/chain.h5`, `emulator/` | emcee chain (HDF5). Fitted emulator (`model.joblib` is a pickle: load only your own) |
+
+`bpk closure` writes `<run.name>-closure/<timestamp>/`: `closure/calibration.json`,
+`closure/mocks.csv`, `closure/folds.csv`, `figures/closure_*.png`, `summary.md`.
+`bpk sensitivity` writes `<run.name>-sensitivity/<timestamp>/sensitivity/`.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Completed. Warnings may still have been raised: read `status.json` |
+| 1 | Unexpected Python exception (traceback) |
+| 2 | Invalid configuration or inputs, or another BPK error such as a failed GP fit; the message says what |
+| 3 | Sampler flags with `inference.settings.on_diagnostic_flags: fail` (`bpk run`, `bpk resume`), or calibration flags with `closure.on_diagnostic_flags: fail` |
+| 4 | `bpk run` or `bpk resume` interrupted by Ctrl-C or SIGTERM; continue with `bpk resume` |
+
+## 7. Pitfalls
+
+- **Prior starts strand walkers.** With `initialization: prior`, walkers that start in an
+  emulator artifact far below the main mode stay there, and the posterior comes out many times
+  too wide. The run only warns, unless `on_diagnostic_flags: fail`. While this guide was
+  tested, 1 of 10 closure mocks of the CRN example had a walker stranded 349 nats down. Use
+  `initialization: optimized` (for mocks: `closure.inference: {initialization: optimized}`).
+- **Exit 0 is not a clean run, and a failed run still has samples.** With the default `warn`,
+  sampler flags and emulator warnings appear only in `status.json`, `summary.md` and the log.
+  A run stopped by `fail` keeps `posterior_samples.csv` for diagnosis. Check
+  `status.json["status"] == "completed"`, its `warnings`, and `diagnostics.json["flags"]`.
+- **CRN noise must be declared.** If design points share random numbers, their noise is
+  correlated, yet `independent_standard_errors` or `correlated_standard_errors` loads without
+  complaint, and the holdout check cannot see it: on the CRN toy it gives holdout RMS z 0.62
+  (looks conservative), but RMS z 2.4–2.9 against the true simulator. Use
+  `design_correlated_standard_errors` (in `hic_observables`: `noise="design_correlated"`;
+  `write_bpk_inputs` refuses the other modes for CRN results).
+- **Keep `emulator_uncertainty: true` with CRN noise.** Shared noise leaves an error in the
+  emulator mean about as large as the noise; only the emulator covariance carries it into the
+  likelihood. With it off, cross-validation and closure cannot show this (BPK warns).
+- **PCA truncation with shared noise.** With CRN the in-sample truncation covariance can be
+  about 2× too small, and the held-out checks cannot detect it. Keep
+  `truncation_sd_over_measurement_sd` (`validation/metrics_by_observable.csv`) small.
+- **Closure truths are design points.** Mocks come only from design points inside the prior,
+  so the design caps their number (`60 mocks requested but only 50 design points lie inside
+  the prior support`). Each uses an emulator fitted without its fold, and with CRN it shares
+  the training noise. Closure ignores the measured values but needs the measurement errors.
+- **Scale parameters are not emulator inputs.** They are absent from `design.csv` (a column is
+  rejected) and `emulator.predict`, but present in `truth.yaml`, the samples and n_parameter:
+  with DE `nwalkers` ≥ 2 (n_parameter + 1), also in `closure.inference` overrides.
+- **A completed run directory is never modified.** `bpk resume` refuses it; extend with
+  `--nsteps` or `--discard` into a new directory. Rerunning `config/resolved.yaml` writes next
+  to the original run (its `output_root` is absolute) unless you pass `--output-root`.
+- **Resume checks what it continues:** archived inputs (sha256) and the log posterior at the
+  last saved walkers. With an editable install, a change to BPK or a dependency between
+  interruption and resume can change the latter; the resume is then refused, so rerun.
+- **Relative paths** in the config resolve against the config file; `--output-root` and the
+  API's `output_root=` against the current directory.
+- **Design and prior must agree.** Design points outside the prior only warn. A prior wider
+  than the design makes the emulator extrapolate (see `coverage.json`, `extrapolation.json`).
+- **Small designs give overconfident posteriors.** GP hyperparameters are plug-in estimates.
+  With 15 points for 2 parameters, joint 95% regions held the truth 88% of the time. The
+  cross-validation check warns when `likelihood_chi2_per_observable` > 1.10 with excess z ≥ 3.
+- **Reading outputs with pandas:** pass `dtype={"design_id": str}` to keep zeros in `001`.
+- **Sensitivity is best effort in `bpk run`:** a failure only warns (retry with `--run`).
+
+## 8. Checking results
+
+A run is good when:
+- `status.json`: `status` is `completed`, and every entry in `warnings` is understood.
+- `inference/diagnostics.json`: `flags` is empty, which means ≥ 50 τ after burn-in, burn-in
+  ≥ 3 τ, mean acceptance in [0.1, 0.9], no stuck or stranded walkers.
+- `validation/metrics.json`: `marginal.rms_z` ≈ 1 (warns if under 80% lie within 2 sd),
+  `retained_components.verdict` not `too_large`, `truncation.energy_ratio` ≈ 1 (warns above
+  2), `cross_validation.likelihood_chi2_per_observable` ≈ 1, and
+  `error_vs_measurement.mean_chi2_per_observable` small.
+- `coverage.json` `prior_fraction_far_from_design` ≤ 0.05 and `extrapolation.json`
+  `fraction_outside_training_bounds` ≤ 0.01 (above these they warn).
+- Synthetic data: the truth inside the joint 95% HPD region (`inference/closure.json`); one check.
+
+Calibration is good when `bpk closure` says `consistent with calibration` for every parameter
+and `joint`, with empty `flags`, `mocks_with_sampler_flags` 0 and coverages inside
+`binomial_band_95`. ~100 mocks only show clear miscalibration; check `effective_mocks`.
+
+Tests, from a clone with the `dev` extra:
+
+```bash
+pytest -q                  # whole suite, about 2 min
+pytest -q -m "not slow"    # skips the 10 slow end-to-end tests, about 1 min
+```
+
+## 9. Where to read more
+
+[README.md](README.md) sections: [Configuration](README.md#configuration) (every key),
+[Priors](README.md#priors), [Scale parameters](README.md#scale-parameters), [Training noise](README.md#training-noise),
+[Noise correlated between design points](README.md#noise-correlated-between-design-points-common-random-numbers),
+[Sampler start and checks](README.md#sampler-start-and-checks), [Closure studies](README.md#closure-studies),
+[Interrupting, resuming and extending runs](README.md#interrupting-resuming-and-extending-runs),
+[Emulator error and small designs](README.md#emulator-error-and-small-designs), [Sensitivity analysis](README.md#sensitivity-analysis),
+[Statistical model](README.md#statistical-model), [Python API](README.md#python-api), [Limitations](README.md#limitations).
+Each example in [`examples/`](examples/) has its own README.
