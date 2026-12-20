@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.5.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.6.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -24,7 +24,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.5.0
+bpk --version                       # bpk 0.6.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -178,6 +178,7 @@ closure:                       # read only by `bpk closure`
 | `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
+| `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without |
 | `closure` | `mocks` (min(100, design points inside the prior)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
 | `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
 
@@ -310,7 +311,27 @@ print(cal["flags"], cal["mocks_with_sampler_flags"], cal["effective_mocks"], cal
 
 Verdicts: `consistent with calibration`, `overconfident (truth too often in the tails)`,
 `underconfident (truth too often near the centre)`. `closure/mocks.csv` has one row per mock:
-truth, posterior mean, sd and quantile per parameter, `hpd_level`, sampler `flags`, `prior_weight`.
+truth, posterior mean, sd and quantile per parameter, `hpd_level`, sampler `flags`, `prior_weight`,
+`emulator_inflation`, and the linear check's `linear_*` columns.
+
+**Separate luck from the emulator.** Every closure of one `run.seed` draws the same measurement
+errors and scale-parameter truths, so two closures that differ only in the emulator agree on the
+parameters the measurement dominates, and a coverage dip can be one bad set of draws. The
+linear check (`cal["linear"]`, summary section "Linear check") averages over the draws:
+
+```python
+linear = cal["linear"]
+for name, q in linear["parameters"].items():  # RMS z: sampled, linear, measurement-averaged, model part
+    print(name, q["rms_z_sampled"], q["rms_z_linear_measurement_averaged"], q["rms_z_model_part"],
+          q["model_share_median"])
+print(linear["joint"]["coverage_linear_measurement_averaged"])  # nominal: 0.5 / 0.68 / 0.9 / 0.95
+```
+
+A measurement-averaged RMS z near 1 with a sampled one above means luck. A model-part RMS z
+above 1 where the model share is large means the emulator understates its error along that
+parameter's direction: compare `validation/metrics.json`
+`cross_validation.emulator_inflation.factor` and consider `likelihood.emulator_inflation`.
+The linear model ignores the prior bounds; trust its 50 and 68 % coverage more than 95 %.
 
 **With CRN banks** (`simulation_replicates` of kind `banks`, or `simulation_banks`), each mock
 instead holds out a group of banks: its emulator is fitted without them, and its data are
@@ -378,7 +399,7 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
 | `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
 | `inference/diagnostics.json` | `flags` (list of strings), `autocorrelation_time`, `effective_sample_size`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
 | `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` |
-| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` |
+| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation`, with `emulator_inflation` (`factor`, `factor_se`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
 | `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |
 | `coverage.json` | Prior support against design coverage (`prior_fraction_far_from_design`) |
 | `predictions/posterior_predictive.csv` | Per observable and `level` (`emulator_mean`, `latent`, `replicate`): mean, sd, quantiles, `measured`, `measurement_sd` |
@@ -389,7 +410,8 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
 
 `bpk closure` writes `<run.name>-closure/<timestamp>/`: `closure/calibration.json`,
 `closure/mocks.csv`, `closure/folds.csv`, `figures/closure_*.png`, `summary.md`; with CRN
-banks `closure/held_out_banks.json`, and with CRN noise and emulator uncertainty off
+banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
+`closure/emulator_inflation.json` (each mock emulator's factor), and with CRN noise and emulator uncertainty off
 `closure/ignored_shared_noise_error.json`.
 `bpk sensitivity` writes `<run.name>-sensitivity/<timestamp>/sensitivity/`.
 
@@ -450,6 +472,12 @@ banks `closure/held_out_banks.json`, and with CRN noise and emulator uncertainty
 - **Small designs give overconfident posteriors.** GP hyperparameters are plug-in estimates.
   With 15 points for 2 parameters, joint 95% regions held the truth 88% of the time. The
   cross-validation check warns when `likelihood_chi2_per_observable` > 1.10 with excess z ≥ 3.
+- **χ²/m ≈ 1 does not prove the emulator error is right where it matters.** It averages over
+  all observables; the posterior feels only the few directions the parameters move the
+  prediction in. In a 50-point, 7-parameter application χ²/m was 1.014 while the error along
+  those directions was 1.37 ± 0.14 times the emulator covariance, and closure was jointly
+  overconfident. The run warns from `cross_validation.emulator_inflation` (factor ≥ 1.2,
+  excess z ≥ 3); `likelihood.emulator_inflation: cross_validated` corrects it.
 - **Reading outputs with pandas:** pass `dtype={"design_id": str}` to keep zeros in `001`.
 - **Sensitivity is best effort in `bpk run`:** a failure only warns (retry with `--run`).
 
@@ -461,8 +489,9 @@ A run is good when:
   ≥ 3 τ, mean acceptance in [0.1, 0.9], no stuck or stranded walkers.
 - `validation/metrics.json`: `marginal.rms_z` ≈ 1 (warns if under 80% lie within 2 sd),
   `retained_components.verdict` not `too_large`, `truncation.energy_ratio` ≈ 1 (warns above
-  2), `cross_validation.likelihood_chi2_per_observable` ≈ 1, and
-  `error_vs_measurement.mean_chi2_per_observable` small.
+  2), `cross_validation.likelihood_chi2_per_observable` ≈ 1,
+  `cross_validation.emulator_inflation.factor` ≈ 1 within its `factor_se` (or applied, see
+  `applied`), and `error_vs_measurement.mean_chi2_per_observable` small.
 - `coverage.json` `prior_fraction_far_from_design` ≤ 0.05 and `extrapolation.json`
   `fraction_outside_training_bounds` ≤ 0.01 (above these they warn).
 - Synthetic data: the truth inside the joint 95% HPD region (`inference/closure.json`); one check.

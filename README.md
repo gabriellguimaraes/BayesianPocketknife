@@ -211,6 +211,7 @@ likelihood:
   family: gaussian            # only
   measurement_covariance: diagonal_from_standard_errors   # or: full
   emulator_uncertainty: true
+  emulator_inflation: none    # or: a number >= 1, or cross_validated (see "Emulator error ...")
   discrepancy: none           # only
 inference:
   engine: direct              # only
@@ -675,6 +676,45 @@ true parameters, using the likelihood's own covariance:
 
 The check costs `folds` extra emulator fits per run.
 
+**Along the parameter directions.** χ²/m averages over all m observables, but the posterior
+responds to the emulator error only along the few directions in which the parameters move the
+prediction. An emulator can understate its error there and still give χ²/m ≈ 1. The same
+cross-validation therefore also estimates the factor *a* on the emulator covariance at which
+the errors, projected on those directions, match their expected χ²:
+- Per point, with Σ(a) = C_meas + a·S + N (S the emulator covariance, N the point's own
+  noise) and J the Jacobian of the prediction (scale parameters at 1, as d/d log), the
+  observed χ² is eᵀΠe, with Π the Σ⁻¹-projection on the columns of J. *a* solves
+  Σᵢ eᵢᵀΠᵢ(a)eᵢ = Σᵢ tr(Πᵢ(a)(a·Sᵢ + Nᵢ)).
+- **With noise shared between design points**, the cross-validation predicts the noisy value,
+  and its whole covariance is multiplied, the terms driven by the noise model included. The
+  likelihood multiplies the latent covariance, whose noise-model share differs. One factor
+  for both assumes the noise model understates the error as much as the GP does. The run
+  also reports the factor if the noise model were exact (only the GP and truncation terms
+  inflated), its effect on the latent covariance, and both shares
+  (`emulator_inflation.shared_noise`). A large gap means the choice matters. In the example
+  below, 1.37 against 1.30, the common factor was the more conservative.
+- The summary and `validation/metrics.json` (`cross_validation.emulator_inflation`) give *a*,
+  its value per fold, a leave-one-fold-out standard error, and the χ² at a = 1 with its
+  excess z. The z assumes independent points; one fold's errors are correlated, so the
+  standard error is the better guide.
+- **The run warns** when *a* ≥ 1.2 with excess z ≥ 3 and nothing is inflated.
+- **`likelihood.emulator_inflation`** sets the factor the likelihood multiplies the emulator
+  covariance by: `none` (default), a number ≥ 1, or `cross_validated` (*a*, at least 1). The
+  sensitivity analysis uses the same factor; `bpk closure` estimates each mock emulator's own
+  factor by cross-validating its training points (folds × `cross_validation_folds` extra fits),
+  so no mock helps set its own factor.
+- **Example.** In a 50-point application with five emulated and two scale parameters (57
+  observables, training noise shared between design points), χ²/m was 1.014 while *a* was
+  1.37 ± 0.14; about 40 % of the excess came from one PCA component's GP. Closure studies with
+  `cross_validated` moved the joint coverage at 50/68/90/95 %, averaged over measurement
+  draws, from 0.42/0.58/0.82/0.89 to 0.57/0.74/0.92/0.95 for design-point mocks, and from
+  0.40/0.57/0.82/0.90 to 0.45/0.64/0.88/0.93 for mocks whose simulation noise is independent
+  of the training noise (held-out banks).
+- **Use.** The factor is a calibration, not a cure. Prefer adding design points; when that is
+  not possible, use `cross_validated` and report the result with and without it. It assumes
+  one common factor for the GP and truncation terms (and, with shared noise, the noise-model
+  terms).
+
 ## Sensitivity analysis
 
 Three questions, answered at the end of every `bpk run` (`sensitivity.enabled`) and by
@@ -790,6 +830,18 @@ How it works:
      and rank histograms.
    - Each parameter and the joint posterior get a verdict: consistent with calibration,
      overconfident or underconfident.
+5. **Linear check.** Each mock's error, linearized at its truth, is split into the model's
+   part (emulator error and the mock's own simulation noise) and the measurement draw's part.
+   The summary ("Linear check") and `calibration.json` (`linear`) give per parameter the RMS z
+   of this closure's draws and with the measurement draw averaged out (exact in the linear
+   model), the model part's RMS z against its predicted variance, and its share of the
+   variance; and the joint coverage both ways (per mock in `mocks.csv`, `linear_*`). The
+   prior bounds are ignored, so the 50 and 68 % numbers are the reliable ones.
+   - **Closures of one `run.seed` share their measurement draws and scale-parameter truths.**
+     Two closures that differ in the emulator (k, banks) are then one experiment for the
+     parameters the measurement dominates. Compare them by the averaged numbers.
+   - A model-part RMS z above 1 means the emulator covariance understates the error along that
+     parameter's direction; see `likelihood.emulator_inflation`, which the mocks also use.
 
 Results go to `<output_root>/<run.name>-closure/<timestamp>/`:
 - `summary.md`;
@@ -1037,7 +1089,9 @@ The suite checks:
   With noise correlated between design points, the correlation is supplied, or estimated from
   replicates and then treated as exact; that needs about 3 replicates per design point.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
-  is no model-discrepancy term.
+  is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
+  understated emulator error by one common, cross-validated factor; it does not model which
+  terms are understated.
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
   Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single

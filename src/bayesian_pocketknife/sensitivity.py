@@ -38,6 +38,7 @@ the parameters.
 
 from __future__ import annotations
 
+import json
 import logging
 import traceback
 import warnings
@@ -328,13 +329,14 @@ def _jacobian(dataset: Dataset, emulator, theta: np.ndarray) -> np.ndarray:
     return np.swapaxes(diff, 1, 2)
 
 
-def _likelihood_covariances(dataset: Dataset, emulator, theta: np.ndarray, emulator_uncertainty: bool) -> np.ndarray:
+def _likelihood_covariances(dataset: Dataset, emulator, theta: np.ndarray, emulator_uncertainty: bool,
+                            emulator_inflation: float = 1.0) -> np.ndarray:
     C = np.asarray(dataset.measurement_cov)
     if not emulator_uncertainty:
         return np.broadcast_to(C, (theta.shape[0],) + C.shape)
     prediction = emulator.predict(theta[:, dataset.emulated_index])
     factors = scale_factors(dataset, theta)
-    return C + prediction.cov * factors[:, :, None] * factors[:, None, :]
+    return C + emulator_inflation * prediction.cov * factors[:, :, None] * factors[:, None, :]
 
 
 #: Points per chunk when forming the (points, m, m) likelihood covariances (bounds the memory).
@@ -345,7 +347,8 @@ SCHUR_CANCELLATION = 1e-4
 
 
 def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.ndarray, emulator_uncertainty: bool,
-                       units: list[tuple[str, str, np.ndarray]]) -> tuple[np.ndarray, list, list]:
+                       units: list[tuple[str, str, np.ndarray]],
+                       emulator_inflation: float = 1.0) -> tuple[np.ndarray, list, list]:
     """Mean information (over points) of all observables, of each unit alone and without each unit.
 
     With A = C^-1 at a point, leaving out the observables g gives, by the Schur complement,
@@ -360,7 +363,8 @@ def _information_terms(dataset: Dataset, emulator, points: np.ndarray, J: np.nda
     without = [np.zeros((D, D)) for _ in units]
     for start in range(0, n, POINT_CHUNK):
         Jc = J[start:start + POINT_CHUNK]
-        C = _likelihood_covariances(dataset, emulator, points[start:start + POINT_CHUNK], emulator_uncertainty)
+        C = _likelihood_covariances(dataset, emulator, points[start:start + POINT_CHUNK], emulator_uncertainty,
+                                    emulator_inflation)
         A = np.linalg.inv(C)
         AJ = A @ Jc  # (k, m, D)
         full = np.swapaxes(Jc, 1, 2) @ AJ  # (k, D, D)
@@ -413,12 +417,15 @@ def response_profiles(dataset: Dataset, J: np.ndarray) -> pd.DataFrame:
 
 
 def linearized_constraints(dataset: Dataset, emulator, points: np.ndarray, emulator_uncertainty: bool,
-                           by_observable: bool, J: np.ndarray | None = None) -> pd.DataFrame:
-    """Approximate posterior sd of each parameter with each observable set alone, and without it."""
+                           by_observable: bool, J: np.ndarray | None = None,
+                           emulator_inflation: float = 1.0) -> pd.DataFrame:
+    """Approximate posterior sd of each parameter with each observable set alone, and without it
+    (the emulator covariance times ``emulator_inflation``, as in the likelihood)."""
     if J is None:
         J = _jacobian(dataset, emulator, points)
     units = constraint_units(dataset, by_observable)
-    total, only, without = _information_terms(dataset, emulator, points, J, emulator_uncertainty, units)
+    total, only, without = _information_terms(dataset, emulator, points, J, emulator_uncertainty, units,
+                                              emulator_inflation)
     prior_sd = _prior_sd(dataset)
     m = dataset.n_observable
     sd_all = _gaussian_sd(total, prior_sd)
@@ -451,7 +458,8 @@ class ObservableSubset:
                        observable_ids=tuple(p.observable_ids[k] for k in i), component_mean=None, component_var=None)
 
 
-def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.ndarray, seed: int) -> pd.DataFrame:
+def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.ndarray, seed: int,
+                      emulator_inflation: float = 1.0) -> pd.DataFrame:
     """Posterior sd with each observable group left out, by rerunning the MCMC.
 
     The reruns use inference.settings, but always start from optimized positions (with the
@@ -485,6 +493,7 @@ def exact_constraints(config: Config, dataset: Dataset, emulator, samples: np.nd
             np.asarray(dataset.measurement_cov)[np.ix_(rest, rest)],
             emulator_uncertainty=config.likelihood.emulator_uncertainty,
             scale_powers={k: v[rest] for k, v in dataset.scale_powers.items()},
+            emulator_inflation=emulator_inflation,
         )
         logger.info("sensitivity: MCMC without group %s", name)
         with warnings.catch_warnings():
@@ -540,9 +549,11 @@ def analyse(
     seed: int,
     samples: np.ndarray | None = None,
     exact: bool | None = None,
+    emulator_inflation: float = 1.0,
 ) -> SensitivityResult:
     """Sobol indices and constraints.  With posterior ``samples`` the constraints are evaluated at
-    posterior draws; without, at prior draws inside the training bounds (no data used)."""
+    posterior draws; without, at prior draws inside the training bounds (no data used).  The
+    constraints use the emulator covariance times ``emulator_inflation``, as the likelihood does."""
     settings = config.sensitivity
     requested = exact
     if exact is None:
@@ -573,9 +584,9 @@ def analyse(
     if fast:
         logger.info("sensitivity: linearized constraints at %d %s points", len(points), mode)
         tables.append(linearized_constraints(dataset, emulator, points, config.likelihood.emulator_uncertainty,
-                                             settings.by_observable, J=J))
+                                             settings.by_observable, J=J, emulator_inflation=emulator_inflation))
     if exact:
-        tables.append(exact_constraints(config, dataset, emulator, samples, int(seeds[2])))
+        tables.append(exact_constraints(config, dataset, emulator, samples, int(seeds[2]), emulator_inflation))
     constraints = pd.concat(tables, ignore_index=True)
     info: dict[str, Any] = {
         "mode": mode,
@@ -583,6 +594,7 @@ def analyse(
         "constraint_points": int(len(points)),
         "constraint_methods": sorted(constraints["method"].unique().tolist()),
         "emulator_uncertainty_in_likelihood": config.likelihood.emulator_uncertainty,
+        "emulator_inflation": emulator_inflation,
         # Prior range removed by clipping to the training bounds (fractions above 1%).
         "clipped_to_training_bounds": {
             row.parameter: round(float(row.clipped_fraction), 4)
@@ -964,6 +976,23 @@ def _sensitivity_record_class():
     return SensitivityRecord
 
 
+def _sensitivity_inflation(config: Config, run_dir: Path | None) -> float:
+    """The emulator-covariance factor: the run's (from its cross-validation) with --run; without a run,
+    a number given in the configuration, and 1 for 'cross_validated' (nothing is cross-validated here)."""
+    from .validation import applied_emulator_inflation
+
+    setting = config.likelihood.emulator_inflation
+    if run_dir is not None:
+        metrics = json.loads((run_dir / "validation" / "metrics.json").read_text())
+        return applied_emulator_inflation(setting, metrics.get("cross_validation"))
+    if setting == "cross_validated":
+        warnings.warn("likelihood.emulator_inflation is 'cross_validated', but a sensitivity analysis from a "
+                      "configuration does not cross-validate: the emulator covariance is not inflated "
+                      "(use --run <run directory> for the run's factor)", PocketknifeWarning, stacklevel=2)
+        return 1.0
+    return applied_emulator_inflation(setting, None)
+
+
 def run_sensitivity(
     config: str | Path | None = None,
     run_dir: str | Path | None = None,
@@ -1003,6 +1032,7 @@ def run_sensitivity(
             config = load_config(config, output_root)
             dataset = load_dataset(config)
         summary = preflight(config, dataset, cross_validation=False)
+        inflation = _sensitivity_inflation(config, run_dir)
     out_dir = create_run_directory(config.output_root / f"{config.run.name}-sensitivity")
     handler = logging.FileHandler(out_dir / "run.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
@@ -1025,7 +1055,8 @@ def run_sensitivity(
                     dataset.training_data(), output_scale_for(settings, dataset.measurement_cov))
                 emulator.save(out_dir / "emulator")
         with _stage(record, "sensitivity"):
-            result = analyse(config, dataset, emulator, record.seeds["sensitivity"], samples, exact)
+            result = analyse(config, dataset, emulator, record.seeds["sensitivity"], samples, exact,
+                             emulator_inflation=inflation)
             result.info["source_run"] = str(run_dir) if run_dir is not None else None
             result.save(out_dir / "sensitivity")
             make_figures(result, out_dir / "figures")

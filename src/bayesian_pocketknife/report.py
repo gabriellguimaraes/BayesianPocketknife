@@ -86,9 +86,26 @@ def assumptions(record: RunRecord) -> list[str]:
     noisy = NOISY_ASSUMPTIONS.get(mode)
     result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
     result[0] = _prior_assumption(record.dataset.parameters)
+    inflation = _inflation_assumption(record)
+    if inflation:
+        result.insert(4, inflation)
     if any(p.is_scale for p in record.dataset.parameters):
         result.insert(4, SCALE_ASSUMPTION)
     return result
+
+
+def _inflation_assumption(record: RunRecord) -> str | None:
+    setting = record.config.likelihood.emulator_inflation
+    if setting == "none" or record.validation is None:
+        return None
+    from .runner import emulator_inflation
+
+    how = ("estimated by cross-validation along the directions the parameters move the prediction in, at least 1"
+           if setting == "cross_validated" else "given in the configuration")
+    return (f"The likelihood multiplies the emulator covariance by {emulator_inflation(record):.3g} "
+            f"(likelihood.emulator_inflation, {how}): the GP variances and the truncation covariance (and, with "
+            "noise shared between design points, the terms driven by the noise model) are taken to understate "
+            "the emulator error by one common factor.")
 
 
 def _label(parameter) -> str:
@@ -475,6 +492,34 @@ def _section_validation(record: RunRecord) -> list[str]:
             f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)})"
             + (". **Posteriors are likely overconfident; check with `bpk closure`.**" if "warning" in cv else ".")
         )
+        inflation = cv.get("emulator_inflation") or {}
+        if inflation.get("factor") is not None:
+            se = inflation.get("factor_se")
+            per_fold = ", ".join(_fmt(f, 2) for f in inflation.get("per_fold", []))
+            lines.append(
+                f"- Cross-validated emulator error along the directions the parameters move the prediction in: "
+                f"{_fmt(inflation['factor'], 3)}" + ("" if se is None else f" ± {_fmt(se, 2)}")
+                + f" x the emulator covariance (per fold {per_fold}; chi2 {_fmt(inflation['chi2_observed'], 4)} "
+                f"against {_fmt(inflation['chi2_expected'], 4)} at 1, excess z = {_fmt(inflation['excess_z'], 2)}). "
+                f"Applied in the likelihood: {_fmt(inflation['applied'], 3)} "
+                f"(`likelihood.emulator_inflation: {inflation['setting']}`)"
+                + (". **Posteriors are likely overconfident; consider `cross_validated`.**"
+                   if "warning" in inflation else ".")
+            )
+            split = inflation.get("shared_noise")
+            if split and split.get("factor_if_noise_model_exact") is not None:
+                exact_se = split.get("factor_se_if_noise_model_exact")
+                lines.append(
+                    "  With noise shared between design points, the factor assumes the noise-model terms of the "
+                    "emulator covariance are understated like the GP and truncation terms. If the noise model "
+                    f"were exact: {_fmt(split['factor_if_noise_model_exact'], 3)}"
+                    + ("" if exact_se is None else f" ± {_fmt(exact_se, 2)}")
+                    + " on the GP and truncation terms, about "
+                    f"{_fmt(split['effective_latent_factor_if_noise_model_exact'], 3)} on the likelihood's emulator "
+                    f"covariance along the parameter directions (noise-model share "
+                    f"{_fmt(split['noise_model_share_targets'], 2)} for the held-out values, "
+                    f"{_fmt(split['noise_model_share_latent'], 2)} for the latent output)."
+                )
         if "caveat" in cv:
             lines.append(f"- **Caveat:** {cv['caveat']}.")
     columns = ["observable_id", "rmse_over_training_sd", "rms_z", "within_2sd", "n_test",

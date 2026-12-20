@@ -486,7 +486,9 @@ def test_run_and_resume_with_design_correlated_noise(crn_dir, tmp_path):
         assert (record.run_dir / "inputs" / "simulation_correlation.h5").is_file()
         with np.load(record.run_dir / "validation" / "predictions.npz") as saved:
             assert bool(saved["prediction_includes_target_noise"])
-        assert "correlated between observables and between design points" in (record.run_dir / "summary.md").read_text()
+        summary = (record.run_dir / "summary.md").read_text()
+        assert "correlated between observables and between design points" in summary
+        assert "If the noise model were exact" in summary
         longer = resume_run(record.run_dir, nsteps=160)
     assert longer.status == "completed"
 

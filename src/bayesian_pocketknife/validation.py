@@ -1,5 +1,6 @@
 """Emulator validation on a reproducible holdout split, a cross-validated check of the emulator
-error in the likelihood's metric, and design-coverage diagnostics.
+error in the likelihood's metric, the cross-validated emulator-covariance inflation factor along the
+parameter directions (decision 40), and design-coverage diagnostics.
 
 All preprocessing and hyperparameters are fitted on the training subset only.
 Warnings raised here rest on explicit heuristic thresholds (module constants)
@@ -10,14 +11,15 @@ from __future__ import annotations
 
 import json
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import optimize, stats
+from scipy.linalg import solve_triangular
 from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
@@ -42,7 +44,17 @@ THRESHOLDS = {
     "posterior_outside_training_max": 0.01,
     "cv_likelihood_chi2_excess_max": 0.10,
     "cv_likelihood_chi2_excess_z_min": 3.0,
+    "cv_inflation_factor_max": 1.2,
 }
+
+#: Range searched for the emulator-covariance inflation factor; an estimate at an end means "at most"
+#: or "at least" that value.
+INFLATION_BRACKET = (1e-2, 1e2)
+#: Relative step of the finite-difference Jacobian, as a fraction of each input's training range.
+JACOBIAN_STEP = 1e-4
+#: Singular values of the whitened Jacobian below this fraction of the largest are dropped (parameters
+#: the prediction does not respond to there add no direction).
+DIRECTION_RANK_TOL = 1e-8
 
 
 def _warn(message: str) -> None:
@@ -271,54 +283,159 @@ def _noise_covariances(data: TrainingData) -> np.ndarray:
     return se[:, :, None] * corr * se[:, None, :]
 
 
-def cross_validate(
-    training: TrainingData,
-    settings: PCAGPSettings,
-    folds: int,
-    split_seed: int,
-    fit_seed: int,
-    measurement_cov: np.ndarray,
-    emulator_uncertainty: bool = True,
-) -> tuple[dict[str, Any], pd.DataFrame]:
-    """K-fold check of the emulator error in the likelihood's own metric.
-
-    For every design point, predicted by an emulator fitted without its fold, with
-    A = (C_meas + S)^-1 and S the covariance the likelihood assigns to (simulation - emulator mean)
-    (emulator covariance if included, plus the point's own simulation noise), the expected likelihood
-    chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a calibrated emulator its mean over
-    points is m (chi2/m = 1); an excess means the likelihood is too narrow there and the posterior is
-    likely overconfident.  Scale parameters are taken at 1.
-
-    With training noise correlated between design points, a point's noise is correlated with the
-    noise of the other folds, so the emulator predicts the point's noisy value given them, and S is
-    that prediction's covariance (with the emulator uncertainty off: only its part driven by the
-    noise, ``PCAGPEmulator.noise_covariance``). That combination cannot see the error the shared noise
-    leaves in the latent emulator mean, which the likelihood ignores: its size is measured instead
-    (``ignored_noise_error``, at each fold's held-out points) and reported in a warning.
-    """
-    n, m = training.outputs.shape
+def _fold_assignment(n: int, folds: int, split_seed: int) -> np.ndarray:
     order = np.random.default_rng([split_seed, 1]).permutation(n)
     fold = np.empty(n, dtype=int)
     fold[order] = np.arange(n) % folds
+    return fold
+
+
+@dataclass(frozen=True)
+class DirectionTerms:
+    """One cross-validated point's ingredients of the parameter-direction statistic (decision 40)."""
+
+    residual: np.ndarray  # (m,) simulated value - prediction
+    emulator_cov: np.ndarray  # (m, m) the covariance an inflation factor multiplies
+    other_cov: np.ndarray | None  # (m, m) the point's own noise, not inflated (None: zero, or inside the above)
+    jacobian: np.ndarray  # (m, p) d prediction / d parameter (d / d log value for scale parameters)
+
+
+def _prediction_jacobian(emulator: PCAGPEmulator, X: np.ndarray, noise_factor: np.ndarray | None,
+                         mean: np.ndarray, scale_powers: Mapping[str, np.ndarray]) -> np.ndarray:
+    """(n, m, p): central differences of the emulator mean in the emulated parameters (steps of
+    JACOBIAN_STEP times the training range, the noise factor held fixed), then one column per scale
+    parameter, power * mean (the derivative in its log at 1)."""
+    lower, upper = emulator.training_bounds
+    h = JACOBIAN_STEP * (upper - lower)
+    n, d = X.shape
+    shifted = np.concatenate([X + sign * h[j] * np.eye(d)[j] for j in range(d) for sign in (1.0, -1.0)])
+    factor = None if noise_factor is None else np.concatenate([noise_factor] * (2 * d))
+    u, _ = emulator.predict_components(shifted, factor)
+    out = emulator.outputs_from_components(u).reshape(d, 2, n, -1)
+    J = np.moveaxis((out[:, 0] - out[:, 1]) / (2 * h)[:, None, None], 0, -1)
+    columns = [J] + [(np.asarray(power, dtype=float) * mean)[..., None] for power in scale_powers.values()]
+    return np.concatenate(columns, axis=-1)
+
+
+def direction_chi2(terms: DirectionTerms, measurement_cov: np.ndarray, factor: float) -> dict[str, float]:
+    """The residual's chi2 in the directions the parameters move the prediction in, at inflation ``factor``.
+
+    With Sigma = C_meas + factor S + N, the whitened Jacobian's column space (rank p) and the
+    projection Pi = Sigma^-1 J (J^T Sigma^-1 J)^-1 J^T Sigma^-1: observed e^T Pi e, expected
+    tr(Pi (factor S + N)), its Gaussian variance, the part of the expectation from S, and p."""
+    other = 0.0 if terms.other_cov is None else terms.other_cov
+    model = factor * terms.emulator_cov + other
+    L = np.linalg.cholesky(measurement_cov + model)
+    U, s, _ = np.linalg.svd(solve_triangular(L, terms.jacobian, lower=True), full_matrices=False)
+    Q = U[:, s > DIRECTION_RANK_TOL * s.max()] if s.size and s.max() > 0 else U[:, :0]
+    r = Q.T @ solve_triangular(L, terms.residual, lower=True)
+
+    def projected(cov) -> np.ndarray:
+        return Q.T @ solve_triangular(L, solve_triangular(L, cov, lower=True).T, lower=True) @ Q
+
+    M = projected(model)
+    return {"observed": float(r @ r), "expected": float(np.trace(M)), "variance": float(2.0 * np.sum(M * M)),
+            "expected_emulator": float(np.trace(projected(factor * terms.emulator_cov))), "rank": int(Q.shape[1])}
+
+
+def solve_inflation(terms: Sequence[DirectionTerms], measurement_cov: np.ndarray) -> float | None:
+    """The factor a at which sum e^T Pi(a) e = sum tr(Pi(a) (a S + N)) over ``terms``; None without
+    terms or without emulator covariance along the parameter directions.  Searched in INFLATION_BRACKET."""
+    if not terms:
+        return None
+    C = np.asarray(measurement_cov)
+    if sum(direction_chi2(t, C, 1.0)["expected_emulator"] for t in terms) <= 0:
+        return None
+
+    def excess(log_factor: float) -> float:
+        parts = [direction_chi2(t, C, float(np.exp(log_factor))) for t in terms]
+        return sum(p["observed"] for p in parts) - sum(p["expected"] for p in parts)
+
+    lo, hi = np.log(INFLATION_BRACKET)
+    if excess(lo) <= 0:
+        return INFLATION_BRACKET[0]
+    if excess(hi) >= 0:
+        return INFLATION_BRACKET[1]
+    return float(np.exp(optimize.brentq(excess, lo, hi, xtol=1e-4)))
+
+
+def inflation_estimate(terms: Sequence[DirectionTerms], term_folds: np.ndarray, measurement_cov: np.ndarray,
+                       folds: int, spread: bool = True) -> dict[str, Any]:
+    """The cross-validated inflation factor, its chi2 at factor 1, and (``spread``) per-fold values and a
+    leave-one-fold-out (jackknife) standard error."""
+    C = np.asarray(measurement_cov)
+    at_one = [direction_chi2(t, C, 1.0) for t in terms]
+    observed = sum(p["observed"] for p in at_one)
+    expected = sum(p["expected"] for p in at_one)
+    variance = sum(p["variance"] for p in at_one)
+    result: dict[str, Any] = {
+        "factor": solve_inflation(terms, C),
+        "chi2_observed": float(observed),
+        "chi2_expected": float(expected),
+        "excess_z": float((observed - expected) / np.sqrt(variance)) if variance > 0 else None,
+        "directions_per_point": int(np.median([p["rank"] for p in at_one])) if at_one else 0,
+        "n_points": len(terms),
+    }
+    if spread and result["factor"] is not None:
+        term_folds = np.asarray(term_folds)
+        result["per_fold"] = [solve_inflation([t for t, k in zip(terms, term_folds) if k == f], C)
+                              for f in range(folds)]
+        left_out = [solve_inflation([t for t, k in zip(terms, term_folds) if k != f], C) for f in range(folds)]
+        left_out = np.array([np.nan if v is None else v for v in left_out])
+        result["factor_se"] = (float(np.sqrt((folds - 1) / folds * np.nansum((left_out - np.nanmean(left_out)) ** 2)))
+                               if np.isfinite(left_out).sum() >= 2 else None)
+    return result
+
+
+def applied_emulator_inflation(setting: str | float, cv_metrics: Mapping[str, Any] | None) -> float:
+    """The factor the likelihood multiplies the emulator covariance by: 1 for 'none', the number given, or
+    for 'cross_validated' the cross-validated estimate clipped at 1 (1 if there is none, see its note)."""
+    if setting == "none":
+        return 1.0
+    if setting != "cross_validated":
+        return float(setting)
+    if not cv_metrics or "emulator_inflation" not in cv_metrics:
+        raise ConfigError("likelihood.emulator_inflation is 'cross_validated' but the run has no cross-validation")
+    estimate = cv_metrics["emulator_inflation"].get("factor")
+    return 1.0 if estimate is None else max(1.0, float(estimate))
+
+
+def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
+                           scale_powers, noise_split: bool = False):
+    """Fit one emulator per fold and predict its points; returns the per-point table rows, the
+    parameter-direction terms (only with the emulator uncertainty in the likelihood), their folds, the
+    ignored shared-noise covariances (see cross_validate), and with ``noise_split`` and shared noise the
+    noise-model split (see _noise_model_split; otherwise None)."""
+    n, m = training.outputs.shape
+    fold = _fold_assignment(n, folds, split_seed)
     seeds = np.random.SeedSequence(fit_seed).generate_state(folds)
     output_scale = output_scale_for(settings, measurement_cov)
     noise = _noise_covariances(training)
+    noisy = training.output_se is not None
+    shared = training.output_noise_factor is not None
     C = np.asarray(measurement_cov)
     ids = np.array(training.design_ids)
-    rows = []
+    rows: list[dict[str, Any]] = []
+    terms: list[DirectionTerms] = []
+    term_folds: list[int] = []
     ignored: list[np.ndarray] = []
+    split = {"terms": [], "share_targets": [], "share_latent": []} if (
+        noise_split and shared and emulator_uncertainty) else None
     for k in range(folds):
         test = np.flatnonzero(fold == k)
         emulator = PCAGPEmulator(settings, seed=int(seeds[k])).fit(training.subset(ids[fold != k].tolist()),
                                                                    output_scale)
-        shared = training.output_noise_factor is not None
-        if shared:
-            prediction = emulator.predict(training.design[test], noise_factor=training.output_noise_factor[test])
-        else:
-            prediction = emulator.predict(training.design[test])
+        factor = training.output_noise_factor[test] if shared else None
+        prediction = emulator.predict(training.design[test], noise_factor=factor)
         if shared and not emulator_uncertainty:
-            noise_part = emulator.noise_covariance(training.design[test], training.output_noise_factor[test])
+            noise_part = emulator.noise_covariance(training.design[test], factor)
             ignored.append(emulator.noise_covariance(training.design[test]))
+        if emulator_uncertainty:
+            J = _prediction_jacobian(emulator, training.design[test], factor, prediction.mean, scale_powers)
+        if split is not None:
+            target_noise = emulator.noise_covariance(training.design[test], factor)
+            latent = emulator.predict(training.design[test]).cov
+            latent_noise = emulator.noise_covariance(training.design[test])
         for j, i in enumerate(test):
             if shared:
                 S = prediction.cov[j] if emulator_uncertainty else noise_part[j]
@@ -335,6 +452,94 @@ def cross_validate(
                 "emulator_term_expected": float(np.trace(AS)),
                 "emulator_term_variance": float(2 * np.trace(AS @ AS)),
             })
+            if emulator_uncertainty:
+                # With shared noise the prediction is of the noisy value and its covariance includes the
+                # noise: all of it is inflated.  Otherwise the point's own noise is kept apart.
+                terms.append(DirectionTerms(residual=e, emulator_cov=prediction.cov[j],
+                                            other_cov=noise[i] if noisy and not shared else None,
+                                            jacobian=J[j]))
+                term_folds.append(k)
+            if split is not None:
+                # The noise model taken as exact: only the GP-signal and truncation terms are inflated.
+                split["terms"].append(DirectionTerms(residual=e, emulator_cov=prediction.cov[j] - target_noise[j],
+                                                     other_cov=target_noise[j], jacobian=J[j]))
+                split["share_targets"].append(_noise_share(prediction.cov[j], target_noise[j], J[j], C))
+                split["share_latent"].append(_noise_share(latent[j], latent_noise[j], J[j], C))
+    return rows, terms, np.array(term_folds, dtype=int), ignored, split
+
+
+def _noise_share(cov: np.ndarray, noise_cov: np.ndarray, jacobian: np.ndarray, C: np.ndarray) -> float:
+    """The noise-model part's share of an emulator covariance along the parameter directions, tr(Pi N) / tr(Pi S)
+    with Pi the projection of direction_chi2 at Sigma = C + S."""
+    zero = np.zeros(len(C))
+    whole = direction_chi2(DirectionTerms(zero, cov, None, jacobian), C, 1.0)["expected_emulator"]
+    rest = direction_chi2(DirectionTerms(zero, cov - noise_cov, noise_cov, jacobian), C, 1.0)["expected_emulator"]
+    return float(1 - rest / whole) if whole > 0 else float("nan")
+
+
+def _noise_model_split(split: dict[str, list], term_folds: np.ndarray, C: np.ndarray, folds: int) -> dict[str, Any]:
+    """With noise shared between design points: the factor if the noise model were exact (decision 40)."""
+    exact = inflation_estimate(split["terms"], term_folds, C, folds)
+    share_targets = float(np.nanmedian(split["share_targets"]))
+    share_latent = float(np.nanmedian(split["share_latent"]))
+    a = exact["factor"]
+    return {
+        "factor_if_noise_model_exact": a,
+        "factor_se_if_noise_model_exact": exact.get("factor_se"),
+        "noise_model_share_targets": share_targets,
+        "noise_model_share_latent": share_latent,
+        "effective_latent_factor_if_noise_model_exact": None if a is None else 1 + (a - 1) * (1 - share_latent),
+        "note": "the factor above multiplies the whole emulator covariance: the cross-validation's noisy-value "
+        "prediction and the likelihood's latent one, whose noise-model parts (driven by the supplied noise "
+        "factor) differ. It assumes those parts understate the error by the same factor as the GP and "
+        "truncation terms. If the noise model were exact, only the GP and truncation terms would be "
+        "inflated, by factor_if_noise_model_exact; effective_latent_factor_if_noise_model_exact is its "
+        "effect on the latent covariance along the parameter directions, 1 + (a - 1)(1 - latent share), "
+        "comparable with the factor. Shares: medians over points of tr(Pi N) / tr(Pi S) at a = 1, for the "
+        "held-out (noisy) targets and for the latent output at the same points",
+    }
+
+
+def cross_validate(
+    training: TrainingData,
+    settings: PCAGPSettings,
+    folds: int,
+    split_seed: int,
+    fit_seed: int,
+    measurement_cov: np.ndarray,
+    emulator_uncertainty: bool = True,
+    scale_powers: Mapping[str, np.ndarray] | None = None,
+    inflation: str | float = "none",
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """K-fold check of the emulator error in the likelihood's own metric.
+
+    For every design point, predicted by an emulator fitted without its fold, with
+    A = (C_meas + S)^-1 and S the covariance the likelihood assigns to (simulation - emulator mean)
+    (emulator covariance if included, plus the point's own simulation noise), the expected likelihood
+    chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a calibrated emulator its mean over
+    points is m (chi2/m = 1); an excess means the likelihood is too narrow there and the posterior is
+    likely overconfident.  Scale parameters are taken at 1.
+
+    The same predictions also give the emulator-covariance inflation factor (decision 40,
+    ``metrics["emulator_inflation"]``): the factor a on the emulator covariance at which the errors,
+    projected on the directions the parameters (``scale_powers``: the scale parameters, at 1) move the
+    prediction in, match their expected chi2.  chi2/m averages over all m observables and hides an
+    excess in those few directions, which is what makes posteriors overconfident.  ``inflation`` is
+    likelihood.emulator_inflation: the factor applied is recorded, and with 'none' a large,
+    significant estimate raises a warning.
+
+    With training noise correlated between design points, a point's noise is correlated with the
+    noise of the other folds, so the emulator predicts the point's noisy value given them, and S is
+    that prediction's covariance (with the emulator uncertainty off: only its part driven by the
+    noise, ``PCAGPEmulator.noise_covariance``). That combination cannot see the error the shared noise
+    leaves in the latent emulator mean, which the likelihood ignores: its size is measured instead
+    (``ignored_noise_error``, at each fold's held-out points) and reported in a warning.
+    """
+    n, m = training.outputs.shape
+    C = np.asarray(measurement_cov)
+    rows, terms, term_folds, ignored, split = _cross_validation_pass(
+        training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
+        dict(scale_powers or {}), noise_split=True)
     table = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
     excess = float(table["emulator_term_observed"].sum() - table["emulator_term_expected"].sum())
     sd = float(np.sqrt(table["emulator_term_variance"].sum()))
@@ -364,6 +569,11 @@ def cross_validate(
             + ("" if emulator_uncertainty else ", or include the emulator uncertainty in the likelihood")
         )
         _warn(metrics["warning"])
+    metrics["emulator_inflation"] = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation)
+    if split is not None:
+        metrics["emulator_inflation"]["shared_noise"] = _noise_model_split(split, term_folds, C, folds)
+    if "warning" in metrics["emulator_inflation"]:
+        _warn(metrics["emulator_inflation"]["warning"])
     if ignored:
         metrics["ignored_shared_noise_error"] = ignored_noise_error(
             np.concatenate(ignored), C, training.observable_ids
@@ -371,6 +581,45 @@ def cross_validate(
         metrics["caveat"] = ignored_noise_message(metrics["ignored_shared_noise_error"])
         warnings.warn(metrics["caveat"], PocketknifeWarning, stacklevel=2)
     return metrics, table
+
+
+def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation) -> dict[str, Any]:
+    if not emulator_uncertainty:
+        return {"factor": None, "setting": inflation, "applied": 1.0,
+                "note": "not estimated: the likelihood leaves out the emulator covariance"}
+    result = inflation_estimate(terms, term_folds, C, folds)
+    result["setting"] = inflation
+    result["applied"] = applied_emulator_inflation(inflation, {"emulator_inflation": result})
+    result["note"] = (
+        "factor a on the emulator covariance at which the cross-validated errors, projected on the directions "
+        "the parameters move the prediction in (whitened by C_meas + a S + own noise; scale parameters at 1), "
+        "match their expected chi2; chi2 observed/expected and excess z at a = 1 (Gaussian errors, "
+        "independent points: errors of one fold's emulator are correlated, so z overstates the significance); "
+        "per fold and a leave-one-fold-out standard error. Applied: max(1, a) with 'cross_validated'"
+    )
+    factor, z = result["factor"], result["excess_z"]
+    if (inflation == "none" and factor is not None and factor >= THRESHOLDS["cv_inflation_factor_max"]
+            and z is not None and z >= THRESHOLDS["cv_likelihood_chi2_excess_z_min"]):
+        se = result.get("factor_se")
+        result["warning"] = (
+            f"cross-validated emulator errors along the directions the parameters move the prediction in are "
+            f"{factor:.2f}" + ("" if se is None else f" +- {se:.2f}") + f" times the emulator covariance (excess "
+            f"z = {z:.1f} at 1); posteriors are likely overconfident. likelihood.emulator_inflation: "
+            "cross_validated multiplies the emulator covariance by this factor"
+        )
+    elif factor is None:
+        result["note"] += ". No estimate: the emulator covariance is zero along the parameter directions"
+    return result
+
+
+def cross_validated_inflation(training: TrainingData, settings: PCAGPSettings, folds: int, split_seed: int,
+                              fit_seed: int, measurement_cov: np.ndarray,
+                              scale_powers: Mapping[str, np.ndarray] | None = None) -> float | None:
+    """The cross-validated inflation factor alone (no other check, no warnings): closure's nested estimate
+    for each mock emulator, from that emulator's own training points."""
+    _, terms, _, _, _ = _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov,
+                                            True, dict(scale_powers or {}))
+    return solve_inflation(terms, measurement_cov)
 
 
 def _chi2_band(total: float, dof: int) -> dict[str, Any]:

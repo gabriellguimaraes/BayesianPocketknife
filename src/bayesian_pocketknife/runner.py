@@ -56,6 +56,7 @@ from .priors import Prior
 from .predictive import PosteriorPredictive, posterior_predictive
 from .validation import (
     ValidationResult,
+    applied_emulator_inflation,
     check_cross_validation_feasible,
     check_holdout_feasible,
     cross_validate,
@@ -114,6 +115,8 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
     except ConfigError as error:
         if "cross_validation_folds" in config.validation.model_fields_set:
             raise
+        if cross_validation and config.likelihood.emulator_inflation == "cross_validated":
+            raise ConfigError(f"likelihood.emulator_inflation is 'cross_validated', but {error}") from None
         warnings.warn(f"cross-validation check skipped (default {cv_folds} folds are infeasible here): {error}",
                       PocketknifeWarning, stacklevel=2)
         cv_folds, cv_infeasible = None, True
@@ -641,11 +644,15 @@ def _prepare(record: RunRecord) -> None:
                 fit_seed=seeds["cross_validation"],
                 measurement_cov=dataset.measurement_cov,
                 emulator_uncertainty=config.likelihood.emulator_uncertainty,
+                scale_powers=dataset.scale_powers,
+                inflation=config.likelihood.emulator_inflation,
             )
             record.validation.metrics["cross_validation"] = metrics
             record.validation.cross_validation = table
             if "warning" in metrics:
                 record.validation.metrics["warnings"].append(metrics["warning"])
+            if "warning" in metrics["emulator_inflation"]:
+                record.validation.metrics["warnings"].append(metrics["emulator_inflation"]["warning"])
         record.validation.emulator.save(run_dir / "emulator_validation")
         record.validation.save(run_dir / "validation")
 
@@ -659,6 +666,12 @@ def _prepare(record: RunRecord) -> None:
         record.emulator.save(run_dir / "emulator")
 
 
+def emulator_inflation(record: RunRecord) -> float:
+    """The factor the run's likelihood multiplies the emulator covariance by (decision 40)."""
+    return applied_emulator_inflation(record.config.likelihood.emulator_inflation,
+                                      record.validation.metrics.get("cross_validation"))
+
+
 def _build_problem(record: RunRecord) -> Problem:
     config, dataset = record.config, record.dataset
     return Problem(
@@ -669,6 +682,7 @@ def _build_problem(record: RunRecord) -> Problem:
         emulator_uncertainty=config.likelihood.emulator_uncertainty,
         observable_ids=dataset.observable_ids,
         scale_powers=dataset.scale_powers,
+        emulator_inflation=emulator_inflation(record),
     )
 
 
@@ -748,7 +762,8 @@ def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
 
             try:
                 record.sensitivity = analyse(config, dataset, record.emulator, seeds["sensitivity"],
-                                             record.inference.flat_samples())
+                                             record.inference.flat_samples(),
+                                             emulator_inflation=record.problem.emulator_inflation)
                 record.sensitivity.save(run_dir / "sensitivity")
                 sensitivity_figures(record.sensitivity, run_dir / "figures")
             except Exception as error:  # best effort: a failure here must not void a valid posterior

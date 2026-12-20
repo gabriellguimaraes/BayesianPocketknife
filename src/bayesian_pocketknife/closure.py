@@ -63,6 +63,7 @@ from .runner import (
     logger,
     preflight,
 )
+from .validation import applied_emulator_inflation, check_cross_validation_feasible, cross_validated_inflation
 
 #: Credible levels at which coverage is reported.
 LEVELS = (0.5, 0.68, 0.9, 0.95)
@@ -71,6 +72,10 @@ UNIFORMITY_ALPHA = 0.01
 #: KS p-value below which the design is taken to be unevenly spread (the prior weights assume it is even).
 DESIGN_EVENNESS_P_MIN = 1e-3
 DEFAULT_MOCKS = 100
+#: Measurement draws per mock over which the linear check averages the joint coverage (decision 40).
+LINEAR_DRAWS = 2000
+#: Finite-difference step of the linear check's Jacobian, as a fraction of each prior's central 95 % width.
+LINEAR_STEP = 1e-4
 
 
 @dataclass(eq=False)
@@ -86,6 +91,7 @@ class ClosureRecord(RunRecord):
     folds: pd.DataFrame | None = None
     mocks: pd.DataFrame | None = None
     calibration: dict[str, Any] | None = None
+    inflation: dict[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------- planning
@@ -234,6 +240,16 @@ def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tu
     largest_fold = -(-dataset.n_design // folds)
     check_pca_components(config.emulator.settings.pca_components, dataset.n_design - largest_fold,
                          dataset.n_observable)
+    if config.likelihood.emulator_inflation == "cross_validated":
+        try:
+            check_cross_validation_feasible(dataset.n_design - largest_fold, dataset.n_observable,
+                                            config.validation.cross_validation_folds,
+                                            config.emulator.settings.pca_components)
+        except ConfigError as error:
+            raise ConfigError(
+                "likelihood.emulator_inflation is 'cross_validated': each mock emulator estimates its factor by "
+                f"cross-validating its {dataset.n_design - largest_fold} training points, but {error}"
+            ) from None
     available = int(_inside_prior(dataset).sum())
     if available == 0:
         raise ConfigError("no design point lies inside the prior support; there are no mock truths")
@@ -302,12 +318,14 @@ def mock_problem(
     rng: np.random.Generator,
     emulator_uncertainty: bool = True,
     target: tuple[np.ndarray, np.ndarray] | None = None,
+    emulator_inflation: float = 1.0,
 ) -> tuple[Problem, np.ndarray]:
     """The analysis of one mock, and its truth (all parameters, in parameters.yaml order).
 
     ``target``: the mock's simulated data and their noise covariance, when they do not come from the
     design point's values (held-out banks, :meth:`BankHoldout.target`); their noise is independent
-    of the emulator's training noise.
+    of the emulator's training noise.  ``emulator_inflation`` multiplies the emulator covariance in
+    the mock's likelihood (decision 40).
     """
     prior = Prior.from_parameters(dataset.parameters)
     truth = np.empty(dataset.n_parameter)
@@ -337,12 +355,15 @@ def mock_problem(
             cov = measurement_cov + factors[:, None] * noise * factors[None, :]
         emulator = NoisyTarget(emulator, factor[0])
     problem = Problem(prior, emulator, data, cov, emulator_uncertainty=emulator_uncertainty,
-                      observable_ids=dataset.observable_ids, scale_powers=dataset.scale_powers)
+                      observable_ids=dataset.observable_ids, scale_powers=dataset.scale_powers,
+                      emulator_inflation=emulator_inflation)
     return problem, truth
 
 
-def _fit_emulator(settings, seed: int, training: TrainingData, output_scale):
-    """Fit one closure emulator; returns it and the warnings the fit raised, as (message, category).
+def _fit_emulator(settings, seed: int, training: TrainingData, output_scale, inflation: dict | None = None):
+    """Fit one closure emulator; returns it, its cross-validated inflation factor (with ``inflation``,
+    the arguments of :func:`cross_validated_inflation` other than the training data and settings;
+    else None) and the warnings raised, as (message, category).
 
     The warnings are returned rather than raised because the fit may run in a worker process, where
     the parent's stage would not record them; the caller re-raises them (:func:`_fit_emulators`).
@@ -350,23 +371,25 @@ def _fit_emulator(settings, seed: int, training: TrainingData, output_scale):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         emulator = PCAGPEmulator(settings, seed=seed).fit(training, output_scale)
-    return emulator, [(str(w.message), w.category) for w in caught]
+        factor = None if inflation is None else cross_validated_inflation(training, settings, **inflation)
+    return emulator, factor, [(str(w.message), w.category) for w in caught]
 
 
-def _fit_emulators(fits: list, jobs: int) -> list[PCAGPEmulator]:
-    """Fit the closure emulators, in parallel with ``jobs`` > 1; their warnings are raised here, once
-    per distinct message, so that the calling stage records them whichever process fitted them."""
+def _fit_emulators(fits: list, jobs: int) -> list[tuple[PCAGPEmulator, float | None]]:
+    """Fit the closure emulators (and their nested cross-validations), in parallel with ``jobs`` > 1;
+    returns (emulator, inflation factor or None) per fit.  Their warnings are raised here, once per
+    distinct message, so that the calling stage records them whichever process fitted them."""
     if jobs == 1 or len(fits) == 1:
         results = [_fit_emulator(*job) for job in fits]
     else:
         results = Parallel(n_jobs=min(jobs, len(fits)), backend="loky")(delayed(_fit_emulator)(*job) for job in fits)
     seen = set()
-    for _, caught in results:
+    for _, _, caught in results:
         for message, category in caught:
             if (message, category) not in seen:
                 seen.add((message, category))
                 warnings.warn(message, category, stacklevel=2)
-    return [emulator for emulator, _ in results]
+    return [(emulator, factor) for emulator, factor, _ in results]
 
 
 def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, automatic: bool) -> dict[str, Any]:
@@ -422,12 +445,13 @@ def _mock_seeds(seed: int, n_mocks: int) -> list[np.ndarray]:
     return [child.generate_state(3) for child in np.random.SeedSequence([seed, 2]).spawn(n_mocks)]
 
 
-def _run_chunk(dataset, emulators, settings, emulator_uncertainty, holdout, tasks) -> list[dict[str, Any]]:
+def _run_chunk(dataset, emulators, inflations, settings, emulator_uncertainty, holdout, tasks) -> list[dict[str, Any]]:
     """Analyse a chunk of mocks (one worker call; the emulators are unpickled once per chunk)."""
-    return [_run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task) for task in tasks]
+    return [_run_mock(dataset, emulators, inflations, settings, emulator_uncertainty, holdout, task)
+            for task in tasks]
 
 
-def _run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task) -> dict[str, Any]:
+def _run_mock(dataset, emulators, inflations, settings, emulator_uncertainty, holdout, task) -> dict[str, Any]:
     """Analyse one mock; returns its summary row."""
     index, row, fold, group, seeds = task
     start = time.perf_counter()
@@ -435,7 +459,7 @@ def _run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         problem, truth = mock_problem(dataset, emulators[(fold, group)], row, np.random.default_rng(int(seeds[0])),
-                                      emulator_uncertainty, target)
+                                      emulator_uncertainty, target, inflations[(fold, group)])
         result = run_emcee(
             problem,
             nwalkers=settings.nwalkers,
@@ -453,9 +477,12 @@ def _run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task)
         hpd = truth_credible_level(problem, result, truth)["hpd_level_of_truth"]
     mean, sd = samples.mean(axis=0), samples.std(axis=0)
     diag = result.diagnostics
+    simulated = dataset.simulations[row] if target is None else target[0]
+    linear = linear_check(problem, dataset, truth, simulated, np.random.default_rng([int(seeds[0]), 11]))
     out: dict[str, Any] = {"mock": index, "design_id": dataset.design_ids[row], "fold": fold}
     if group >= 0:
         out["held_out_banks"] = " ".join(str(b) for b in holdout.groups[group])
+    out["emulator_inflation"] = problem.emulator_inflation
     for j, name in enumerate(dataset.parameter_names):
         out[f"truth_{name}"] = truth[j]
         out[f"mean_{name}"] = mean[j]
@@ -464,11 +491,106 @@ def _run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task)
     out["hpd_level"] = hpd
     out["n_flags"] = len(diag["flags"])
     out["flags"] = "; ".join(diag["flags"])
+    out.update(linear)
     out["walker_gap_max"] = diag["walker_log_posterior_gap"]["max"]
     out["tau_max"] = diag["autocorrelation_time_max"]
     out["acceptance_mean"] = diag["acceptance_fraction"]["mean"]
     out["seconds"] = round(time.perf_counter() - start, 2)
     return out
+
+
+def linear_check(problem: Problem, dataset: Dataset, truth: np.ndarray, simulated: np.ndarray,
+                 rng: np.random.Generator) -> dict[str, float]:
+    """The mock's error, linearized at the truth, split into the model's part and the measurement draw's
+    part (decision 40).
+
+    With the mock likelihood's covariance Sigma = C_meas + (the rest: emulator, and the mock's own
+    simulation noise), the Jacobian J of the prediction at the truth (central differences) and
+    P = (J^T Sigma^-1 J)^-1, A = P J^T Sigma^-1, the linearized error is A (e_model + e_meas):
+    e_model = scaled simulated values - prediction, e_meas = the measurement draw.  Per parameter:
+    z (this draw), the model part's z against its predicted variance (A (Sigma - C_meas) A^T), the
+    model part's share of the variance, and E[z^2] averaged over the measurement draw (exact in this
+    model).  Joint: chi2 of this draw and the coverage averaged over LINEAR_DRAWS measurement draws.
+    The prior's bounds are ignored, so this is a check of the emulator and the measurement draw, not
+    of the sampled posterior.  Closures of one run.seed share their measurement draws: compare them by
+    the averaged columns.
+    """
+    names, D = dataset.parameter_names, len(truth)
+    prediction = problem.predict(truth[None])
+    mu, S = prediction.mean[0], prediction.cov[0]
+    factors = problem.scale_factors(truth[None])[0]
+    C = np.asarray(dataset.measurement_cov)
+    widths = np.array([p.prior.ppf(0.975) - p.prior.ppf(0.025) for p in dataset.parameters], dtype=float)
+    h = LINEAR_STEP * widths
+    shifted = problem.predict(np.concatenate([truth + np.diag(h), truth - np.diag(h)])).mean
+    J = ((shifted[:D] - shifted[D:]) / (2 * h)[:, None]).T
+    sigma = np.asarray(problem.measurement_cov) + S
+    model_cov = sigma - C
+    Si = np.linalg.inv(sigma)
+    F = J.T @ Si @ J
+    P = np.linalg.pinv(F, hermitian=True)
+    A = P @ J.T @ Si
+    d_model = A @ (factors * simulated - mu)
+    d_meas = A @ (problem.data - factors * simulated)
+    var = np.diag(P)
+    v_model = np.diag(A @ model_cov @ A.T)
+    out: dict[str, float] = {}
+    for j, name in enumerate(names):
+        ok = var[j] > 0
+        out[f"linear_z_{name}"] = float((d_model[j] + d_meas[j]) / np.sqrt(var[j])) if ok else np.nan
+        out[f"linear_z_model_{name}"] = float(d_model[j] / np.sqrt(v_model[j])) if v_model[j] > 0 else np.nan
+        out[f"linear_model_share_{name}"] = float(v_model[j] / var[j]) if ok else np.nan
+        out[f"linear_z2_averaged_{name}"] = float(1 - v_model[j] / var[j] + d_model[j] ** 2 / var[j]) if ok else np.nan
+    rank = int(np.linalg.matrix_rank(F, hermitian=True))
+    total = d_model + d_meas
+    out["linear_rank"] = rank
+    out["linear_joint_chi2"] = float(total @ F @ total)
+    draws = d_model[None] + (A @ np.linalg.cholesky(C) @ rng.standard_normal((len(mu), LINEAR_DRAWS))).T
+    chi2 = np.einsum("ij,jk,ik->i", draws, F, draws)
+    for level in LEVELS:
+        out[f"linear_joint_coverage_{level}"] = float(np.mean(chi2 < stats.chi2.ppf(level, rank))) if rank else np.nan
+    return out
+
+
+def linear_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -> dict[str, Any] | None:
+    """The linear check over the mocks (unweighted): per parameter the RMS z of this closure's draws and
+    with the measurement draw averaged out, the model part's RMS z and median share; joint coverage of
+    this closure's draws and averaged over the draws."""
+    if f"linear_z_{parameter_names[0]}" not in mocks:
+        return None
+
+    def rms(values) -> float:
+        values = np.asarray(values, dtype=float)
+        return float(np.sqrt(np.nanmean(values**2))) if np.isfinite(values).any() else None
+
+    parameters = {}
+    for name in parameter_names:
+        z = (mocks[f"mean_{name}"] - mocks[f"truth_{name}"]) / mocks[f"sd_{name}"]
+        averaged = mocks[f"linear_z2_averaged_{name}"].to_numpy(dtype=float)
+        share = mocks[f"linear_model_share_{name}"].to_numpy(dtype=float)
+        parameters[name] = {
+            "rms_z_sampled": rms(z),
+            "rms_z_linear": rms(mocks[f"linear_z_{name}"]),
+            "rms_z_linear_measurement_averaged": (float(np.sqrt(np.nanmean(averaged)))
+                                                  if np.isfinite(averaged).any() else None),
+            "rms_z_model_part": rms(mocks[f"linear_z_model_{name}"]),
+            "model_share_median": float(np.nanmedian(share)) if np.isfinite(share).any() else None,
+        }
+    ranks = mocks["linear_rank"].to_numpy()
+    chi2 = mocks["linear_joint_chi2"].to_numpy(dtype=float)
+    joint = {
+        "coverage_linear": {str(level): float(np.mean(chi2 < stats.chi2.ppf(level, ranks))) for level in LEVELS},
+        "coverage_linear_measurement_averaged": {
+            str(level): float(np.nanmean(mocks[f"linear_joint_coverage_{level}"])) for level in LEVELS},
+    }
+    return {
+        "parameters": parameters,
+        "joint": joint,
+        "note": "each mock's error linearized at its truth (prior bounds ignored) and split into the model's part "
+        "(emulator error and the mock's own simulation noise) and the measurement draw's; 'measurement averaged' "
+        "removes the luck of the measurement draws, which every closure of one run.seed shares. Model-part RMS z "
+        "above 1 means the emulator covariance understates the error along that parameter's direction",
+    }
 
 
 # --------------------------------------------------------------------------- calibration
@@ -704,13 +826,36 @@ def _execute(record: ClosureRecord) -> None:
         keys = sorted({(int(k), int(g)) for k, g in record.folds.loc[mock_rows, ["fold", "bank_group"]].itertuples(
             index=False)})
         fits = []
+        setting = config.likelihood.emulator_inflation
         for k, g in keys:
             ids = record.folds.loc[record.folds["fold"] != k, "design_id"].tolist()
             data = dataset.training_data().subset(ids) if g < 0 else holdout.training(dataset, g, ids)
             fit_seed = int(fold_seeds[k]) if g < 0 else int(np.random.SeedSequence([seed, 4, k, g]).generate_state(1)[0])
-            fits.append((settings, fit_seed, data, output_scale))
-        emulators = dict(zip(keys, _fit_emulators(fits, record.jobs)))
+            nested = None
+            if setting == "cross_validated":
+                # Each mock emulator's own factor, from its training points only: no mock helps set it.
+                nested = {"folds": config.validation.cross_validation_folds, "split_seed": config.validation.seed,
+                          "fit_seed": int(np.random.SeedSequence([seed, 5, k, g + 1]).generate_state(1)[0]),
+                          "measurement_cov": dataset.measurement_cov, "scale_powers": dataset.scale_powers}
+            fits.append((settings, fit_seed, data, output_scale, nested))
+        fitted = _fit_emulators(fits, record.jobs)
+        emulators = {key: emulator for key, (emulator, _) in zip(keys, fitted)}
+        inflations = {key: applied_emulator_inflation(setting, None if setting != "cross_validated"
+                                                      else {"emulator_inflation": {"factor": factor}})
+                      for key, (_, factor) in zip(keys, fitted)}
         logger.info("%d emulators fitted (%s)", len(keys), "fold x held-out bank group" if holdout else "folds")
+        if setting != "none":
+            estimates = [factor for _, factor in fitted]
+            record.inflation = {
+                "setting": setting,
+                "emulators": [{"fold": k, "bank_group": g, "estimate": est, "applied": inflations[(k, g)]}
+                              for (k, g), est in zip(keys, estimates)],
+                "note": "factor on each mock emulator's covariance in the mock likelihoods"
+                + ("; estimated by cross-validating that emulator's own training points "
+                   f"({config.validation.cross_validation_folds} folds) and clipped at 1"
+                   if setting == "cross_validated" else ""),
+            }
+            _write_json(run_dir / "closure" / "emulator_inflation.json", record.inflation)
         if holdout is not None:
             record.bank_info = _bank_info(dataset, holdout, record.folds[mock_rows],
                                           config.closure.held_out_banks is None)
@@ -732,7 +877,8 @@ def _execute(record: ClosureRecord) -> None:
         chosen = record.folds[record.folds["mock"] >= 0].sort_values("mock")
         seeds = _mock_seeds(seed, record.n_mocks)
         tasks = [(int(r.mock), int(i), int(r.fold), int(r.bank_group), seeds[int(r.mock)]) for i, r in chosen.iterrows()]
-        shared = (dataset, emulators, record.inference_settings, config.likelihood.emulator_uncertainty, holdout)
+        shared = (dataset, emulators, inflations, record.inference_settings, config.likelihood.emulator_uncertainty,
+                  holdout)
         rows: list[dict[str, Any]] = []
         if record.jobs == 1:
             for task in tasks:
@@ -745,7 +891,7 @@ def _execute(record: ClosureRecord) -> None:
             # Each chunk gets only the emulators its mocks use (one per fold x held-out bank group).
             results = Parallel(n_jobs=record.jobs, backend="loky", return_as="generator")(
                 delayed(_run_chunk)(dataset, {(c[2], c[3]): emulators[(c[2], c[3])] for c in chunk},
-                                    *shared[2:], chunk)
+                                    {(c[2], c[3]): inflations[(c[2], c[3])] for c in chunk}, *shared[3:], chunk)
                 for chunk in chunks
             )
             for chunk_rows in results:
@@ -758,6 +904,7 @@ def _execute(record: ClosureRecord) -> None:
 
     with _stage(record, "calibration"):
         record.calibration = calibration_summary(record.mocks, dataset.parameter_names, design_evenness(dataset))
+        record.calibration["linear"] = linear_summary(record.mocks, dataset.parameter_names)
         _write_json(run_dir / "closure" / "calibration.json", record.calibration)
         for flag in record.calibration["flags"]:
             warnings.warn(f"closure: {flag}", PocketknifeWarning, stacklevel=1)
@@ -776,6 +923,50 @@ def _execute(record: ClosureRecord) -> None:
 
 
 # --------------------------------------------------------------------------- report
+
+
+def _linear_lines(linear: dict[str, Any] | None) -> list[str]:
+    from .report import _fmt, markdown_table
+
+    if not linear:
+        return []
+
+    def fmt(value, digits=3):
+        return "n/a" if value is None else _fmt(value, digits)
+
+    rows = []
+    for name, info in linear["parameters"].items():
+        rows.append({"parameter": name, "RMS z sampled": fmt(info["rms_z_sampled"]),
+                     "RMS z linear": fmt(info["rms_z_linear"]),
+                     "measurement averaged": fmt(info["rms_z_linear_measurement_averaged"]),
+                     "model part": fmt(info["rms_z_model_part"]),
+                     "model share": fmt(info["model_share_median"], 2)})
+    joint = linear["joint"]
+    levels = " / ".join(f"{int(float(level) * 100)}" for level in joint["coverage_linear"])
+    return ["", "## Linear check: the measurement draws' luck and the emulator's part", "",
+            "Each mock's error linearized at its truth (prior bounds ignored) and split into the model's part "
+            "(emulator, and the mock's own simulation noise) and the measurement draw's. Closures of one "
+            "`run.seed` draw the same measurement errors, so their sampled coverages are not independent: compare "
+            "them by the measurement-averaged numbers. A model-part RMS z above 1 means the emulator covariance "
+            "understates the error along that parameter's direction (see `likelihood.emulator_inflation`).", "",
+            markdown_table(pd.DataFrame(rows)), "",
+            f"Joint coverage {levels} %: linear "
+            + " / ".join(f"{v:.2f}" for v in joint["coverage_linear"].values())
+            + "; measurement draws averaged out "
+            + " / ".join(f"{v:.2f}" for v in joint["coverage_linear_measurement_averaged"].values()) + ".", ""]
+
+
+def _inflation_text(record: ClosureRecord) -> str:
+    info = record.inflation
+    if info is None:
+        return ""
+    applied = [e["applied"] for e in info["emulators"]]
+    if info["setting"] != "cross_validated":
+        return f", its covariance multiplied by {applied[0]:.3g} (likelihood.emulator_inflation)"
+    estimates = [e["estimate"] for e in info["emulators"] if e["estimate"] is not None]
+    spread = f"{min(estimates):.2f}-{max(estimates):.2f}" if estimates else "none"
+    return (f", its covariance multiplied by each mock emulator's own cross-validated factor (estimates {spread}; "
+            f"applied {min(applied):.2f}-{max(applied):.2f}, at least 1; `closure/emulator_inflation.json`)")
 
 
 def plot_coverage(record: ClosureRecord, path: Path) -> str:
@@ -876,7 +1067,8 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     lines.append(
         f"Mock analyses: {s.nwalkers} walkers x {s.nsteps} steps (discard {s.discard}), initialization "
         f"{s.initialization}, moves {' + '.join(m.type for m in s.moves)}; emulator uncertainty "
-        f"{'included' if record.config.likelihood.emulator_uncertainty else 'ignored'}."
+        f"{'included' if record.config.likelihood.emulator_uncertainty else 'ignored'}"
+        + _inflation_text(record) + "."
     )
     if record.ignored_noise is not None:
         lines += ["", f"**Caveat:** {_ignored_message(record)}."]
@@ -919,6 +1111,7 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     else:
         lines += ["No calibration flags.", ""]
     lines.append(f"Note: {cal['note']}.")
+    lines += _linear_lines(cal.get("linear"))
     timing = record.mocks["seconds"]
     lines += ["", "## Mock analyses", "",
               f"Median autocorrelation time (max over parameters) {_fmt(record.mocks['tau_max'].median(), 3)}; "
@@ -935,4 +1128,5 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     return path
 
 
-__all__ = ["BankHoldout", "ClosureRecord", "calibration_summary", "mock_problem", "plan_folds", "run_closure"]
+__all__ = ["BankHoldout", "ClosureRecord", "calibration_summary", "linear_check", "linear_summary", "mock_problem",
+           "plan_folds", "run_closure"]

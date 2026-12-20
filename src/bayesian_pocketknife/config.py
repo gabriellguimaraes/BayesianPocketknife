@@ -88,7 +88,22 @@ class LikelihoodConfig(_Section):
     family: Literal["gaussian"] = "gaussian"
     measurement_covariance: Literal["diagonal_from_standard_errors", "full"]
     emulator_uncertainty: bool = True
+    #: Factor on the emulator covariance in the likelihood (decision 40): "none" (1), a number >= 1, or
+    #: "cross_validated": the factor at which the cross-validated emulator errors, projected on the
+    #: directions the parameters move the prediction in, match the emulator covariance (at least 1).
+    emulator_inflation: (
+        Literal["none", "cross_validated"] | Annotated[float, Field(ge=1.0, allow_inf_nan=False)]
+    ) = "none"
     discrepancy: Literal["none"] = "none"
+
+    @model_validator(mode="after")
+    def _check_inflation(self) -> LikelihoodConfig:
+        if not self.emulator_uncertainty and self.emulator_inflation not in ("none", 1.0):
+            raise ValueError(
+                "likelihood.emulator_inflation multiplies the emulator covariance, which "
+                "likelihood.emulator_uncertainty: false leaves out; set it to 'none'"
+            )
+        return self
 
 
 class OptimizationSettings(_Section):
@@ -272,6 +287,11 @@ class Config(_Section):
                 "set it to 'correlated_standard_errors' (correlation between observables, CSV) or "
                 "'design_correlated_standard_errors' (also between design points, HDF5) to use the file, "
                 "or remove the file entry"
+            )
+        if self.likelihood.emulator_inflation == "cross_validated" and self.validation.cross_validation_folds is None:
+            raise ValueError(
+                "likelihood.emulator_inflation is 'cross_validated' but validation.cross_validation_folds is null; "
+                "the factor is estimated from the cross-validation"
             )
         self.closure_inference_settings()  # validate the overrides now
         return self

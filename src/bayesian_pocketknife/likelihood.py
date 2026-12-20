@@ -60,6 +60,9 @@ class Problem:
     ``emulator_uncertainty=False`` drops the whole emulator covariance (GP and
     PCA truncation terms) and treats the emulator mean as exact.
 
+    ``emulator_inflation`` multiplies the emulator covariance (likelihood.emulator_inflation,
+    decision 40); it must be 1 when the emulator uncertainty is off.
+
     ``scale_powers`` maps the names of *scale parameters* to their power per
     observable.  Scale parameters are sampled like the others but not passed to
     the emulator; they multiply observable l of the prediction by
@@ -76,12 +79,18 @@ class Problem:
         emulator_uncertainty: bool = True,
         observable_ids: Sequence[str] | None = None,
         scale_powers: Mapping[str, np.ndarray] | None = None,
+        emulator_inflation: float = 1.0,
     ) -> None:
         self.prior = prior
         self.emulator = emulator
         self.data = np.asarray(data, dtype=float)
         self.measurement_cov = np.asarray(measurement_cov, dtype=float)
         self.emulator_uncertainty = emulator_uncertainty
+        self.emulator_inflation = float(emulator_inflation)
+        if not (np.isfinite(self.emulator_inflation) and self.emulator_inflation > 0):
+            raise ValueError("emulator_inflation must be a positive finite number")
+        if not emulator_uncertainty and self.emulator_inflation != 1.0:
+            raise ValueError("emulator_inflation needs the emulator uncertainty in the likelihood")
         m = self.data.shape[0]
         if self.measurement_cov.shape != (m, m):
             raise ValueError(f"measurement covariance must be ({m}, {m})")
@@ -131,8 +140,8 @@ class Problem:
     def predict(self, theta) -> Prediction:
         """Model prediction at full parameter points: emulator output times the scale factors.
 
-        The covariance is the emulator covariance (zero with ``emulator_uncertainty=False``),
-        scaled by the same factors.
+        The covariance is the emulator covariance (zero with ``emulator_uncertainty=False``) times
+        ``emulator_inflation``, scaled by the same factors.
         """
         theta = np.atleast_2d(np.asarray(theta, dtype=float))
         prediction = self.emulator.predict(theta[:, self.emulated_index])
@@ -163,7 +172,7 @@ class Problem:
 
     def emulator_covariance(self, prediction: Prediction) -> np.ndarray:
         if self.emulator_uncertainty:
-            return prediction.cov
+            return prediction.cov if self.emulator_inflation == 1.0 else self.emulator_inflation * prediction.cov
         return np.zeros_like(prediction.cov)
 
     def log_likelihood(self, theta) -> np.ndarray:
