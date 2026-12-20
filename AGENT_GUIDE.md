@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.4.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.5.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -14,7 +14,8 @@ Gaussian (measurement plus emulator covariance), and the sampler is emcee. BPK a
 the emulator, tests calibration (`bpk closure`) and computes sensitivities.
 
 It does not run a simulator, generate designs, take correlated priors (each prior is uniform,
-normal or lognormal) or model discrepancy. You supply training-noise correlations. Missing
+normal or lognormal) or model discrepancy. You supply training-noise correlations, or for
+noise shared between design points (CRN) replicates from which BPK estimates it. Missing
 outputs, replicated design points and fixed parameters are not supported.
 
 ## 2. Install and run
@@ -23,7 +24,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.4.0
+bpk --version                       # bpk 0.5.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -35,7 +36,7 @@ pytest (`pip install -e '.[dev]'`).
 | `bpk validate CONFIG` | Loads and cross-checks the config and inputs; prints a summary and warnings. Writes nothing | |
 | `bpk run CONFIG` | Full analysis into a new run directory | `--output-root DIR`, `--progress` |
 | `bpk resume RUN_DIR` | Finishes an interrupted run in its own directory | `--nsteps N`, `--discard N` (extend into a new directory), `--output-root` (with those) |
-| `bpk closure CONFIG` | Calibration study with held-out design points as mock data | `--mocks N`, `--jobs N` (processes, default 1), `--output-root` |
+| `bpk closure CONFIG` | Calibration study with held-out design points (with CRN banks: held-out banks) as mock data | `--mocks N`, `--jobs N` (processes, default 1), `--output-root` |
 | `bpk sensitivity CONFIG` | Sobol indices and constraints at prior draws (no measured values used) | `--output-root` |
 | `bpk sensitivity --run RUN_DIR` | The same with a completed run's emulator and posterior | `--exact` (leave-one-group-out MCMC reruns) |
 
@@ -83,9 +84,11 @@ parameters:
 | --- | --- |
 | `design.csv` | `design_id` plus exactly one column per emulated parameter. Rejected: scale-parameter columns, constant columns, repeated rows. Points outside the prior only warn |
 | `observables.csv` | `observable_id,label,unit`, optional `group`, any extra metadata columns. `group` selects scale-parameter targets and sensitivity groups; no group means its own group |
-| `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic`. Every design × observable pair exactly once. Observables constant over the design are rejected |
+| `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic` and there is no `simulation_replicates` file. Every design × observable pair exactly once. Observables constant over the design are rejected |
 | `simulation_correlation.csv` | `training_noise: correlated_standard_errors` only. `observable_id_i,observable_id_j,correlation`, every ordered pair including the diagonal (1). Add a `design_id` column for one matrix per design point (then every point is required). Symmetric and positive semidefinite |
 | `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error` |
+| `simulation_replicates.h5` | `design_correlated_standard_errors` only, instead of `simulation_correlation.h5` and `standard_error` (BPK estimates both). Datasets `design_id` (n,), `observable_id` (m,), `replicates` (n, m, R ≥ 2), and root attribute `kind` (no other attributes): `banks` (bank b uses the same random numbers at every design point) or `bootstrap` (a paired bootstrap: the same resampled events at every point). `value` stays your estimate (bank mean or pooled); one more than 4 standard errors from its replicate mean warns. Fewer than 3n replicates warns (recipe 5.5) |
+| `simulation_banks.h5` | Optional, `design_correlated_standard_errors` with a factor or bootstrap replicates: per-bank values in the replicates format, `kind: banks`, used only for closure from held-out banks (recipe 5.6). Rejected when `simulation_replicates` already holds banks |
 | `measurements.csv` | `observable_id,value,standard_error` with `likelihood.measurement_covariance: diagonal_from_standard_errors`; `observable_id,value` with `full` (a `standard_error` column is then rejected). Every observable required |
 | `measurement_covariance.csv` | `full` only. `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal; symmetric, positive definite |
 | `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
@@ -108,7 +111,8 @@ the three noisy `training_noise` modes. You still write `parameters.yaml`, `desi
 | `parameters must match parameters.yaml exactly` | `truth.yaml` lacks a parameter, often a scale parameter |
 | `pca_components = k is too large` | k ≤ min(n_train − 1, n_observable) |
 | `nwalkers = N must be at least` | ≥ 2 n_parameter (stretch) or 2 (n_parameter + 1) (DE); scale parameters count |
-| `is given but` / `is not given` | File entries must match modes: `full` needs `measurement_covariance`, the two correlated noise modes need `simulation_correlation`, other modes must not have them |
+| `is given but` / `is not given` | File entries must match modes: `full` needs `measurement_covariance`, the two correlated noise modes need `simulation_correlation` (`design_correlated_standard_errors`: or `simulation_replicates`, not both), other modes must not have them |
+| `the standard errors are estimated from the replicates` | With `simulation_replicates`, remove the `standard_error` column |
 
 ## 4. A minimal config
 
@@ -129,6 +133,8 @@ inputs:                        # relative to this file
   measurements: measurements.csv            # observable_id,value
   measurement_covariance: measurement_covariance.csv
   # simulation_correlation: ...             # only for the two correlated noise modes
+  # simulation_replicates: ...              # CRN noise only, instead of simulation_correlation (recipe 5.5)
+  # simulation_banks: ...                   # CRN noise only, optional: per-bank values for closure
   # truth: truth.yaml                       # only for synthetic data
 emulator:
   backend: sklearn             # only value
@@ -172,7 +178,7 @@ closure:                       # read only by `bpk closure`
 | `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
-| `closure` | `mocks` (min(100, design points inside the prior)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags) |
+| `closure` | `mocks` (min(100, design points inside the prior)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
 | `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
 
 ## 5. Recipes
@@ -230,7 +236,7 @@ for k in (2, 3, 4, 5):
 The same keys are in every run's `validation/metrics.json`. Want `marginal.rms_z` ≈ 1,
 `truncation.energy_ratio` ≈ 1 (above 2 warns), `retained_components.verdict` `consistent` or
 `too_small` (conservative, a note), and `error_vs_measurement.mean_chi2_per_observable` ≪ 1.
-On the synthetic example the last is 22, 0.46 and 0.010 for k = 2, 3, 4, but k = 4 has
+On the synthetic example the last is 26, 0.48 and 0.011 for k = 2, 3, 4, but k = 4 has
 truncation ratio 2.07 (10 held-out points). If criteria disagree, check with `bpk closure`.
 
 ### 5.4 Add a scale parameter
@@ -242,7 +248,7 @@ to `truth.yaml` if there is one, never to `design.csv`. `bpk validate` then prin
 ### 5.5 Declare CRN (design-correlated) training noise
 
 If each design point is simulated as B banks, and bank b uses the same random numbers at every
-design point:
+design point, give BPK the banks and it estimates the noise:
 
 ```python
 import h5py
@@ -252,24 +258,34 @@ import pandas as pd
 banks = np.load("banks.npy")      # (B, n_design, n_observable), rows in design.csv order
 design_ids = list(pd.read_csv("design.csv", dtype=str)["design_id"])
 observable_ids = list(pd.read_csv("observables.csv", dtype=str)["observable_id"])
-B = banks.shape[0]
 mean = banks.mean(axis=0)
-se = banks.std(axis=0, ddof=1) / np.sqrt(B)
-factor = np.moveaxis((banks - mean) / np.sqrt(B * (B - 1)), 0, -1)   # (n_design, n_observable, B)
 
-pd.DataFrame([(d, o, mean[i, l], se[i, l]) for i, d in enumerate(design_ids)
-              for l, o in enumerate(observable_ids)],
-             columns=["design_id", "observable_id", "value", "standard_error"]).to_csv("simulations.csv", index=False)
-with h5py.File("simulation_correlation.h5", "w") as f:
+pd.DataFrame([(d, o, mean[i, l]) for i, d in enumerate(design_ids) for l, o in enumerate(observable_ids)],
+             columns=["design_id", "observable_id", "value"]).to_csv("simulations.csv", index=False)
+with h5py.File("simulation_replicates.h5", "w") as f:
     f.create_dataset("design_id", data=design_ids, dtype=h5py.string_dtype())
     f.create_dataset("observable_id", data=observable_ids, dtype=h5py.string_dtype())
-    f.create_dataset("factor", data=factor)
+    f.create_dataset("replicates", data=np.moveaxis(banks, 0, -1))   # (n_design, n_observable, B)
+    f.attrs["kind"] = "banks"
 ```
 
-Then set `inputs.simulation_correlation: simulation_correlation.h5` and
-`training_noise: design_correlated_standard_errors`. From a full correlation matrix of the n·m
-values (design-major rows), use eigenvectors × √(positive eigenvalues), reshaped to (n, m, r).
-The run's `data/simulation_correlation_info.json` reports the mean correlation between points.
+Then set `inputs.simulation_replicates: simulation_replicates.h5` and
+`training_noise: design_correlated_standard_errors`. The run's
+`data/simulation_correlation_info.json` reports the number of replicates and the mean
+correlation between points.
+
+The noise covariance between the n design points is estimated from R − 1 deviations, so it
+needs R ≥ 3n replicates; with fewer the emulator is overconfident and BPK warns (section 7).
+Banks rarely reach that. A paired bootstrap does: resample the same events (proposal IDs) at
+every design point, write the R estimates with `kind = "bootstrap"`, and keep the estimate
+from all events as `value`. Keeping per-bank values as well allows closure from held-out banks
+(recipe 5.6).
+
+To supply the noise yourself instead, write `simulation_correlation.h5` (section 3) and the
+`standard_error` column. From the banks this is what BPK computes:
+`factor = np.moveaxis((banks - mean) / np.sqrt(B * (B - 1)), 0, -1)`, `standard_error` its
+row norms. From a full correlation matrix of the n·m values (design-major rows), use
+eigenvectors × √(positive eigenvalues), reshaped to (n, m, r).
 
 ### 5.6 Closure study
 
@@ -277,8 +293,8 @@ The run's `data/simulation_correlation_info.json` reports the mean correlation b
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 bpk closure config.yaml --mocks 50 --jobs 2
 ```
 
-It prints the 68% and 95% coverage and a verdict for each parameter and `joint` (about a
-minute on the synthetic example). Results go to `<output_root>/<run.name>-closure/<timestamp>/`
+It prints the 68% and 95% coverage and a verdict for each parameter and `joint` (about 1.5
+minutes on the synthetic example). Results go to `<output_root>/<run.name>-closure/<timestamp>/`
 and do not depend on `--jobs`.
 
 ```python
@@ -295,6 +311,21 @@ print(cal["flags"], cal["mocks_with_sampler_flags"], cal["effective_mocks"], cal
 Verdicts: `consistent with calibration`, `overconfident (truth too often in the tails)`,
 `underconfident (truth too often near the centre)`. `closure/mocks.csv` has one row per mock:
 truth, posterior mean, sd and quantile per parameter, `hpd_level`, sampler `flags`, `prior_weight`.
+
+**With CRN banks** (`simulation_replicates` of kind `banks`, or `simulation_banks`), each mock
+instead holds out a group of banks: its emulator is fitted without them, and its data are
+their mean, whose noise is independent of the training noise, as real data's is.
+`closure.held_out_banks` sets the banks per mock. By default BPK chooses it so that the mocks'
+simulation noise is about the measurement variance, with at least 5 groups; 0 goes back to
+design-point mocks. Read the plan and its caveats:
+
+```python
+banks = study / "closure/held_out_banks.json"
+if banks.exists():
+    info = json.loads(banks.read_text())
+    print(info["banks_per_mock"], len(info["groups"]), info["mock_noise_variance_over_measurement"])
+    print(info["caveats"])   # mock noise > 3x measurement, < 5 groups, or too few banks per mock's emulator
+```
 
 ### 5.7 Resume, extend or repeat a run
 
@@ -357,7 +388,9 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
 | `inference/chain.h5`, `emulator/` | emcee chain (HDF5). Fitted emulator (`model.joblib` is a pickle: load only your own) |
 
 `bpk closure` writes `<run.name>-closure/<timestamp>/`: `closure/calibration.json`,
-`closure/mocks.csv`, `closure/folds.csv`, `figures/closure_*.png`, `summary.md`.
+`closure/mocks.csv`, `closure/folds.csv`, `figures/closure_*.png`, `summary.md`; with CRN
+banks `closure/held_out_banks.json`, and with CRN noise and emulator uncertainty off
+`closure/ignored_shared_noise_error.json`.
 `bpk sensitivity` writes `<run.name>-sensitivity/<timestamp>/sensitivity/`.
 
 | Exit code | Meaning |
@@ -387,14 +420,20 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
   `write_bpk_inputs` refuses the other modes for CRN results).
 - **Keep `emulator_uncertainty: true` with CRN noise.** Shared noise leaves an error in the
   emulator mean about as large as the noise; only the emulator covariance carries it into the
-  likelihood. With it off, cross-validation and closure cannot show this (BPK warns).
+  likelihood. With it off, cross-validation and design-point closure cannot show this, and
+  held-out-bank closure dilutes it; BPK measures the ignored error and warns
+  (`closure/ignored_shared_noise_error.json`).
+- **Too few CRN replicates make the emulator overconfident.** With R < 3n replicates for n
+  design points, latent RMS z was 1.2–1.5 on the CRN toy (1.04–1.1 at R = 3n). BPK warns
+  (`R replicates for n design points`); use a paired bootstrap (recipe 5.5).
 - **PCA truncation with shared noise.** With CRN the in-sample truncation covariance can be
   about 2× too small, and the held-out checks cannot detect it. Keep
   `truncation_sd_over_measurement_sd` (`validation/metrics_by_observable.csv`) small.
 - **Closure truths are design points.** Mocks come only from design points inside the prior,
   so the design caps their number (`60 mocks requested but only 50 design points lie inside
-  the prior support`). Each uses an emulator fitted without its fold, and with CRN it shares
-  the training noise. Closure ignores the measured values but needs the measurement errors.
+  the prior support`). Each uses an emulator fitted without its fold. With CRN its noise is
+  shared with the training noise unless per-bank values are given (then banks are held out).
+  Closure ignores the measured values but needs the measurement errors.
 - **Scale parameters are not emulator inputs.** They are absent from `design.csv` (a column is
   rejected) and `emulator.predict`, but present in `truth.yaml`, the samples and n_parameter:
   with DE `nwalkers` ≥ 2 (n_parameter + 1), also in `closure.inference` overrides.
@@ -430,13 +469,14 @@ A run is good when:
 
 Calibration is good when `bpk closure` says `consistent with calibration` for every parameter
 and `joint`, with empty `flags`, `mocks_with_sampler_flags` 0 and coverages inside
-`binomial_band_95`. ~100 mocks only show clear miscalibration; check `effective_mocks`.
+`binomial_band_95`. ~100 mocks only show clear miscalibration; check `effective_mocks`. With
+held-out banks, also read the `caveats` in `closure/held_out_banks.json`.
 
 Tests, from a clone with the `dev` extra:
 
 ```bash
 pytest -q                  # whole suite, about 2 min
-pytest -q -m "not slow"    # skips the 10 slow end-to-end tests, about 1 min
+pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
 ```
 
 ## 9. Where to read more
@@ -444,7 +484,9 @@ pytest -q -m "not slow"    # skips the 10 slow end-to-end tests, about 1 min
 [README.md](README.md) sections: [Configuration](README.md#configuration) (every key),
 [Priors](README.md#priors), [Scale parameters](README.md#scale-parameters), [Training noise](README.md#training-noise),
 [Noise correlated between design points](README.md#noise-correlated-between-design-points-common-random-numbers),
+[From replicates](README.md#from-replicates-banks-or-bootstrap),
 [Sampler start and checks](README.md#sampler-start-and-checks), [Closure studies](README.md#closure-studies),
+[Closure with held-out banks](README.md#closure-with-noise-correlated-between-design-points-held-out-banks),
 [Interrupting, resuming and extending runs](README.md#interrupting-resuming-and-extending-runs),
 [Emulator error and small designs](README.md#emulator-error-and-small-designs), [Sensitivity analysis](README.md#sensitivity-analysis),
 [Statistical model](README.md#statistical-model), [Python API](README.md#python-api), [Limitations](README.md#limitations).
