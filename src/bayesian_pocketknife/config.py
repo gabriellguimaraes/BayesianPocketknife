@@ -41,6 +41,13 @@ class InputsConfig(_Section):
     measurements: str
     measurement_covariance: str | None = None
     simulation_correlation: str | None = None
+    #: Replicates of every simulated value (HDF5: banks or bootstrap replicates), from which the standard
+    #: errors and the noise correlation between design points are estimated; replaces
+    #: simulation_correlation and the standard_error column for design_correlated_standard_errors.
+    simulation_replicates: str | None = None
+    #: Per-bank values (HDF5, the replicates format with kind "banks") for closure mocks from held-out
+    #: banks, when the noise comes from elsewhere (a factor or bootstrap replicates).
+    simulation_banks: str | None = None
     truth: str | None = None
 
 
@@ -162,6 +169,11 @@ class ClosureConfig(_Section):
     inference: dict[str, Any] = Field(default_factory=dict)
     #: warn: report calibration flags; fail: also end with an error (exit code 3).
     on_diagnostic_flags: Literal["warn", "fail"] = "warn"
+    #: With per-bank values (noise correlated between design points): banks held out of each mock's
+    #: emulator, whose mean is the mock's simulated data, so its noise is independent of the training
+    #: noise.  Default: 1 when per-bank values are given, otherwise 0 (mocks from the design points'
+    #: values, whose noise the emulator has partly learned).
+    held_out_banks: NonNegInt | None = None
 
 
 class PredictionsConfig(_Section):
@@ -231,11 +243,28 @@ class Config(_Section):
             )
         noise = self.emulator.settings.training_noise
         has_correlation = self.inputs.simulation_correlation is not None
+        has_replicates = self.inputs.simulation_replicates is not None
         correlated = noise in ("correlated_standard_errors", "design_correlated_standard_errors")
-        if correlated and not has_correlation:
+        if has_replicates and noise != "design_correlated_standard_errors":
+            raise ValueError(
+                f"inputs.simulation_replicates is given but emulator.settings.training_noise is {noise!r}; "
+                "replicates are supported for 'design_correlated_standard_errors' only"
+            )
+        if self.inputs.simulation_banks is not None and noise != "design_correlated_standard_errors":
+            raise ValueError(
+                f"inputs.simulation_banks is given but emulator.settings.training_noise is {noise!r}; "
+                "per-bank values are used only with 'design_correlated_standard_errors'"
+            )
+        if has_replicates and has_correlation:
+            raise ValueError(
+                "give either inputs.simulation_correlation (a noise factor) or inputs.simulation_replicates "
+                "(replicates from which BPK estimates it), not both"
+            )
+        if correlated and not (has_correlation or has_replicates):
             raise ValueError(
                 f"emulator.settings.training_noise is {noise!r} but "
                 "inputs.simulation_correlation is not given; supply the correlation file"
+                + (" (or inputs.simulation_replicates)" if noise == "design_correlated_standard_errors" else "")
             )
         if not correlated and has_correlation:
             raise ValueError(

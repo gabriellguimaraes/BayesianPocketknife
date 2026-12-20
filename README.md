@@ -120,6 +120,8 @@ All paths are resolved relative to the configuration file.
 | `simulations.csv` | Long form: `design_id,observable_id,value`, plus `standard_error` when training noise is modelled. Every design × observable pair is required; no other columns |
 | `simulation_correlation.csv` | `correlated_standard_errors` only: `observable_id_i,observable_id_j,correlation`, every ordered pair. One training-noise correlation shared by all design points or, with an extra `design_id` column, one per design point (every design point required) |
 | `simulation_correlation.h5` | `design_correlated_standard_errors` only: the training-noise correlation between all design points and observables, as a factor (see [Noise correlated between design points](#noise-correlated-between-design-points-common-random-numbers)) |
+| `simulation_banks.h5` | `design_correlated_standard_errors` only, optional: per-bank values for [closure from held-out banks](#closure-with-noise-correlated-between-design-points-held-out-banks), when the noise comes from a factor or bootstrap replicates (same format as `simulation_replicates.h5`, `kind: banks`) |
+| `simulation_replicates.h5` | `design_correlated_standard_errors` only, instead of `simulation_correlation.h5` and the `standard_error` column: replicates of every simulated value (banks or bootstrap replicates), from which BPK estimates both (see [From replicates](#from-replicates-banks-or-bootstrap)) |
 | `measurements.csv` | `observable_id,value,standard_error` (diagonal mode), or `observable_id,value` (full mode) |
 | `measurement_covariance.csv` | Full mode only: `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal |
 | `truth.yaml` | Optional, for closure tests: `schema_version: 1`, `parameters: {name: value}` |
@@ -182,6 +184,9 @@ inputs:                       # parameters, design, observables, simulations, me
   measurement_covariance: null   # required iff likelihood.measurement_covariance is "full"
   simulation_correlation: null   # required iff training_noise is "correlated_standard_errors" (CSV)
                                  # or "design_correlated_standard_errors" (HDF5)
+  simulation_replicates: null    # design_correlated_standard_errors only, instead of the above:
+                                 # replicates from which BPK estimates the noise (HDF5)
+  simulation_banks: null         # optional per-bank values for closure (HDF5, kind banks)
   truth: truth.yaml              # optional
 emulator:
   backend: sklearn            # only
@@ -232,6 +237,7 @@ closure:                      # optional; used by `bpk closure` only
   folds: 5
   inference: {}               # overrides of inference.settings for the mocks, e.g. {nsteps: 3000, discard: 1000}
   on_diagnostic_flags: warn   # or: fail (exit code 3 on calibration flags)
+  held_out_banks: null        # with per-bank values: banks held out per mock (default: automatic; 0: off)
 sensitivity:                  # optional
   enabled: true               # stage of `bpk run`
   samples: 4096               # Sobol base sample size (power of 2)
@@ -404,10 +410,8 @@ The correlation between values (i, l) and (j, q) is the cosine of `factor[i, l]`
 `standard_error`. The factor form scales to large designs: its size grows as n·m·r, while a
 full correlation matrix would grow as (n·m)².
 
-- **From banks.** If each design point is simulated as B banks (sub-batches), and bank b uses
-  the same random numbers at every design point, the value is the mean over banks and
-  `factor[i, :, b]` = (bank-b value − mean) / √(B(B − 1)). The correlation is then estimated from
-  B banks, and its accuracy improves with B.
+- **From banks or bootstrap replicates:** give the replicates instead (next section); BPK builds
+  the factor and the standard errors itself.
 - **From a full correlation matrix** C of the n·m values (rows in design-major order):
   ```python
   eigval, eigvec = np.linalg.eigh(C)
@@ -421,6 +425,54 @@ full correlation matrix would grow as (n·m)².
       f.create_dataset("observable_id", data=observable_ids, dtype=h5py.string_dtype())
       f.create_dataset("factor", data=factor)
   ```
+
+#### From replicates (banks or bootstrap)
+
+Instead of a factor and standard errors, give replicates of every simulated value, and BPK
+estimates both:
+
+```yaml
+inputs:
+  simulation_replicates: simulation_replicates.h5   # instead of simulation_correlation
+emulator:
+  settings:
+    training_noise: design_correlated_standard_errors
+```
+
+`simulations.csv` then has no `standard_error` column. The HDF5 file has three datasets,
+`design_id` (n), `observable_id` (m) and `replicates` (n, m, R), and a root attribute `kind`:
+
+| `kind` | Replicates | Noise factor |
+| --- | --- | --- |
+| `banks` | R independent banks of events; bank b uses the same random numbers at every design point | (O_b − mean) / √(R(R − 1)): the covariance of the estimate from all R banks |
+| `bootstrap` | R bootstrap replicates of the value, resampling the same events at every design point (a paired bootstrap) | (O_r − mean) / √(R − 1): the covariance of the value itself |
+
+The value in `simulations.csv` is the estimate you use: the mean over banks, or the estimate
+from all events pooled. BPK warns if a value lies more than 4 standard errors from the mean of
+its replicates, which usually means the files do not belong together. The standard errors are
+the lengths of the factor rows.
+
+```python
+with h5py.File("simulation_replicates.h5", "w") as f:
+    f.create_dataset("design_id", data=design_ids, dtype=h5py.string_dtype())
+    f.create_dataset("observable_id", data=observable_ids, dtype=h5py.string_dtype())
+    f.create_dataset("replicates", data=replicates)   # (n, m, R)
+    f.attrs["kind"] = "bootstrap"
+```
+
+**How many replicates.** The noise covariance between the n design points is estimated from
+R − 1 deviations. Too few make the emulator overconfident: it then treats estimation noise in
+that covariance as if it were exact. On the synthetic CRN example (20 to 80 design points, 5%
+of the noise not shared between design points), the RMS z of latent predictions was:
+
+| Replicates per design point (R / n) | 0.5 | 1 | 2 | 3 | 5 |
+| --- | --- | --- | --- | --- | --- |
+| RMS z (1 = calibrated) | 1.3–1.5 | 1.2–1.5 | 1.2 | 1.04–1.1 | 1.04 |
+
+With the exact covariance it was 1.0–1.1. **Use R ≥ 3n**; BPK warns below it. Real banks rarely
+reach that (200 design points would need 600 banks), but a paired bootstrap costs no extra
+simulation: resample the proposal IDs, use the same resampled IDs at every design point, and
+recompute every observable, including the centrality boundaries, in each replicate.
 
 **How it is used.**
 - **Centring.** The emulator centres the outputs on their training mean, and with CRN that
@@ -437,7 +489,9 @@ full correlation matrix would grow as (n·m)².
   compare held-out simulations with predictions of their *noisy* values, given the training
   values. For closure mocks the noise realization of the mock's design point is taken as fixed
   across the posterior. With `likelihood.emulator_uncertainty: false`, these checks keep only
-  the noise-driven part of the covariance (`emulator.noise_covariance`).
+  the noise-driven part of the covariance (`emulator.noise_covariance`). With per-bank values,
+  closure instead uses [held-out banks](#closure-with-noise-correlated-between-design-points-held-out-banks),
+  whose noise is independent of the training noise.
 - **Keep the emulator uncertainty on.** The shared noise leaves an error in the latent emulator
   mean about as large as the noise itself, and the emulator uncertainty is what carries it into
   the likelihood. With it off, closure and cross-validation cannot show what is lost: their
@@ -765,6 +819,55 @@ Limits and advice:
 - **Cost.** It is one inference per mock, so use `--jobs`. Each mock needs fewer steps than
   a final analysis, because only its quantiles are used.
 
+### Closure with noise correlated between design points: held-out banks
+
+With common random numbers, a design point's simulated values share their noise with the
+training values, and the emulator has partly learned it. Mocks built from design points are
+therefore easier than real data, which carry no simulation noise. With per-bank values (the
+replicates with `kind: banks`, or `inputs.simulation_banks` when the noise comes from a factor
+or bootstrap replicates), each mock instead holds out a group of g of the B banks:
+
+- its emulator is fitted without the mock's fold, on the values without those banks,
+  (B · value − their sum) / (B − g);
+  - with the noise estimated from the banks, its noise is re-estimated from the other banks;
+  - otherwise it is the supplied noise factor times √(B / (B − g));
+- its data are the held-out banks' mean at the design point, plus measurement noise;
+- its likelihood adds that mean's noise covariance, estimated without those banks.
+
+The mock's simulation noise is then independent of its emulator's training noise, as real
+data's is. Banks rotate over the mocks in B / g groups, so mocks in different groups have
+independent noise.
+
+**Choosing g (`closure.held_out_banks`).** The mocks' simulation noise is G r times the
+measurement variance, with G = B / g groups and r the analysis's simulation variance over the
+measurement variance (median). Few banks per mock make the mocks noisier than real data, and
+the check less sensitive; many make few groups, whose mocks share their noise. By default BPK
+takes G = round(1 / r) groups, at least 5, so the mock noise is about the measurement
+variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45):
+
+| Banks per mock (groups) | Mock noise / measurement | Joint 95% coverage, exact noise factor | Same, noise estimated from the banks |
+| --- | --- | --- | --- |
+| 1 (120) | 55× | 0.95, standardized bias up to 0.6 | 0.93, similar bias |
+| 12 (10) | 4.6× | 0.90 | 0.93 |
+| 24 (5), automatic | 2.3× | 0.90 | 0.93 |
+| 60 (2) | 0.9× | 0.82 | 0.80, overconfident |
+
+The study warns:
+- when the mocks' noise exceeds 3× the measurement variance;
+- when there are fewer than 5 groups;
+- when the noise is estimated from the banks and each mock's emulator has fewer than 3 banks
+  per design point. Its emulator is then more overconfident than the analysis's, which uses
+  all banks, so the study is pessimistic (the last row above).
+
+**Limits.** The mocks' own simulation noise dilutes errors of about the same size as the
+analysis's simulation noise, such as the error the shared noise leaves in the latent mean.
+With `likelihood.emulator_uncertainty: false` the likelihood ignores that error. The mocks
+contain it but are much less sensitive to it than the real analysis is affected, so BPK
+measures it instead and reports it as with design-point mocks. On the toy, design-point and
+held-out-bank mocks both came out moderately overconfident without emulator uncertainty
+(joint 68% coverage 0.45 and 0.47), and neither was flagged with 40 mocks. The check is most
+sensitive when the simulation noise is small compared with the measurement errors.
+
 ## Statistical model
 
 Notation: θ is the parameter vector, y the vector of m observables, and d the measurement.
@@ -931,8 +1034,8 @@ The suite checks:
 - **Priors.** Priors are independent: uniform, normal or lognormal. Correlated priors are
   not supported.
 - **Training noise.** It is treated as known, and replicated design points are not supported.
-  With noise correlated between design points, the correlation must be supplied; BPK does not
-  estimate it from banks itself.
+  With noise correlated between design points, the correlation is supplied, or estimated from
+  replicates and then treated as exact; that needs about 3 replicates per design point.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
   is no model-discrepancy term.
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.

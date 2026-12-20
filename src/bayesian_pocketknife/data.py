@@ -19,7 +19,9 @@ observables (``simulation_correlation.csv``): one matrix shared by all design po
 with a ``design_id`` column, one matrix per design point.  ``design_correlated_standard_errors``
 also correlates the noise between design points (common random numbers): an HDF5 file gives
 the correlation of all design points and observables in factored form (see
-:func:`load_simulation_noise_factor`).
+:func:`load_simulation_noise_factor`), or replicates of every value (banks or bootstrap
+replicates) from which BPK estimates the standard errors and that factor (see
+:func:`load_simulation_replicates`).
 With ``deterministic`` a ``standard_error`` column is rejected rather than ignored.
 """
 
@@ -54,6 +56,14 @@ NOISE_MODES = (
 )
 #: The datasets of the HDF5 training-noise correlation file (design_correlated_standard_errors).
 NOISE_FACTOR_DATASETS = ("design_id", "observable_id", "factor")
+NOISE_REPLICATE_DATASETS = ("design_id", "observable_id", "replicates")
+REPLICATE_KINDS = ("banks", "bootstrap")
+#: Replicates per design point below which the noise covariance between design points is estimated too
+#: poorly (decision 37: on the synthetic CRN example, RMS z 1.2-1.5 below it, within 0.05 of the
+#: exact covariance from it on, for 20 to 80 design points).
+MIN_REPLICATES_PER_DESIGN_POINT = 3
+#: A simulated value further than this many standard errors from its replicates' mean is reported.
+REPLICATE_VALUE_Z_MAX = 4.0
 #: Largest accepted |R_ii - 1|, |R_ij - R_ji| and negative eigenvalue of a supplied correlation matrix.
 CORRELATION_TOLERANCE = 1e-8
 PARAMETER_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.\-]*$"
@@ -207,6 +217,10 @@ class Dataset:
     simulation_corr: np.ndarray | None = None
     #: Training noise correlated between design points: (n_design, n_observable, r), see TrainingData.
     simulation_noise_factor: np.ndarray | None = None
+    #: Replicates of every simulated value (inputs.simulation_replicates), if given.
+    simulation_replicates: SimulationReplicates | None = None
+    #: Per-bank values for closure mocks (inputs.simulation_banks), if given.
+    simulation_banks: SimulationReplicates | None = None
     simulation_corr_info: dict[str, Any] | None = None
     covariance_info: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
@@ -268,6 +282,20 @@ class Dataset:
     @property
     def measurement_sd(self) -> np.ndarray:
         return np.sqrt(np.diag(self.measurement_cov))
+
+    @property
+    def bank_values(self) -> SimulationReplicates | None:
+        """Per-bank values for closure mocks: inputs.simulation_banks, or the replicates if they are banks."""
+        if self.simulation_banks is not None:
+            return self.simulation_banks
+        if self.simulation_replicates is not None and self.simulation_replicates.kind == "banks":
+            return self.simulation_replicates
+        return None
+
+    @property
+    def noise_from_banks(self) -> bool:
+        """Whether the training noise was estimated from the banks themselves."""
+        return self.simulation_replicates is not None and self.simulation_replicates.kind == "banks"
 
     def truth_vector(self) -> np.ndarray | None:
         if self.truth is None:
@@ -664,18 +692,25 @@ def load_simulations(
     design_ids: Sequence[str],
     observable_ids: Sequence[str],
     training_noise: str = "deterministic",
+    replicates: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Read long-form ``simulations.csv`` into complete (n_design, n_observable) matrices.
 
-    Returns the values and, for ``training_noise = 'independent_standard_errors'``, their
-    standard errors (otherwise None).
+    Returns the values and, for noisy training data, their standard errors (otherwise None).  With
+    ``replicates`` the standard errors are estimated from the replicates instead, and a
+    ``standard_error`` column is rejected.
     """
     path = Path(path)
     if training_noise not in NOISE_MODES:  # pragma: no cover - guarded by the configuration schema
         raise ValueError(f"unknown training noise mode {training_noise!r}")
-    noisy = training_noise != "deterministic"
+    noisy = training_noise != "deterministic" and not replicates
     required = ["design_id", "observable_id", "value"] + (["standard_error"] if noisy else [])
-    if noisy:
+    if replicates:
+        hint = (
+            "with inputs.simulation_replicates only 'design_id', 'observable_id' and 'value' are supported; "
+            "the standard errors are estimated from the replicates, so remove the 'standard_error' column"
+        )
+    elif noisy:
         hint = "only 'design_id', 'observable_id', 'value' and 'standard_error' are supported"
     else:
         hint = (
@@ -955,6 +990,90 @@ def _h5_ids(path: Path, data: Any, name: str) -> list[str]:
     return ids
 
 
+def _read_h5_cube(
+    path: Path,
+    datasets: Sequence[str],
+    observable_ids: Sequence[str],
+    design_ids: Sequence[str],
+    purpose: str,
+) -> tuple[np.ndarray, tuple[int, ...], dict[str, Any]]:
+    """Read an HDF5 file holding exactly ``datasets``: ``design_id`` (n,) and ``observable_id`` (m,)
+    strings and a numeric array (n, m, k) named by the last entry.  Every design point and observable
+    is required, in any order.  Returns the array in canonical order, its shape in the file, and the
+    file's root attributes."""
+    path = Path(path)
+    cube = datasets[-1]
+    if not path.is_file():
+        raise InputError(f"{purpose} file not found: {path}")
+    try:
+        handle = h5py.File(path, "r")
+    except OSError as error:
+        raise InputError(
+            f"{path}: cannot read as HDF5 ({error}); the {purpose} file must be HDF5 with datasets "
+            f"{', '.join(datasets)}"
+        ) from None
+    with handle:
+        names = sorted(handle.keys())
+        missing = [n for n in datasets if n not in names]
+        if missing:
+            raise InputError(f"{path}: missing dataset(s) {missing}; found {names}")
+        extra = [n for n in names if n not in datasets]
+        if extra:
+            raise InputError(f"{path}: unsupported entries {_preview(extra)}: remove them; they are never ignored")
+        for name in datasets:
+            if not isinstance(handle[name], h5py.Dataset):
+                raise InputError(f"{path}: {name!r} must be a dataset, not a group")
+        file_designs = _h5_ids(path, handle["design_id"], "design_id")
+        file_observables = _h5_ids(path, handle["observable_id"], "observable_id")
+        raw = handle[cube][()]
+        attrs = {key: handle.attrs[key] for key in handle.attrs}
+    if raw.dtype.kind not in "fiu":
+        raise InputError(f"{path}: dataset {cube!r} must hold numbers, not {raw.dtype}")
+    expected = (len(file_designs), len(file_observables))
+    if raw.ndim != 3 or raw.shape[:2] != expected or raw.shape[2] < 1:
+        raise InputError(
+            f"{path}: dataset {cube!r} has shape {raw.shape}; expected (n_design_id, n_observable_id, k) = "
+            f"{expected} + (k,) with k >= 1"
+        )
+    raw = np.asarray(raw, dtype=float)
+    if not np.all(np.isfinite(raw)):
+        i, l, _ = (int(x[0]) for x in np.nonzero(~np.isfinite(raw)))
+        raise InputError(f"{path}: non-finite {cube} entries, e.g. for ({file_designs[i]!r}, {file_observables[l]!r})")
+    _check_known(file_designs, design_ids, path, "design_id")
+    _check_known(file_observables, observable_ids, path, "observable_id")
+    for what, have, known in (("design_id", file_designs, design_ids), ("observable_id", file_observables,
+                                                                          observable_ids)):
+        absent = [k for k in known if k not in set(have)]
+        if absent:
+            raise InputError(f"{path}: every {what} is required; missing {_preview(absent)}")
+    d_index = {d: k for k, d in enumerate(file_designs)}
+    o_index = {o: k for k, o in enumerate(file_observables)}
+    ordered = raw[[d_index[d] for d in design_ids]][:, [o_index[o] for o in observable_ids]]
+    return ordered, raw.shape, attrs
+
+
+def _between_point_correlation(factor: np.ndarray, observable_ids: Sequence[str]) -> dict[str, Any]:
+    """Mean noise correlation of each observable between distinct design points, from a factor
+    (n, m, r): sum_{i != j} u_i . u_j = |sum_i u_i|^2 - sum_i |u_i|^2 with u the unit rows."""
+    norm = np.sqrt((factor**2).sum(axis=2))
+    unit = np.divide(factor, norm[:, :, None], out=np.zeros_like(factor), where=norm[:, :, None] > 0)
+    m = unit.shape[1]
+    present = (norm > 0).sum(axis=0)
+    total = ((unit.sum(axis=0)) ** 2).sum(axis=1)
+    pairs = present * (present - 1)
+    between = np.divide(total - present, pairs, out=np.full(m, np.nan), where=pairs > 0)
+    finite = between[np.isfinite(between)]
+    return {
+        "mean_between_design_point_correlation": (
+            {"min": float(finite.min()), "median": float(np.median(finite)), "max": float(finite.max())}
+            if finite.size else None
+        ),
+        "mean_between_design_point_correlation_by_observable": dict(
+            zip(observable_ids, [None if not np.isfinite(b) else float(b) for b in between])
+        ),
+    }
+
+
 def load_simulation_noise_factor(
     path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], simulation_se: np.ndarray
 ) -> tuple[np.ndarray, dict[str, Any]]:
@@ -971,52 +1090,8 @@ def load_simulation_noise_factor(
     ``|F[i, l]| = simulation_se[i, l]``, and a summary.
     """
     path = Path(path)
-    if not path.is_file():
-        raise InputError(f"simulation correlation file not found: {path}")
-    try:
-        handle = h5py.File(path, "r")
-    except OSError as error:
-        raise InputError(
-            f"{path}: cannot read as HDF5 ({error}); training_noise 'design_correlated_standard_errors' "
-            "needs an HDF5 file with datasets design_id, observable_id and factor"
-        ) from None
-    with handle:
-        names = sorted(handle.keys())
-        missing = [n for n in NOISE_FACTOR_DATASETS if n not in names]
-        if missing:
-            raise InputError(f"{path}: missing dataset(s) {missing}; found {names}")
-        extra = [n for n in names if n not in NOISE_FACTOR_DATASETS]
-        if extra:
-            raise InputError(f"{path}: unsupported entries {_preview(extra)}: remove them; they are never ignored")
-        for name in NOISE_FACTOR_DATASETS:
-            if not isinstance(handle[name], h5py.Dataset):
-                raise InputError(f"{path}: {name!r} must be a dataset, not a group")
-        file_designs = _h5_ids(path, handle["design_id"], "design_id")
-        file_observables = _h5_ids(path, handle["observable_id"], "observable_id")
-        raw = handle["factor"][()]
-    if raw.dtype.kind not in "fiu":
-        raise InputError(f"{path}: dataset 'factor' must hold numbers, not {raw.dtype}")
-    expected = (len(file_designs), len(file_observables))
-    if raw.ndim != 3 or raw.shape[:2] != expected or raw.shape[2] < 1:
-        raise InputError(
-            f"{path}: dataset 'factor' has shape {raw.shape}; expected (n_design_id, n_observable_id, rank) = "
-            f"{expected} + (r,) with r >= 1"
-        )
-    raw = np.asarray(raw, dtype=float)
-    if not np.all(np.isfinite(raw)):
-        i, l, _ = (int(x[0]) for x in np.nonzero(~np.isfinite(raw)))
-        raise InputError(f"{path}: non-finite factor entries, e.g. for ({file_designs[i]!r}, {file_observables[l]!r})")
-    _check_known(file_designs, design_ids, path, "design_id")
-    _check_known(file_observables, observable_ids, path, "observable_id")
-    for what, have, known in (("design_id", file_designs, design_ids), ("observable_id", file_observables,
-                                                                          observable_ids)):
-        absent = [k for k in known if k not in set(have)]
-        if absent:
-            raise InputError(f"{path}: every {what} is required; missing {_preview(absent)}")
-    d_index = {d: k for k, d in enumerate(file_designs)}
-    o_index = {o: k for k, o in enumerate(file_observables)}
-    factor = raw[[d_index[d] for d in design_ids]][:, [o_index[o] for o in observable_ids]]
-
+    factor, shape, _ = _read_h5_cube(path, NOISE_FACTOR_DATASETS, observable_ids, design_ids,
+                                     "simulation correlation")
     se = np.asarray(simulation_se, dtype=float)
     norm = np.sqrt((factor**2).sum(axis=2))
     lacking = (norm == 0) & (se > 0)
@@ -1027,30 +1102,130 @@ def load_simulation_noise_factor(
             f"{se[i, l]:.6g}; its noise correlation is undefined ({int(lacking.sum())} such value(s))"
         )
     unit = np.divide(factor, norm[:, :, None], out=np.zeros_like(factor), where=norm[:, :, None] > 0)
-    # Mean correlation of each observable's noise between distinct design points:
-    # sum_{i != j} u_i . u_j = |sum_i u_i|^2 - sum_i |u_i|^2.
-    n, m, r = unit.shape
-    present = (norm > 0).sum(axis=0)
-    total = ((unit.sum(axis=0)) ** 2).sum(axis=1)
-    pairs = present * (present - 1)
-    between = np.divide(total - present, pairs, out=np.full(m, np.nan), where=pairs > 0)
-    finite = between[np.isfinite(between)]
     info: dict[str, Any] = {
         "between_design_points": True,
         "form": "factor",
-        "rank": int(r),
-        "file_shape": list(raw.shape),
-        "mean_between_design_point_correlation": (
-            {"min": float(finite.min()), "median": float(np.median(finite)), "max": float(finite.max())}
-            if finite.size else None
-        ),
-        "mean_between_design_point_correlation_by_observable": dict(
-            zip(observable_ids, [None if not np.isfinite(b) else float(b) for b in between])
-        ),
+        "source": "factor file",
+        "rank": int(factor.shape[2]),
+        "file_shape": list(shape),
+        **_between_point_correlation(factor, observable_ids),
         "note": "correlation = normalized factor rows; their scale comes from the standard errors in "
         "simulations.csv",
     }
     return _readonly(se[:, :, None] * unit), info
+
+
+@dataclass(frozen=True, eq=False)
+class SimulationReplicates:
+    """Replicates of every simulated value and what BPK estimates from them (see
+    :func:`load_simulation_replicates`)."""
+
+    kind: str
+    replicates: np.ndarray  # (n_design, m, R), canonical order
+    standard_error: np.ndarray  # (n_design, m)
+    noise_factor: np.ndarray  # (n_design, m, R), output units
+    info: dict[str, Any]
+
+
+def load_simulation_replicates(
+    path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], values: np.ndarray,
+    banks_only: bool = False,
+) -> SimulationReplicates:
+    """Read replicates of every simulated value (HDF5) and estimate the training noise from them.
+
+    The file holds exactly three datasets, ``design_id`` (n,) and ``observable_id`` (m,) strings and
+    ``replicates`` (n, m, R) floats, and a root attribute ``kind``:
+
+    * ``banks``: R independent banks of events; at every design point, bank b uses the same random
+      numbers (common random numbers).  The value in ``simulations.csv`` is the estimate from all
+      banks, whose noise covariance is that of one bank divided by R:
+      factor = (O_b - mean) / sqrt(R (R - 1)).
+    * ``bootstrap``: R bootstrap replicates of the value, resampling the same events at every design
+      point (a paired bootstrap).  Their covariance is the value's: factor = (O_r - mean) / sqrt(R - 1).
+
+    The standard errors are the lengths of the factor rows; ``simulations.csv`` must not repeat them.
+    The covariance between design points is estimated from R - 1 deviations: fewer than
+    ``MIN_REPLICATES_PER_DESIGN_POINT`` x n_design replicates give a warning (decision 37).
+
+    With ``banks_only`` (``inputs.simulation_banks``: per-bank values for closure mocks, the noise
+    coming from elsewhere) the kind must be ``banks``, there must be at least 2 of them, and the
+    replicate count is not checked.
+    """
+    path = Path(path)
+    replicates, shape, attrs = _read_h5_cube(path, NOISE_REPLICATE_DATASETS, observable_ids, design_ids,
+                                             "simulation replicates")
+    kind = attrs.get("kind")
+    if isinstance(kind, bytes):
+        kind = kind.decode("utf-8", errors="replace")
+    if kind is None or str(kind) not in REPLICATE_KINDS:
+        raise InputError(
+            f"{path}: the root attribute 'kind' must be one of {list(REPLICATE_KINDS)}; "
+            + ("it is missing" if kind is None else f"got {kind!r}")
+        )
+    kind = str(kind)
+    if banks_only and kind != "banks":
+        raise InputError(f"{path}: inputs.simulation_banks needs per-bank values (kind 'banks'); got {kind!r}")
+    unknown = sorted(key for key in attrs if key != "kind")
+    if unknown:
+        raise InputError(f"{path}: unsupported root attribute(s) {_preview(unknown)}: remove them; they are never ignored")
+    n, m, R = replicates.shape
+    if R < 2:
+        raise InputError(f"{path}: dataset 'replicates' needs at least 2 replicates per value; got {R}")
+    mean = replicates.mean(axis=2)
+    deviations = replicates - mean[:, :, None]
+    factor = deviations / np.sqrt(R * (R - 1) if kind == "banks" else R - 1)
+    se = np.sqrt((factor**2).sum(axis=2))
+    if not np.any(se > 0):
+        _warn(f"{path}: all replicates agree; the training data are effectively deterministic")
+
+    values = np.asarray(values, dtype=float)
+    offset = np.abs(values - mean)
+    z = np.divide(offset, se, out=np.where(offset > 0, np.inf, 0.0), where=se > 0)
+    far = z > REPLICATE_VALUE_Z_MAX
+    if far.any():
+        i, l = np.unravel_index(int(np.argmax(np.where(np.isfinite(z), z, np.finfo(float).max))), z.shape)
+        _warn(
+            f"{path}: {int(far.sum())} of {z.size} simulated values lie more than {REPLICATE_VALUE_Z_MAX:g} "
+            f"standard errors from the mean of their replicates (largest: {design_ids[i]}/{observable_ids[l]}, "
+            f"value {values[i, l]:.6g}, replicate mean {mean[i, l]:.6g}, standard error {se[i, l]:.3g}); "
+            "check that simulations.csv and the replicates belong together"
+        )
+    minimum = MIN_REPLICATES_PER_DESIGN_POINT * n
+    if R < minimum and not banks_only:
+        _warn(
+            f"{path}: {R} replicates for {n} design points. The noise covariance between design points is "
+            f"estimated from {R - 1} deviations, too few for {n} points: on the synthetic CRN example the "
+            "emulator was overconfident below about 3 replicates per design point (RMS z 1.2-1.5) and "
+            f"calibrated from there on. Use at least {minimum}, for example with a paired bootstrap"
+        )
+    info: dict[str, Any] = {
+        "between_design_points": True,
+        "form": "factor",
+        "source": "replicates",
+        "kind": kind,
+        "n_replicates": int(R),
+        "recommended_minimum_replicates": int(minimum),
+        "rank": int(R),
+        "file_shape": list(shape),
+        **_between_point_correlation(factor, observable_ids),
+        "value_vs_replicate_mean": {
+            "max_abs_z": float(np.max(z)) if z.size else 0.0,
+            "n_beyond": int(far.sum()),
+            "threshold": REPLICATE_VALUE_Z_MAX,
+        },
+        "note": (
+            "factor = (replicate - mean) / sqrt(R (R - 1)) (banks: the value is estimated from all R banks) "
+            if kind == "banks" else
+            "factor = (replicate - mean) / sqrt(R - 1) (bootstrap replicates of the value) "
+        ) + "; standard errors = lengths of the factor rows",
+    }
+    return SimulationReplicates(
+        kind=kind,
+        replicates=_readonly(replicates),
+        standard_error=_readonly(se),
+        noise_factor=_readonly(factor),
+        info=info,
+    )
 
 
 def load_truth(path: Path, parameters: Sequence[Parameter]) -> dict[str, float]:
@@ -1083,18 +1258,34 @@ def load_dataset(config: Config) -> Dataset:
     observables = load_observables(paths["observables"])
     scale_powers = resolve_scale_powers(parameters, observables, paths["parameters"])
     observable_ids = tuple(observables["observable_id"])
+    from_replicates = "simulation_replicates" in paths
     simulations, simulation_se = load_simulations(
-        paths["simulations"], design_ids, observable_ids, training_noise
+        paths["simulations"], design_ids, observable_ids, training_noise, replicates=from_replicates
     )
     simulation_corr, simulation_noise_factor, simulation_corr_info = None, None, None
+    replicates = None
     if training_noise == "correlated_standard_errors":
         simulation_corr, simulation_corr_info = load_simulation_correlation(
             paths["simulation_correlation"], observable_ids, design_ids
         )
+    elif from_replicates:
+        replicates = load_simulation_replicates(paths["simulation_replicates"], observable_ids, design_ids,
+                                                simulations)
+        simulation_se, simulation_noise_factor = replicates.standard_error, replicates.noise_factor
+        simulation_corr_info = replicates.info
     elif training_noise == "design_correlated_standard_errors":
         simulation_noise_factor, simulation_corr_info = load_simulation_noise_factor(
             paths["simulation_correlation"], observable_ids, design_ids, simulation_se
         )
+    banks = None
+    if "simulation_banks" in paths:
+        if replicates is not None and replicates.kind == "banks":
+            raise InputError(
+                f"{paths['simulation_banks']}: inputs.simulation_replicates already holds banks; remove "
+                "inputs.simulation_banks"
+            )
+        banks = load_simulation_replicates(paths["simulation_banks"], observable_ids, design_ids, simulations,
+                                           banks_only=True)
     mode = config.likelihood.measurement_covariance
     measurement, standard_errors = load_measurements(paths["measurements"], observable_ids, mode)
     if mode == "full":
@@ -1117,6 +1308,8 @@ def load_dataset(config: Config) -> Dataset:
         simulation_se=simulation_se,
         simulation_corr=simulation_corr,
         simulation_noise_factor=simulation_noise_factor,
+        simulation_replicates=replicates,
+        simulation_banks=banks,
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,
         sources=paths,

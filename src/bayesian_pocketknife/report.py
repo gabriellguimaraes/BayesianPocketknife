@@ -388,10 +388,16 @@ def _section_emulator(record: RunRecord) -> list[str]:
     if noise["mode"] != "deterministic":
         lines.append("")
         shared = noise["mode"] == "design_correlated_standard_errors"
+        source = (record.dataset.simulation_corr_info or {}) if record.dataset is not None else {}
+        estimated = source.get("source") == "replicates"
         lines.append(
-            ("Training noise: supplied standard errors, correlated between design points (factor of rank "
-             f"{noise['noise_correlation']['rank']}); the projected noise covariance between design points is "
-             "fixed GP observation noise. Mean noise " if shared else
+            (("Training noise: standard errors and noise correlation between design points estimated from "
+              f"{source.get('n_replicates')} {'banks' if source.get('kind') == 'banks' else 'bootstrap replicates'}"
+              if estimated else
+              "Training noise: supplied standard errors, correlated between design points (factor of rank "
+              f"{noise['noise_correlation']['rank']})")
+             + "; the projected noise covariance between design points is fixed GP observation noise. Mean noise "
+             if shared else
              "Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise ")
             + f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
             f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "

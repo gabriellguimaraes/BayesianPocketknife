@@ -10,6 +10,10 @@ Held-out design points serve as mock truths, so no simulator is needed:
    The mock data are the simulated outputs plus a draw from the measurement covariance.
    Noisy training data carry their own simulation noise N_i, so the mock's likelihood uses
    C_meas + F N_i F (otherwise the posteriors would be too narrow for the scatter).
+   With noise correlated between design points (common random numbers) and per-bank values,
+   each mock instead holds out a group of banks (``closure.held_out_banks``, see
+   :class:`BankHoldout`): its emulator is fitted without them, and its data are their mean, whose
+   noise is independent of the training noise, as real data's is.
 3. Every mock is analysed with the configuration's likelihood, priors and sampler
    (``closure.inference`` overrides the sampler settings).
 4. Calibration: for each parameter the quantile of the truth in its marginal posterior, and
@@ -26,7 +30,7 @@ import logging
 import time
 import traceback
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +40,7 @@ from joblib import Parallel, delayed
 from scipy import stats
 
 from .config import Config, EmceeSettings, load_config
-from .data import Dataset, load_dataset
+from .data import MIN_REPLICATES_PER_DESIGN_POINT, Dataset, TrainingData, load_dataset
 from .emulator import (
     PCAGPEmulator,
     check_pca_components,
@@ -75,6 +79,8 @@ class ClosureRecord(RunRecord):
 
     n_mocks: int = 0
     ignored_noise: dict[str, Any] | None = None
+    bank_holdout: BankHoldout | None = None
+    bank_info: dict[str, Any] | None = None
     jobs: int = 1
     inference_settings: EmceeSettings | None = None
     folds: pd.DataFrame | None = None
@@ -111,6 +117,112 @@ def plan_folds(dataset: Dataset, n_mocks: int, folds: int, seed: int) -> pd.Data
         "inside_prior": inside,
         "mock": mock_index,
     })
+
+
+@dataclass(frozen=True)
+class BankHoldout:
+    """Closure mocks from held-out banks (noise correlated between design points; decision 38).
+
+    The B banks are split into groups of ``size`` (seeded permutation; leftover banks are never held
+    out).  A mock holding out group G at design point i:
+
+    * is emulated by an emulator fitted without i's fold, on the leave-group-out values
+      (B value - sum_{b in G} O_b) / (B - g) (the mean of the other banks when the value is the bank
+      mean), whose noise factor is re-estimated from the other banks when the noise came from the
+      banks, (O_b - their mean) / sqrt((B - g)(B - g - 1)), and is otherwise the supplied factor
+      times sqrt(B / (B - g));
+    * has the simulated data mean_{b in G} O_b(i), whose noise is independent of the training noise,
+      with covariance (B - g) / g F_i F_i^T from that leave-group-out factor (the targets' own banks
+      never enter it).
+
+    The likelihood then compares data and the latent emulator as for independent noise.
+    """
+
+    groups: tuple[tuple[int, ...], ...]
+    n_banks: int
+
+    @classmethod
+    def plan(cls, n_banks: int, size: int, seed: int) -> BankHoldout:
+        order = np.random.default_rng([seed, 3]).permutation(n_banks)
+        return cls(tuple(tuple(sorted(int(b) for b in order[k * size:(k + 1) * size]))
+                         for k in range(n_banks // size)), n_banks)
+
+    @property
+    def size(self) -> int:
+        return len(self.groups[0])
+
+    def _others(self, group: int) -> list[int]:
+        held = set(self.groups[group])
+        return [b for b in range(self.n_banks) if b not in held]
+
+    def noise_factor(self, dataset: Dataset, group: int, rows=slice(None)) -> np.ndarray:
+        """Noise factor of the leave-group-out values at ``rows``, (n, m, r), output units."""
+        B, g = self.n_banks, self.size
+        if dataset.noise_from_banks:
+            rest = np.asarray(dataset.bank_values.replicates[rows])[..., self._others(group)]
+            return (rest - rest.mean(axis=-1, keepdims=True)) / np.sqrt((B - g) * (B - g - 1))
+        return np.asarray(dataset.simulation_noise_factor[rows]) * np.sqrt(B / (B - g))
+
+    def training(self, dataset: Dataset, group: int, design_ids: list[str]) -> TrainingData:
+        """Training data of the emulator for ``group``, restricted to ``design_ids``."""
+        B, g = self.n_banks, self.size
+        held = list(self.groups[group])
+        values = (B * dataset.simulations - dataset.bank_values.replicates[:, :, held].sum(axis=2)) / (B - g)
+        factor = self.noise_factor(dataset, group)
+        data = replace(dataset.training_data(), outputs=values, output_se=np.sqrt((factor**2).sum(axis=2)),
+                       output_noise_factor=factor)
+        return data.subset(design_ids)
+
+    def target(self, dataset: Dataset, group: int, row: int) -> tuple[np.ndarray, np.ndarray]:
+        """Simulated data of a mock at design point ``row`` and their noise covariance, (m,) and (m, m)."""
+        B, g = self.n_banks, self.size
+        value = dataset.bank_values.replicates[row][:, list(self.groups[group])].mean(axis=1)
+        F = self.noise_factor(dataset, group, slice(row, row + 1))[0]
+        return value, (B - g) / g * (F @ F.T)
+
+
+#: Automatic closure.held_out_banks: at least this many bank groups (independent noise realizations).
+MIN_BANK_GROUPS = 5
+#: Warn when the mocks' simulation noise exceeds this many times the measurement variance (median).
+MOCK_NOISE_RATIO_MAX = 3.0
+
+
+def resolve_held_out_banks(config: Config, dataset: Dataset) -> int:
+    """Banks held out per mock (closure.held_out_banks).
+
+    Automatic (unset) with per-bank values: B / G banks for G = round(1 / r) groups, at least
+    ``MIN_BANK_GROUPS`` and at most B, where r is the median of the analysis's simulation variance over
+    the measurement variance.  Holding out B / G banks gives the mocks G r times the measurement
+    variance as simulation noise, about the measurement variance, while G independent noise
+    realizations keep the mocks from all sharing one (decision 38).  0 without per-bank values.
+    """
+    size = config.closure.held_out_banks
+    banks = dataset.bank_values
+    if size == 0 or (size is None and banks is None):
+        return 0
+    if banks is None:
+        raise ConfigError(
+            f"closure.held_out_banks = {size} needs per-bank values: inputs.simulation_replicates with kind "
+            "'banks', or inputs.simulation_banks"
+        )
+    n_banks = banks.replicates.shape[2]
+    needed = 2 if dataset.noise_from_banks else 1
+    if size is None:
+        ratio = float(np.median(np.asarray(dataset.simulation_se) ** 2 / np.diag(np.asarray(dataset.measurement_cov))))
+        groups = n_banks if ratio <= 0 else int(np.clip(round(1 / ratio), min(MIN_BANK_GROUPS, n_banks), n_banks))
+        size = min(n_banks // groups, n_banks - needed)
+        if size < 1:
+            warnings.warn(f"closure: {n_banks} banks are too few to hold any out; mocks use the design points' values",
+                          PocketknifeWarning, stacklevel=2)
+            return 0
+        return size
+    if n_banks - size < needed:
+        raise ConfigError(
+            f"closure.held_out_banks = {size} leaves {n_banks - size} of {n_banks} banks for the emulators; "
+            f"at least {needed} are needed"
+            + (" (their noise is estimated from the remaining banks)" if dataset.noise_from_banks else "")
+        )
+    return size
 
 
 def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tuple[int, EmceeSettings]:
@@ -189,8 +301,14 @@ def mock_problem(
     row: int,
     rng: np.random.Generator,
     emulator_uncertainty: bool = True,
+    target: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[Problem, np.ndarray]:
-    """The analysis of one mock, and its truth (all parameters, in parameters.yaml order)."""
+    """The analysis of one mock, and its truth (all parameters, in parameters.yaml order).
+
+    ``target``: the mock's simulated data and their noise covariance, when they do not come from the
+    design point's values (held-out banks, :meth:`BankHoldout.target`); their noise is independent
+    of the emulator's training noise.
+    """
     prior = Prior.from_parameters(dataset.parameters)
     truth = np.empty(dataset.n_parameter)
     truth[dataset.emulated_index] = dataset.design[row]
@@ -201,8 +319,11 @@ def mock_problem(
             factors *= truth[j] ** dataset.scale_powers[parameter.name]
     measurement_cov = np.asarray(dataset.measurement_cov)
     noise = rng.standard_normal(dataset.n_observable)
-    data = factors * dataset.simulations[row] + np.linalg.cholesky(measurement_cov) @ noise
-    if dataset.simulation_noise_factor is None:
+    simulated = dataset.simulations[row] if target is None else target[0]
+    data = factors * simulated + np.linalg.cholesky(measurement_cov) @ noise
+    if target is not None:
+        cov = measurement_cov + factors[:, None] * target[1] * factors[None, :]
+    elif dataset.simulation_noise_factor is None:
         cov = measurement_cov + factors[:, None] * _target_noise_cov(dataset, row) * factors[None, :]
     else:
         # The target's noise is correlated with the training noise: the emulator predicts the noisy
@@ -220,24 +341,101 @@ def mock_problem(
     return problem, truth
 
 
+def _fit_emulator(settings, seed: int, training: TrainingData, output_scale):
+    """Fit one closure emulator; returns it and the warnings the fit raised, as (message, category).
+
+    The warnings are returned rather than raised because the fit may run in a worker process, where
+    the parent's stage would not record them; the caller re-raises them (:func:`_fit_emulators`).
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        emulator = PCAGPEmulator(settings, seed=seed).fit(training, output_scale)
+    return emulator, [(str(w.message), w.category) for w in caught]
+
+
+def _fit_emulators(fits: list, jobs: int) -> list[PCAGPEmulator]:
+    """Fit the closure emulators, in parallel with ``jobs`` > 1; their warnings are raised here, once
+    per distinct message, so that the calling stage records them whichever process fitted them."""
+    if jobs == 1 or len(fits) == 1:
+        results = [_fit_emulator(*job) for job in fits]
+    else:
+        results = Parallel(n_jobs=min(jobs, len(fits)), backend="loky")(delayed(_fit_emulator)(*job) for job in fits)
+    seen = set()
+    for _, caught in results:
+        for message, category in caught:
+            if (message, category) not in seen:
+                seen.add((message, category))
+                warnings.warn(message, category, stacklevel=2)
+    return [emulator for emulator, _ in results]
+
+
+def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, automatic: bool) -> dict[str, Any]:
+    """The held-out-bank plan and the size of the mocks' simulation noise relative to the measurement."""
+    meas = np.diag(np.asarray(dataset.measurement_cov))
+    ratios = np.array([np.diag(holdout.target(dataset, int(r.bank_group), int(i))[1]) / meas
+                       for i, r in mocks.iterrows()])
+    median = float(np.median(ratios))
+    remaining = holdout.n_banks - holdout.size
+    caveats = []
+    if median > MOCK_NOISE_RATIO_MAX:
+        caveats.append(
+            f"the mocks' simulation noise is {median:.2g}x the measurement variance (median): the mock posteriors "
+            "are wider than the real one and less sensitive to emulator errors; hold out more banks per mock "
+            "(closure.held_out_banks)"
+        )
+    if len(holdout.groups) < MIN_BANK_GROUPS:
+        caveats.append(
+            f"only {len(holdout.groups)} groups of held-out banks: mocks in one group share its noise, so the "
+            "coverages scatter more than the binomial bands; hold out fewer banks per mock"
+        )
+    per_point = remaining / dataset.n_design
+    if dataset.noise_from_banks and per_point < MIN_REPLICATES_PER_DESIGN_POINT:
+        caveats.append(
+            f"each mock's emulator estimates the noise from {remaining} banks ({per_point:.2g} per design point, "
+            f"below {MIN_REPLICATES_PER_DESIGN_POINT}), fewer than the analysis's {holdout.n_banks}: it is more "
+            "overconfident than the analysis's emulator, so the study is pessimistic"
+            + (" (the analysis itself also has too few)" if holdout.n_banks / dataset.n_design
+               < MIN_REPLICATES_PER_DESIGN_POINT else "")
+        )
+    return {
+        "n_banks": holdout.n_banks,
+        "banks_per_mock": holdout.size,
+        "automatic": automatic,
+        "groups": [list(g) for g in holdout.groups],
+        "training_noise": "re-estimated from the other banks" if dataset.noise_from_banks
+        else "the supplied noise factor times sqrt(B / (B - g))",
+        "mock_noise_variance_over_measurement": {"median": median, "max": float(ratios.max())},
+        "caveats": caveats,
+        "note": "mock data = mean of the held-out banks at the design point; its noise is independent of the "
+        "emulator's training noise, unlike real data it is not zero, and the likelihood includes it",
+    }
+
+
+def _ignored_message(record: ClosureRecord) -> str:
+    mock_noise = (None if record.bank_info is None
+                  else record.bank_info["mock_noise_variance_over_measurement"]["median"])
+    return ignored_noise_message(record.ignored_noise, mock_noise)
+
+
 def _mock_seeds(seed: int, n_mocks: int) -> list[np.ndarray]:
     """Per mock: (data, walkers, emcee) seeds, independent of how the mocks are scheduled."""
     return [child.generate_state(3) for child in np.random.SeedSequence([seed, 2]).spawn(n_mocks)]
 
 
-def _run_chunk(dataset, emulators, settings, emulator_uncertainty, tasks) -> list[dict[str, Any]]:
+def _run_chunk(dataset, emulators, settings, emulator_uncertainty, holdout, tasks) -> list[dict[str, Any]]:
     """Analyse a chunk of mocks (one worker call; the emulators are unpickled once per chunk)."""
-    return [_run_mock(dataset, emulators, settings, emulator_uncertainty, task) for task in tasks]
+    return [_run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task) for task in tasks]
 
 
-def _run_mock(dataset, emulators, settings, emulator_uncertainty, task) -> dict[str, Any]:
+def _run_mock(dataset, emulators, settings, emulator_uncertainty, holdout, task) -> dict[str, Any]:
     """Analyse one mock; returns its summary row."""
-    index, row, fold, seeds = task
+    index, row, fold, group, seeds = task
     start = time.perf_counter()
+    target = None if group < 0 else holdout.target(dataset, group, row)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        problem, truth = mock_problem(dataset, emulators[fold], row, np.random.default_rng(int(seeds[0])),
-                                      emulator_uncertainty)
+        problem, truth = mock_problem(dataset, emulators[(fold, group)], row, np.random.default_rng(int(seeds[0])),
+                                      emulator_uncertainty, target)
         result = run_emcee(
             problem,
             nwalkers=settings.nwalkers,
@@ -256,6 +454,8 @@ def _run_mock(dataset, emulators, settings, emulator_uncertainty, task) -> dict[
     mean, sd = samples.mean(axis=0), samples.std(axis=0)
     diag = result.diagnostics
     out: dict[str, Any] = {"mock": index, "design_id": dataset.design_ids[row], "fold": fold}
+    if group >= 0:
+        out["held_out_banks"] = " ".join(str(b) for b in holdout.groups[group])
     for j, name in enumerate(dataset.parameter_names):
         out[f"truth_{name}"] = truth[j]
         out[f"mean_{name}"] = mean[j]
@@ -448,6 +648,7 @@ def run_closure(
         dataset = load_dataset(config)
         summary = preflight(config, dataset)
         n_mocks, settings = closure_preflight(config, dataset, mocks)
+        held_out_banks = resolve_held_out_banks(config, dataset)
 
     run_dir = create_run_directory(config.output_root / f"{config.run.name}-closure")
     handler = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
@@ -458,6 +659,9 @@ def run_closure(
     record = ClosureRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                            preflight=summary, started=started, n_mocks=n_mocks, jobs=jobs,
                            inference_settings=settings)
+    if held_out_banks:
+        record.bank_holdout = BankHoldout.plan(dataset.bank_values.replicates.shape[2], held_out_banks,
+                                               record.seeds["closure"])
     record.add_warnings("inputs", caught)
     record.write_status()
     logger.info("closure run directory: %s", run_dir)
@@ -489,33 +693,46 @@ def _execute(record: ClosureRecord) -> None:
 
     with _stage(record, "folds"):
         record.folds = plan_folds(dataset, record.n_mocks, config.closure.folds, seed)
+        holdout = record.bank_holdout
+        mock_rows = record.folds["mock"] >= 0
+        record.folds["bank_group"] = -1
+        if holdout is not None:
+            record.folds.loc[mock_rows, "bank_group"] = record.folds.loc[mock_rows, "mock"] % len(holdout.groups)
         record.folds.to_csv(run_dir / "closure" / "folds.csv", index=False)
-        training = dataset.training_data()
         fold_seeds = np.random.SeedSequence([seed, 1]).generate_state(config.closure.folds)
         output_scale = output_scale_for(settings, dataset.measurement_cov)
-        emulators: list[PCAGPEmulator | None] = []
-        used = set(record.folds.loc[record.folds["mock"] >= 0, "fold"])
-        for k in range(config.closure.folds):
-            if k not in used:
-                emulators.append(None)
-                continue
+        keys = sorted({(int(k), int(g)) for k, g in record.folds.loc[mock_rows, ["fold", "bank_group"]].itertuples(
+            index=False)})
+        fits = []
+        for k, g in keys:
             ids = record.folds.loc[record.folds["fold"] != k, "design_id"].tolist()
-            emulators.append(PCAGPEmulator(settings, seed=int(fold_seeds[k])).fit(training.subset(ids), output_scale))
-            logger.info("fold %d: emulator fitted on %d points", k, len(ids))
+            data = dataset.training_data().subset(ids) if g < 0 else holdout.training(dataset, g, ids)
+            fit_seed = int(fold_seeds[k]) if g < 0 else int(np.random.SeedSequence([seed, 4, k, g]).generate_state(1)[0])
+            fits.append((settings, fit_seed, data, output_scale))
+        emulators = dict(zip(keys, _fit_emulators(fits, record.jobs)))
+        logger.info("%d emulators fitted (%s)", len(keys), "fold x held-out bank group" if holdout else "folds")
+        if holdout is not None:
+            record.bank_info = _bank_info(dataset, holdout, record.folds[mock_rows],
+                                          config.closure.held_out_banks is None)
+            _write_json(run_dir / "closure" / "held_out_banks.json", record.bank_info)
+            for caveat in record.bank_info["caveats"]:
+                warnings.warn(f"closure: {caveat}", PocketknifeWarning, stacklevel=1)
         if dataset.simulation_noise_factor is not None and not config.likelihood.emulator_uncertainty:
-            # The mocks cannot show the error the shared noise leaves in the latent emulator mean:
-            # measure it with each fold's emulator at its mocks' design points.
-            mocks = record.folds[record.folds["mock"] >= 0]
-            covs = [emulators[int(r.fold)].noise_covariance(dataset.design[i:i + 1])[0] for i, r in mocks.iterrows()]
+            # The likelihood ignores the error the shared noise leaves in the latent emulator mean.
+            # Design-point mocks cannot show it; held-out-bank mocks contain it, diluted by their own
+            # simulation noise.  Measure it with each mock's emulator at its design point.
+            mocks = record.folds[mock_rows]
+            covs = [emulators[(int(r.fold), int(r.bank_group))].noise_covariance(dataset.design[i:i + 1])[0]
+                    for i, r in mocks.iterrows()]
             record.ignored_noise = ignored_noise_error(np.array(covs), dataset.measurement_cov, dataset.observable_ids)
             _write_json(run_dir / "closure" / "ignored_shared_noise_error.json", record.ignored_noise)
-            warnings.warn(f"closure: {ignored_noise_message(record.ignored_noise)}", PocketknifeWarning, stacklevel=1)
+            warnings.warn(f"closure: {_ignored_message(record)}", PocketknifeWarning, stacklevel=1)
 
     with _stage(record, "mocks"):
         chosen = record.folds[record.folds["mock"] >= 0].sort_values("mock")
         seeds = _mock_seeds(seed, record.n_mocks)
-        tasks = [(int(r.mock), int(i), int(r.fold), seeds[int(r.mock)]) for i, r in chosen.iterrows()]
-        shared = (dataset, emulators, record.inference_settings, config.likelihood.emulator_uncertainty)
+        tasks = [(int(r.mock), int(i), int(r.fold), int(r.bank_group), seeds[int(r.mock)]) for i, r in chosen.iterrows()]
+        shared = (dataset, emulators, record.inference_settings, config.likelihood.emulator_uncertainty, holdout)
         rows: list[dict[str, Any]] = []
         if record.jobs == 1:
             for task in tasks:
@@ -525,8 +742,11 @@ def _execute(record: ClosureRecord) -> None:
             # joblib's loky workers never re-run the caller's __main__ and fail loudly if a worker dies.
             size = max(1, -(-len(tasks) // (4 * record.jobs)))
             chunks = [tasks[i:i + size] for i in range(0, len(tasks), size)]
+            # Each chunk gets only the emulators its mocks use (one per fold x held-out bank group).
             results = Parallel(n_jobs=record.jobs, backend="loky", return_as="generator")(
-                delayed(_run_chunk)(*shared, chunk) for chunk in chunks
+                delayed(_run_chunk)(dataset, {(c[2], c[3]): emulators[(c[2], c[3])] for c in chunk},
+                                    *shared[2:], chunk)
+                for chunk in chunks
             )
             for chunk_rows in results:
                 rows.extend(chunk_rows)
@@ -639,9 +859,14 @@ def write_closure_summary(record: ClosureRecord) -> Path:
         f"{cal['n_mocks']} mocks from held-out design points ({int(record.folds['inside_prior'].sum())} of "
         f"{d.n_design} lie inside the prior), {record.config.closure.folds}-fold emulators "
         f"(each mock is emulated without its own fold). Mock data: simulated outputs"
+        + (f" from {record.bank_holdout.size} held-out bank(s) of {record.bank_holdout.n_banks} (their mean; each "
+           "mock's emulator is fitted on the other banks, so the mock's simulation noise is independent of its "
+           "training noise)" if record.bank_holdout is not None else "")
         + (" times scale factors drawn from the prior" if any(p.is_scale for p in d.parameters) else "")
         + " plus a draw from the measurement covariance"
-        + ("; the emulator predicts the target point's noisy values, given the training values its noise "
+        + ("; the likelihood adds the held-out banks' noise covariance, estimated without them."
+           if record.bank_holdout is not None
+           else "; the emulator predicts the target point's noisy values, given the training values its noise "
            "is correlated with (the noise realization taken as fixed across the posterior)."
            if d.simulation_noise_factor is not None
            else "; the likelihood adds the target point's own simulation noise covariance."
@@ -654,7 +879,16 @@ def write_closure_summary(record: ClosureRecord) -> Path:
         f"{'included' if record.config.likelihood.emulator_uncertainty else 'ignored'}."
     )
     if record.ignored_noise is not None:
-        lines += ["", f"**Caveat:** {ignored_noise_message(record.ignored_noise)}."]
+        lines += ["", f"**Caveat:** {_ignored_message(record)}."]
+    if record.bank_info is not None:
+        info = record.bank_info
+        ratio = info["mock_noise_variance_over_measurement"]
+        lines += ["", f"Held-out banks: {info['banks_per_mock']} of {info['n_banks']} per mock"
+                  + (" (automatic)" if info["automatic"] else "") + f", in {len(info['groups'])} groups; the "
+                  f"emulators' training noise is {info['training_noise']}. The mocks' simulation noise has "
+                  f"{ratio['median']:.2g}x the measurement variance (median; up to {ratio['max']:.2g}x); real data "
+                  "have none."]
+        lines += [f"- **Caveat:** {caveat}." for caveat in info["caveats"]]
     if cal.get("weighting"):
         lines += ["", f"Prior weighting: the priors of the emulated parameters are not uniform, so each mock is "
                   f"weighted by the prior density at its truth; {cal['effective_mocks']:.1f} effective mocks "
@@ -701,4 +935,4 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     return path
 
 
-__all__ = ["ClosureRecord", "calibration_summary", "mock_problem", "plan_folds", "run_closure"]
+__all__ = ["BankHoldout", "ClosureRecord", "calibration_summary", "mock_problem", "plan_folds", "run_closure"]

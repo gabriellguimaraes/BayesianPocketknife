@@ -16,10 +16,22 @@ design point i: ``simulation_correlation.h5`` holds this factor.
 Closure pseudodata: f evaluated at a separate truth point (never part of the design), with
 seeded Gaussian measurement noise; the measured data carry no simulation noise.
 
+With ``--replicates R`` the example is written as R banks instead, for
+``inputs.simulation_replicates``: bank b has the noise
+
+    sqrt(R) [sqrt(rho) sigma_l u_l . xi_b + sqrt(1 - rho) sigma_l eta_bil],
+
+with xi_b shared by every design point of bank b (common random numbers), and eta a private
+part, independent between design points and correlated 0.5 between the observables of one
+point, carrying 1 - rho = 5% of the variance. The value is the mean over banks, whose noise has
+the size of the default example's; ``simulations.csv`` has no standard errors, and
+``simulation_replicates.h5`` holds the banks (kind ``banks``).
+
 Usage::
 
     python examples/synthetic_crn/generate.py            # rewrite files next to this script
     python examples/synthetic_crn/generate.py --out DIR  # write elsewhere
+    python examples/synthetic_crn/generate.py --out DIR --replicates 120   # banks
 """
 
 from __future__ import annotations
@@ -29,6 +41,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import yaml
 from scipy.stats import qmc
 
 PARAMETERS = [
@@ -50,6 +63,9 @@ RELATIVE_ERROR = 0.03
 ABSOLUTE_ERROR = 0.01
 #: Simulation standard error as a fraction of the measurement standard error at the same point.
 SIMULATION_ERROR_FRACTION = 0.6
+REPLICATE_SEED = 5772
+REPLICATE_SHARED_FRACTION = 0.95  # rho: the part of the bank noise shared between design points
+PRIVATE_CORRELATION = 0.5  # between the observables of one design point, for the private part
 
 
 def simulator(theta: np.ndarray) -> np.ndarray:
@@ -100,11 +116,43 @@ def simulate(design: np.ndarray, seed: int = SIMULATION_SEED) -> tuple[np.ndarra
     return simulator(design) + factor @ xi, np.linalg.norm(factor, axis=2), factor
 
 
+def _private_cholesky() -> np.ndarray:
+    m = len(OBSERVABLE_IDS)
+    return np.linalg.cholesky(np.full((m, m), PRIVATE_CORRELATION) + (1 - PRIVATE_CORRELATION) * np.eye(m))
+
+
+def simulate_replicates(design: np.ndarray, n_replicates: int, seed: int = REPLICATE_SEED) -> np.ndarray:
+    """R banks at ``design``, (n, m, R): common random numbers within each bank plus a private part."""
+    rho, factor = REPLICATE_SHARED_FRACTION, noise_factor(design)
+    sigma = np.linalg.norm(factor, axis=2)
+    n, m, r = factor.shape
+    rng = np.random.default_rng(seed)
+    xi = rng.standard_normal((n_replicates, r))
+    eta = rng.standard_normal((n_replicates, n, m)) @ _private_cholesky().T
+    noise = np.sqrt(rho) * np.einsum("ilr,br->bil", factor, xi) + np.sqrt(1 - rho) * sigma * eta
+    return np.moveaxis(simulator(design) + np.sqrt(n_replicates) * noise, 0, 2)
+
+
+def replicate_mean_noise_factor(design: np.ndarray) -> np.ndarray:
+    """Exact noise factor of the mean over banks, (n, m, r + n m): shared part, then the private part
+    (one block of columns per design point)."""
+    rho, factor = REPLICATE_SHARED_FRACTION, noise_factor(design)
+    sigma = np.linalg.norm(factor, axis=2)
+    n, m, _ = factor.shape
+    private = np.zeros((n, m, n * m))
+    for i in range(n):
+        private[i, :, i * m:(i + 1) * m] = np.sqrt(1 - rho) * sigma[i][:, None] * _private_cholesky()
+    return np.concatenate([np.sqrt(rho) * factor, private], axis=2)
+
+
 def _fmt(value: float) -> str:
     return format(float(value), ".10g")
 
 
-def write_example(out: Path, n_design: int = N_DESIGN) -> None:
+def write_example(out: Path, n_design: int = N_DESIGN, replicates: int | None = None) -> None:
+    here = Path(__file__).resolve().parent
+    if replicates is not None and out.resolve() == here:
+        raise SystemExit("--replicates writes a different example: give --out DIR")
     out.mkdir(parents=True, exist_ok=True)
 
     lines = ["schema_version: 1", "parameters:"]
@@ -131,20 +179,34 @@ def write_example(out: Path, n_design: int = N_DESIGN) -> None:
     rows += [f"{d}," + ",".join(_fmt(v) for v in point) for d, point in zip(ids, design)]
     (out / "design.csv").write_text("\n".join(rows) + "\n")
 
-    outputs, errors, factor = simulate(design)
-    rows = ["design_id,observable_id,value,standard_error"]
-    rows += [
-        f"{d},{o},{_fmt(v)},{_fmt(s)}"
-        for d, y, e in zip(ids, outputs, errors)
-        for o, v, s in zip(OBSERVABLE_IDS, y, e)
-    ]
+    if replicates is None:
+        outputs, errors, factor = simulate(design)
+        rows = ["design_id,observable_id,value,standard_error"]
+        rows += [
+            f"{d},{o},{_fmt(v)},{_fmt(s)}"
+            for d, y, e in zip(ids, outputs, errors)
+            for o, v, s in zip(OBSERVABLE_IDS, y, e)
+        ]
+        cube, name, cube_name = factor, "simulation_correlation.h5", "factor"
+    else:
+        banks = simulate_replicates(design, replicates)
+        rows = ["design_id,observable_id,value"]
+        rows += [f"{d},{o},{float(v)!r}" for d, y in zip(ids, banks.mean(axis=2)) for o, v in zip(OBSERVABLE_IDS, y)]
+        cube, name, cube_name = banks, "simulation_replicates.h5", "replicates"
+        config = yaml.safe_load((here / "config.yaml").read_text())
+        config["run"]["name"] = "synthetic_crn_replicates"
+        del config["inputs"]["simulation_correlation"]
+        config["inputs"]["simulation_replicates"] = name
+        (out / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     (out / "simulations.csv").write_text("\n".join(rows) + "\n")
-    with h5py.File(out / "simulation_correlation.h5", "w", track_order=True) as handle:
+    with h5py.File(out / name, "w", track_order=True) as handle:
         handle.create_dataset("design_id", data=np.array(ids, dtype=object), dtype=h5py.string_dtype(),
                               track_times=False)
         handle.create_dataset("observable_id", data=np.array(OBSERVABLE_IDS, dtype=object),
                               dtype=h5py.string_dtype(), track_times=False)
-        handle.create_dataset("factor", data=factor, track_times=False)
+        handle.create_dataset(cube_name, data=cube, track_times=False)
+        if replicates is not None:
+            handle.attrs["kind"] = "banks"
 
     (out / "truth.yaml").write_text(
         "schema_version: 1\nparameters:\n" + "".join(f"  {k}: {_fmt(v)}\n" for k, v in TRUTH.items())
@@ -162,8 +224,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--n-design", type=int, default=N_DESIGN)
+    parser.add_argument("--replicates", type=int, default=None,
+                        help="write R banks for inputs.simulation_replicates (needs --out)")
     args = parser.parse_args()
-    write_example(args.out, args.n_design)
+    write_example(args.out, args.n_design, args.replicates)
     print(f"wrote synthetic CRN example to {args.out}")
 
 

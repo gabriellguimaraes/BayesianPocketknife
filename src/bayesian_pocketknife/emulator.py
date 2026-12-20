@@ -312,7 +312,7 @@ class PCAGPEmulator:
         if shared and training.output_noise_factor is None:
             raise PocketknifeError(
                 "emulator.settings.training_noise = 'design_correlated_standard_errors' requires the "
-                "training-noise factor (inputs.simulation_correlation, HDF5)"
+                "training-noise factor (inputs.simulation_correlation, HDF5, or inputs.simulation_replicates)"
             )
         if not shared and training.output_noise_factor is not None:
             raise PocketknifeError(
@@ -1063,10 +1063,22 @@ def ignored_noise_error(noise_covs: np.ndarray, measurement_cov: np.ndarray, obs
     }
 
 
-def ignored_noise_message(summary: dict[str, Any]) -> str:
-    """The shared-noise caveat, with the measured size of the ignored error."""
+UNCERTAINTY_OFF_WITH_HELD_OUT_BANKS = (
+    "the training noise is correlated between design points and likelihood.emulator_uncertainty is off: the "
+    "likelihood ignores the error that the shared noise leaves in the latent emulator mean (about as large "
+    "as the shared noise). The held-out-bank mocks contain this error, but their own simulation noise "
+    "({mock_noise:.2g}x the measurement variance, median) dilutes it, so the study is less sensitive to it than "
+    "the real analysis is affected; prefer keeping the emulator uncertainty on"
+)
+
+
+def ignored_noise_message(summary: dict[str, Any], mock_noise: float | None = None) -> str:
+    """The shared-noise caveat, with the measured size of the ignored error.  ``mock_noise``: the
+    held-out-bank mocks' simulation noise over the measurement variance (median), if they are used."""
+    lead = (UNCERTAINTY_OFF_WITH_SHARED_NOISE if mock_noise is None
+            else UNCERTAINTY_OFF_WITH_HELD_OUT_BANKS.format(mock_noise=mock_noise))
     return (
-        f"{UNCERTAINTY_OFF_WITH_SHARED_NOISE}. Measured at {summary['n_points']} held-out design points: the "
+        f"{lead}. Measured at {summary['n_points']} held-out design points: the "
         f"ignored error has a variance of {summary['variance_over_measurement_median']:.2g}x the measurement "
         f"variance (median; up to {summary['variance_over_measurement_max']:.2g}x, "
         f"{summary['largest_observable']}), which would add about "

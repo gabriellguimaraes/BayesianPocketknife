@@ -49,6 +49,16 @@ overconfident (95% coverage 0.84), as it should: the emulator's error matters he
 
 ## Variations to try
 
+- **Estimate the noise from replicates.** `python examples/synthetic_crn/generate.py --out DIR
+  --replicates 120` writes the example as 120 banks (3 per design point), with 5% of the noise
+  private to each design point, and a configuration using `inputs.simulation_replicates`. BPK
+  then estimates the standard errors and the noise correlation itself. Validation RMS z is 1.03
+  and cross-validated χ²/m 1.00. With `--replicates 40`, BPK warns that there are too few: over
+  noise realizations the latent RMS z is then 1.55, against 1.10 with 120 banks. Since the
+  replicates are banks, `bpk closure` holds out banks (24 per mock, in 5 groups): joint coverage
+  0.35 / 0.57 / 0.82 / 0.93, consistent with calibration, with a warning that it is pessimistic
+  (each mock's emulator estimates the noise from 96 banks, 2.4 per design point).
+
 - **Declare the noise independent.** Set `training_noise: independent_standard_errors` and
   remove `inputs.simulation_correlation`. Over noise realizations the emulator's latent
   predictions are then overconfident, with RMS z ≈ 2.4 against the true simulator, compared
