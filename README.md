@@ -125,6 +125,9 @@ All paths are resolved relative to the configuration file.
 | `measurements.csv` | `observable_id,value,standard_error` (diagonal mode), or `observable_id,value` (full mode) |
 | `measurement_covariance.csv` | Full mode only: `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal |
 | `truth.yaml` | Optional, for closure tests: `schema_version: 1`, `parameters: {name: value}` |
+| `validation_design.csv` | With `closure.truths: validation_points` only ([Closure at validation points](#closure-at-validation-points)): the columns of `design.csv`, for points simulated apart from the design; all inside the prior |
+| `validation_simulations.csv` | Same: long form `design_id,observable_id,value`, every point × observable; no `standard_error` |
+| `validation_replicates.h5` | Same: replicates of every value, in the format of `simulation_replicates.h5` (`kind: banks` or `bootstrap`), from which each point's noise covariance is estimated |
 
 Tables are joined by identifier, so their row order does not matter. Parameters follow the
 order of `parameters.yaml` and observables the order of `observables.csv`.
@@ -188,6 +191,9 @@ inputs:                       # parameters, design, observables, simulations, me
                                  # replicates from which BPK estimates the noise (HDF5)
   simulation_banks: null         # optional per-bank values for closure (HDF5, kind banks)
   truth: truth.yaml              # optional
+  validation_design: null        # with closure.truths: validation_points, and only then:
+  validation_simulations: null   #   points simulated apart from the design (CSV, CSV, HDF5)
+  validation_replicates: null
 emulator:
   backend: sklearn            # only
   method: pca_gp              # only
@@ -234,7 +240,8 @@ inference:
 predictions:
   posterior_draws: 500
 closure:                      # optional; used by `bpk closure` only
-  mocks: 100                  # default: min(100, design points inside the prior)
+  truths: design_points       # or: validation_points (see "Closure at validation points")
+  mocks: 100                  # default: min(100, design points inside the prior, or validation points)
   folds: 5
   inference: {}               # overrides of inference.settings for the mocks, e.g. {nsteps: 3000, discard: 1000}
   on_diagnostic_flags: warn   # or: fail (exit code 3 on calibration flags)
@@ -829,7 +836,9 @@ How it works:
      uniformity tests (Bonferroni-corrected), the mean standardized bias, a coverage plot
      and rank histograms.
    - Each parameter and the joint posterior get a verdict: consistent with calibration,
-     overconfident or underconfident.
+     overconfident or underconfident. (Mocks at validation points share one emulator's error;
+     their verdicts come from other tests, see
+     [Closure at validation points](#closure-at-validation-points).)
 5. **Linear check.** Each mock's error, linearized at its truth, is split into the model's
    part (emulator error and the mock's own simulation noise) and the measurement draw's part.
    The summary ("Linear check") and `calibration.json` (`linear`) give per parameter the RMS z
@@ -845,7 +854,9 @@ How it works:
 
 Results go to `<output_root>/<run.name>-closure/<timestamp>/`:
 - `summary.md`;
-- `closure/mocks.csv` (one row per mock), `closure/folds.csv`, `closure/calibration.json`;
+- `closure/mocks.csv` (one row per mock), `closure/folds.csv`, `closure/calibration.json`
+  (with validation points: `closure/validation_points.csv` and `closure/validation_check.json`
+  instead of `folds.csv`);
 - `figures/`;
 - the same `config/`, `inputs/` and `provenance.json` as a run.
 
@@ -920,7 +931,64 @@ held-out-bank mocks both came out moderately overconfident without emulator unce
 (joint 68% coverage 0.45 and 0.47), and neither was flagged with 40 mocks. The check is most
 sensitive when the simulation noise is small compared with the measurement errors.
 
-## Statistical model
+### Closure at validation points
+
+Design-point closure tests emulators fitted without each mock's fold, at points the design was
+built around. It cannot test the emulator the analysis uses away from its training points, and
+with common random numbers it cannot see what the shared noise does to that emulator.
+Validation points can: points simulated apart from the design, with random numbers of their
+own. Simulate a few tens (an independent space-filling design over the prior box), give them
+as `inputs.validation_design`, `validation_simulations` and `validation_replicates`, and set
+`closure.truths: validation_points`:
+
+- One emulator is fitted on all design points, as `bpk run` fits it (same seeds), with
+  `likelihood.emulator_inflation` applied as in the run (`cross_validated`: the factor
+  cross-validated on the design, as the run estimates it).
+- **The emulator is checked at all validation points jointly.** The residuals (simulated value
+  minus latent prediction) are projected on the directions the parameters move the predictions
+  in, and their χ² is compared with its expectation under the emulator's covariance, the points'
+  own noise and the measurement covariance (the parameter-direction statistic of
+  [Emulator error and small designs](#emulator-error-and-small-designs)). The emulator's covariance is
+  taken over all points at once, including between them (`PCAGPEmulator.joint_covariance`):
+  the GP posterior covariance between points and, with noise correlated between design points,
+  the part driven by the shared noise, which every point inherits. The report gives:
+  - the χ² without inflation and at the factor applied;
+  - the factor the points need, with a 95 % interval (the factors whose χ² excess lies
+    within ±1.96 sd);
+  - the same treating the points as independent, which overstates the evidence;
+  - per point, χ² over its expectation and the distance to the nearest design point.
+
+  An applied factor outside the interval is a calibration flag.
+- Each validation point also becomes a mock, as with design points: its parameters are the
+  truth, scale parameters get prior draws, the data are its simulated values plus a
+  measurement draw, and the likelihood adds the point's own noise covariance. Coverage, ranks
+  and the linear check are reported as usual.
+- **The mocks share the emulator's error**, so their errors are correlated and the binomial
+  bands and uniformity tests, which assume independent mocks, overstate the evidence. Their
+  verdicts come from shared-error tests instead. Each mock's analysis is linearized at its truth;
+  with the emulator's covariance between the points (times the applied factor) and independent
+  measurement and simulation noise, this gives the correlation of z = (posterior mean − truth) / sd
+  between mocks and parameters. Per parameter, the mean of z (bias) is compared with its standard
+  error under that correlation, and the mean of z² (spread) with 1 (scaled χ²); jointly, the mean
+  z vector with its covariance (χ²). All are two-sided and Bonferroni-corrected (family-wise 0.01).
+  The report gives the effective number of mocks per parameter: what the mocks are worth for the
+  bias. The coverages and the uniformity p-values are still shown, without verdicts
+  (`calibration.json` keeps theirs as `uniformity_verdict`).
+
+On the synthetic CRN example (10 points whose errors correlate 0.75), residuals drawn from the
+emulator's own joint error model give a joint excess z with mean 0 and sd 1.0, and the 95 %
+interval covers the true factor 78 times in 80; treated as independent points the same z has
+sd 1.6. One draw of the factor is noisy and skewed (at a true factor 1: median 0.64, 16–84 %
+0.24–1.9), so read the interval. For the mocks (their linearized analyses, with data drawn the
+same way), the shared-error bias z has sd 0.98–1.05, and the spread and joint p-values are
+uniform. With the standard error of independent mocks the same z has sd 1.3–2.9: the first
+parameter's 10 mocks are worth 2.5–3.6 independent ones.
+
+The points' noise must be independent of the design's and of each other's; BPK cannot check
+that. Every point uses the configuration's measurement covariance, and each point's noise
+covariance is estimated from its replicates (use more replicates than observables).
+
+## Statistical model## Statistical model
 
 Notation: θ is the parameter vector, y the vector of m observables, and d the measurement.
 

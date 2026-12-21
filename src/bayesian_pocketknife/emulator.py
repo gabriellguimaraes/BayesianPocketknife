@@ -814,6 +814,40 @@ class PCAGPEmulator:
             component_var=v,
         )
 
+    def joint_covariance(self, points) -> np.ndarray:
+        """Covariance of the latent prediction errors at ``points`` jointly, (n, m, n, m) in original units:
+        block (p, q) is the covariance between the errors at points p and q; the diagonal blocks are
+        :meth:`predict`'s covariances.
+
+        Each retained score's GP error is correlated between points (its posterior covariance).  With
+        noise correlated between design points, the part driven by the shared noise coefficients xi is
+        too, Q_p Q_q^T (see :meth:`_shared_terms`), and it holds the latent output's common offset
+        -Fbar xi: the errors at different points then share much of their size.  The truncation error is
+        taken as independent between points, as in the likelihood.  Memory grows as (n m)^2.
+        """
+        state = self._require_fitted()
+        X = self._as_points(points)
+        unit_X = (X - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
+        W = state["components"]
+        n, m = len(X), W.shape[1]
+        cov = np.zeros((n, m, n, m))
+        shared = state.get("noise_rank") is not None
+        if shared:
+            B = self._shared_terms(unit_X, None, output="coefficients")[3]  # (n, k, r), score units
+            D = self._centred_target_factor(None, n)
+            Q = np.einsum("jl,pjr->plr", W, B) + np.einsum("al,ilr->iar", np.eye(m) - W.T @ W, D)
+            cov += np.einsum("plr,qar->plqa", Q, Q)
+        for j, gp in enumerate(state["gps"]):
+            _, c = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
+            if shared:
+                c = c - B[:, j, :] @ B[:, j, :].T  # the GP-signal part; the xi part is in Q
+            cov += c[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
+        index = np.arange(n)
+        cov[index, :, index, :] += state["truncation_cov"]
+        scale = state["output_scale"]
+        flat = (cov * scale[None, :, None, None] * scale[None, None, None, :]).reshape(n * m, n * m)
+        return (0.5 * (flat + flat.T)).reshape(n, m, n, m)
+
     def outputs_from_components(self, u: np.ndarray) -> np.ndarray:
         """Observables (original units) from retained scores ``u`` (..., k), without truncation error."""
         state = self._require_fitted()

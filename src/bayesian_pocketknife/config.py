@@ -49,6 +49,13 @@ class InputsConfig(_Section):
     #: banks, when the noise comes from elsewhere (a factor or bootstrap replicates).
     simulation_banks: str | None = None
     truth: str | None = None
+    #: Points simulated apart from the design, with random numbers of their own, for closure at validation
+    #: points (closure.truths: validation_points): their parameters (the columns of design.csv), their values
+    #: (long form, no standard_error) and replicates of every value (the replicates format), from which each
+    #: point's noise covariance is estimated.
+    validation_design: str | None = None
+    validation_simulations: str | None = None
+    validation_replicates: str | None = None
 
 
 class PCAGPSettings(_Section):
@@ -174,6 +181,10 @@ class InferenceConfig(_Section):
 class ClosureConfig(_Section):
     """Closure (calibration) study: held-out design points as mock truths (``bpk closure``)."""
 
+    #: design_points: held-out design points, each emulated without its fold.  validation_points: the
+    #: points of inputs.validation_*, simulated apart from the design, emulated by the full-design
+    #: emulator, which is also checked jointly at all of them (decision 42).
+    truths: Literal["design_points", "validation_points"] = "design_points"
     #: Number of mock analyses; at most the number of design points inside the prior.
     #: Default: min(100, that number).
     mocks: PosInt | None = None
@@ -288,6 +299,19 @@ class Config(_Section):
                 "'design_correlated_standard_errors' (also between design points, HDF5) to use the file, "
                 "or remove the file entry"
             )
+        files = ("validation_design", "validation_simulations", "validation_replicates")
+        given = [name for name in files if getattr(self.inputs, name) is not None]
+        if self.closure.truths == "validation_points" and len(given) < len(files):
+            missing = ", ".join(f"inputs.{name}" for name in files if name not in given)
+            raise ValueError(f"closure.truths is 'validation_points' but {missing} is not given; supply the "
+                             "validation points' design, simulations and replicates")
+        if self.closure.truths != "validation_points" and given:
+            raise ValueError(f"{', '.join(f'inputs.{name}' for name in given)} is given but closure.truths is "
+                             f"{self.closure.truths!r}; set it to 'validation_points' to use the validation points, "
+                             "or remove the file entries")
+        if self.closure.truths == "validation_points" and self.closure.held_out_banks:
+            raise ValueError("closure.held_out_banks applies to design-point mocks; with closure.truths "
+                             "'validation_points' the mocks' noise comes from their own replicates: remove it")
         if self.likelihood.emulator_inflation == "cross_validated" and self.validation.cross_validation_folds is None:
             raise ValueError(
                 "likelihood.emulator_inflation is 'cross_validated' but validation.cross_validation_folds is null; "

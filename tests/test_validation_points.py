@@ -1,0 +1,470 @@
+"""Closure at validation points (decision 42): points simulated apart from the design, with random
+numbers of their own, as mock truths for the full-design emulator, and the joint check of that
+emulator at all of them (``closure.truths: validation_points``)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import warnings
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pandas as pd
+import pytest
+from scipy import stats
+from scipy.linalg import block_diag
+
+from bayesian_pocketknife.cli import main
+from bayesian_pocketknife.closure import (
+    _mock_seeds,
+    calibration_summary,
+    linear_check,
+    mock_problem,
+    plan_validation_points,
+    run_closure,
+    shared_error_correlation,
+    shared_error_tests,
+)
+from bayesian_pocketknife.config import PCAGPSettings, load_config
+from bayesian_pocketknife.data import load_dataset
+from bayesian_pocketknife.emulator import PCAGPEmulator, output_scale_for
+from bayesian_pocketknife.errors import ConfigError, InputError
+from bayesian_pocketknife.runner import derive_seeds
+from bayesian_pocketknife.validation import (
+    DirectionTerms,
+    direction_chi2,
+    factor_interval,
+    solve_inflation,
+    validation_point_check,
+    validation_point_terms,
+)
+
+from .conftest import ROOT, edit_yaml
+
+CRN = ROOT / "examples" / "synthetic_crn"
+SHARED = "design_correlated_standard_errors"
+FAST = {"nwalkers": 12, "nsteps": 600, "discard": 200, "moves": [{"type": "de"}], "initialization": "optimized",
+        "optimization": {"candidates": 256, "starts": 4}}
+N_POINTS = 10
+N_REPLICATES = 40
+
+
+@pytest.fixture(scope="module")
+def crn():
+    spec = importlib.util.spec_from_file_location("crn_generate_validation", CRN / "generate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_h5(path, ids, observables, replicates, kind="banks"):
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset("design_id", data=np.array(ids, dtype=object), dtype=h5py.string_dtype())
+        handle.create_dataset("observable_id", data=np.array(observables, dtype=object), dtype=h5py.string_dtype())
+        handle.create_dataset("replicates", data=replicates)
+        if kind is not None:
+            handle.attrs["kind"] = kind
+
+
+def write_validation_points(crn, out: Path, n: int = N_POINTS, replicates: int = N_REPLICATES, seed: int = 4242):
+    """Validation points of the CRN example: their own Latin hypercube and their own random numbers
+    (banks seeded apart from the design's), written next to the example's files."""
+    points = crn.design_points(n, seed=77)
+    banks = crn.simulate_replicates(points, replicates, seed=seed)
+    ids = [f"v{i:02d}" for i in range(n)]
+    rows = ["design_id," + ",".join(p[0] for p in crn.PARAMETERS)]
+    rows += [f"{d}," + ",".join(repr(float(v)) for v in x) for d, x in zip(ids, points)]
+    (out / "validation_design.csv").write_text("\n".join(rows) + "\n")
+    rows = ["design_id,observable_id,value"]
+    rows += [f"{d},{o},{float(v)!r}" for d, y in zip(ids, banks.mean(axis=2)) for o, v in zip(crn.OBSERVABLE_IDS, y)]
+    (out / "validation_simulations.csv").write_text("\n".join(rows) + "\n")
+    _write_h5(out / "validation_replicates.h5", ids, crn.OBSERVABLE_IDS, banks)
+    return ids, points, banks
+
+
+def _use_validation_points(config):
+    config["closure"] = {**config.get("closure", {}), "truths": "validation_points"}
+    config["inputs"].update(validation_design="validation_design.csv",
+                            validation_simulations="validation_simulations.csv",
+                            validation_replicates="validation_replicates.h5")
+
+
+@pytest.fixture
+def val_dir(crn, tmp_path: Path) -> Path:
+    """The CRN example as 120 banks, with 10 validation points."""
+    out = tmp_path / "validation"
+    crn.write_example(out, replicates=120)
+    write_validation_points(crn, out)
+
+    def change(config):
+        _use_validation_points(config)
+        config["run"]["output_root"] = str(tmp_path / "results")
+        config["emulator"]["settings"]["optimizer_restarts"] = 1
+        config["closure"].update(mocks=4, inference=dict(FAST))
+
+    edit_yaml(out / "config.yaml", change)
+    return out
+
+
+def _dataset(directory):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return load_dataset(load_config(directory / "config.yaml"))
+
+
+def _emulator(dataset, k=3, seed=1):
+    settings = PCAGPSettings(pca_components=k, optimizer_restarts=1, training_noise=SHARED)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return PCAGPEmulator(settings, seed=seed).fit(dataset.training_data())
+
+
+# --------------------------------------------------------------------------- inputs
+
+
+def test_validation_points_are_read_with_their_noise(val_dir, crn):
+    dataset = _dataset(val_dir)
+    points = dataset.validation_points
+    expected = crn.design_points(N_POINTS, seed=77)
+    banks = crn.simulate_replicates(expected, N_REPLICATES, seed=4242)
+    assert points.ids == tuple(f"v{i:02d}" for i in range(N_POINTS))
+    np.testing.assert_allclose(points.design, expected)
+    np.testing.assert_allclose(points.simulations, banks.mean(axis=2), rtol=1e-15)
+    # Banks: the covariance of their mean, cov(one bank) / R.
+    i = 3
+    np.testing.assert_allclose(points.noise_cov[i], np.cov(banks[i]) / N_REPLICATES, rtol=1e-10)
+    assert points.info["kind"] == "banks" and points.info["n_replicates"] == N_REPLICATES
+
+
+def test_bootstrap_replicates_give_their_own_covariance(val_dir):
+    dataset = _dataset(val_dir)
+    with h5py.File(val_dir / "validation_replicates.h5", "a") as handle:
+        handle.attrs["kind"] = "bootstrap"
+        replicates = handle["replicates"][()]
+    points = _dataset(val_dir).validation_points
+    np.testing.assert_allclose(points.noise_cov[0], np.cov(replicates[0]), rtol=1e-10)
+    np.testing.assert_allclose(points.noise_cov[0], N_REPLICATES * dataset.validation_points.noise_cov[0], rtol=1e-10)
+
+
+def _shift_point_outside(directory):
+    lines = (directory / "validation_design.csv").read_text().splitlines()
+    first = lines[1].split(",")
+    first[1] = "-5.0"
+    lines[1] = ",".join(first)
+    (directory / "validation_design.csv").write_text("\n".join(lines) + "\n")
+
+
+def _drop_value(directory):
+    lines = (directory / "validation_simulations.csv").read_text().splitlines()
+    (directory / "validation_simulations.csv").write_text("\n".join(lines[:-1]) + "\n")
+
+
+def _add_standard_error(directory):
+    lines = (directory / "validation_simulations.csv").read_text().splitlines()
+    out = [lines[0] + ",standard_error"] + [line + ",0.1" for line in lines[1:]]
+    (directory / "validation_simulations.csv").write_text("\n".join(out) + "\n")
+
+
+def _no_kind(directory):
+    with h5py.File(directory / "validation_replicates.h5", "a") as handle:
+        del handle.attrs["kind"]
+
+
+def _missing_point(directory):
+    with h5py.File(directory / "validation_replicates.h5", "r") as handle:
+        ids = [v.decode() for v in handle["design_id"][()]]
+        observables = [v.decode() for v in handle["observable_id"][()]]
+        replicates = handle["replicates"][()]
+    _write_h5(directory / "validation_replicates.h5", ids[1:], observables, replicates[1:])
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (_shift_point_outside, "outside the prior support"),
+    (_drop_value, "every validation point x every observable is required"),
+    (_add_standard_error, "unsupported column(s) 'standard_error'"),
+    (_no_kind, "root attribute 'kind'"),
+    (_missing_point, "every design_id is required"),
+])
+def test_invalid_validation_points_are_rejected(val_dir, mutate, message):
+    mutate(val_dir)
+    with pytest.raises(InputError) as error:
+        _dataset(val_dir)
+    assert message in str(error.value)
+
+
+def test_configuration_rules(val_dir):
+    def without(name):
+        return lambda config: config["inputs"].pop(name)
+
+    path = val_dir / "config.yaml"
+    edit_yaml(path, without("validation_replicates"))
+    with pytest.raises(ConfigError, match="inputs.validation_replicates is not given"):
+        load_config(path)
+    edit_yaml(path, lambda c: c["inputs"].update(validation_replicates="validation_replicates.h5"))
+    edit_yaml(path, lambda c: c["closure"].update(truths="design_points"))
+    with pytest.raises(ConfigError, match="is given but closure.truths is 'design_points'"):
+        load_config(path)
+    edit_yaml(path, lambda c: c["closure"].update(truths="validation_points", held_out_banks=2))
+    with pytest.raises(ConfigError, match="closure.held_out_banks applies to design-point mocks"):
+        load_config(path)
+
+
+# --------------------------------------------------------------------------- the emulator between points
+
+
+def test_joint_covariance_matches_a_direct_posterior(val_dir):
+    """Numpy oracle for the cross-point blocks: score j's GP error covariance between points is
+    sd_j^2 (k(x_p, x_q) - k~_p^T K^-1 k~_q) (normalize_y), of which the part linear in the shared xi is
+    b_j(p) . b_j(q); the output covariance is the signal part through W, plus Q_p Q_q^T, plus the
+    truncation covariance on the diagonal blocks."""
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    state = emulator._state
+    W, scale, sd = state["components"], state["output_scale"], state["score_sd"]
+    m = len(scale)
+    points = dataset.validation_points.design[:4]
+    unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
+    D = np.broadcast_to(-state["noise_factor_mean"], (len(points),) + state["noise_factor_mean"].shape)
+    signal = np.zeros((4, m, 4, m))
+    B = np.empty((4, len(sd), D.shape[2]))
+    for j, gp in enumerate(state["gps"]):
+        X = gp.X_train_
+        G = X[:, unit.shape[1]:]
+        c = np.einsum("l,ilr->ir", W[j], D) / sd[j]
+        x = np.hstack([unit, c])
+        K = gp.kernel_(X) + gp.alpha * np.eye(len(X))
+        kt = gp.kernel_(X, x)
+        B[:, j] = sd[j] * (c - (np.linalg.solve(K, G).T @ kt).T)
+        cov = sd[j] ** 2 * (gp.kernel_(x) - kt.T @ np.linalg.solve(K, kt))
+        signal += (cov - B[:, j] @ B[:, j].T)[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
+    Q = np.einsum("jl,pjr->plr", W, B) + np.einsum("al,ilr->iar", np.eye(m) - W.T @ W, D)
+    expected = signal + np.einsum("plr,qar->plqa", Q, Q)
+    for p in range(4):
+        expected[p, :, p, :] += state["truncation_cov"]
+    expected *= scale[None, :, None, None] * scale[None, None, None, :]
+    joint = emulator.joint_covariance(points)
+    np.testing.assert_allclose(joint, expected, rtol=1e-6, atol=1e-10 * np.abs(expected).max())
+    prediction = emulator.predict(points)
+    for p in range(4):
+        np.testing.assert_allclose(joint[p, :, p, :], prediction.cov[p], rtol=1e-8,
+                                   atol=1e-12 * np.abs(prediction.cov).max())
+    # The shared noise correlates the points strongly here: most of each error is common to all.
+    corr = joint.reshape(4 * m, 4 * m) / np.sqrt(np.outer(np.diag(joint.reshape(4 * m, 4 * m)),
+                                                          np.diag(joint.reshape(4 * m, 4 * m))))
+    assert np.median([corr[l, m + l] for l in range(m)]) > 0.3
+
+
+def test_joint_covariance_without_shared_noise(example_dir):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        config = load_config(example_dir / "config.yaml")
+        dataset = load_dataset(config)
+        settings = config.emulator.settings
+        emulator = PCAGPEmulator(settings, seed=1).fit(dataset.training_data(),
+                                                       output_scale_for(settings, dataset.measurement_cov))
+    points = dataset.design[:5] * 0.9 + 0.1 * dataset.design[5:10]
+    joint = emulator.joint_covariance(points)
+    n, m = joint.shape[:2]
+    prediction = emulator.predict(points)
+    for p in range(n):
+        np.testing.assert_allclose(joint[p, :, p, :], prediction.cov[p], rtol=1e-8,
+                                   atol=1e-12 * np.abs(prediction.cov).max())
+    np.testing.assert_allclose(emulator.joint_covariance(points[[1, 3]])[0, :, 1, :], joint[1, :, 3, :],
+                               rtol=1e-8, atol=1e-12 * np.abs(joint).max())
+    assert np.linalg.eigvalsh(joint.reshape(n * m, n * m)).min() > -1e-10 * np.abs(joint).max()
+
+
+# --------------------------------------------------------------------------- the joint check
+
+
+def test_the_joint_check_is_calibrated_and_the_independent_one_is_not(val_dir):
+    """Residuals drawn from the emulator's own joint error model at factor a (plus the points' noise):
+    the joint excess z has mean 0 and sd 1, the factor estimates scatter around a, and the 95 % interval
+    covers it; treating the correlated points as independent gives an excess z with sd well above 1."""
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    joint, single = validation_point_terms(emulator, dataset.validation_points, dataset.scale_powers)
+    n = dataset.validation_points.n_point
+    C = np.asarray(dataset.measurement_cov)
+    C_joint = block_diag(*([C] * n))
+    m = C.shape[0]
+    rng = np.random.default_rng(7)
+    for a in (1.0, 2.5):
+        L = np.linalg.cholesky(a * joint.emulator_cov + joint.other_cov + 1e-12 * np.eye(n * m))
+        z_joint, z_single, factors, covered = [], [], [], []
+        for draw in range(150):
+            e = L @ rng.standard_normal(n * m)
+            terms = DirectionTerms(e, joint.emulator_cov, joint.other_cov, joint.jacobian)
+            d = direction_chi2(terms, C_joint, a)
+            z_joint.append((d["observed"] - d["expected"]) / np.sqrt(d["variance"]))
+            parts = [direction_chi2(DirectionTerms(e[i * m:(i + 1) * m], t.emulator_cov, t.other_cov, t.jacobian),
+                                    C, a) for i, t in enumerate(single)]
+            z_single.append((sum(p["observed"] for p in parts) - sum(p["expected"] for p in parts))
+                            / np.sqrt(sum(p["variance"] for p in parts)))
+            if draw < 40:
+                factors.append(solve_inflation([terms], C_joint))
+                interval = factor_interval(terms, C_joint)
+                covered.append(interval["lower"] <= a <= interval["upper"])
+        # Measured (a = 1 / 2.5): joint z mean -0.01 / -0.06, sd 1.03 / 0.99; as independent points sd
+        # 1.61 / 1.56 (the points' errors correlate 0.75 here); interval coverage 40 and 38 of 40. One
+        # draw's factor is noisy and skewed (median 0.64 / 2.08, 16-84 % 0.24-1.93 / 1.13-4.77), which is
+        # why the report leads with the interval.
+        assert abs(np.mean(z_joint)) < 0.3 and 0.75 < np.std(z_joint) < 1.3
+        assert np.std(z_single) > 1.3
+        assert 0.35 * a < np.median(factors) < 1.6 * a
+        assert np.mean(covered) >= 0.85
+
+
+def test_check_flags_a_factor_outside_its_interval(val_dir):
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    check = validation_point_check(emulator, dataset, 1.0)
+    interval = check["joint"]["factor_interval"]
+    assert check["n_points"] == N_POINTS and len(check["points"]) == N_POINTS
+    assert check["joint"]["factor"] is not None and interval["lower"] < check["joint"]["factor"] < interval["upper"]
+    assert (check["flags"] == []) == (interval["lower"] <= 1.0 <= interval["upper"])
+    huge = validation_point_check(emulator, dataset, 99.0)
+    assert len(huge["flags"]) == 1 and "wider than needed" in huge["flags"][0]
+
+
+# --------------------------------------------------------------------------- the study
+
+
+def test_mocks_take_the_validation_points_truths_and_noise(val_dir):
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    points = dataset.validation_points
+    target = (points.simulations[2], points.noise_cov[2])
+    problem, truth = mock_problem(dataset, emulator, 2, np.random.default_rng(0), target=target,
+                                  point=points.design[2])
+    np.testing.assert_allclose(truth[dataset.emulated_index], points.design[2])
+    np.testing.assert_allclose(problem.measurement_cov, dataset.measurement_cov + points.noise_cov[2])
+    with pytest.raises(ValueError, match="needs its target"):
+        mock_problem(dataset, emulator, 2, np.random.default_rng(0), point=points.design[2])
+    plan = plan_validation_points(dataset, 4, 11)
+    assert sorted(plan.loc[plan["mock"] >= 0, "mock"]) == [0, 1, 2, 3] and (plan["fold"] == -1).all()
+
+
+def test_shared_error_tests_are_calibrated_and_independent_mocks_are_not(val_dir):
+    """Simulated values drawn from the emulator's own joint error model at all validation points (factor a,
+    plus the points' noise) and a fresh measurement draw per mock: the linearized z of each mock
+    (linear_check, its own code) has the correlation shared_error_correlation predicts, so the bias z of
+    the shared-error test has sd 1 and its spread and joint p-values are uniform; the standard error of
+    independent mocks understates the scatter of the mean."""
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    points = dataset.validation_points
+    n, m, D, names = points.n_point, dataset.n_observable, dataset.n_parameter, dataset.parameter_names
+    seeds = _mock_seeds(11, n)
+    mean = emulator.predict(points.design).mean
+    rng = np.random.default_rng(3)
+    for a in (1.0, 3.0):
+        correlation = shared_error_correlation(dataset, emulator, a, True, [(i, seeds[i]) for i in range(n)])
+        np.testing.assert_allclose(correlation.reshape(n * D, n * D).diagonal(), 1.0)
+        cov = a * emulator.joint_covariance(points.design)
+        cov[np.arange(n), :, np.arange(n), :] += points.noise_cov
+        L = np.linalg.cholesky(cov.reshape(n * m, n * m) + 1e-12 * np.eye(n * m))
+        bias_z, independent_z, spread_p, joint_chi2, joint_p = [], [], [], [], []
+        for draw in range(200):
+            simulated = mean + (L @ rng.standard_normal(n * m)).reshape(n, m)
+            z = np.empty((n, D))
+            for i in range(n):
+                problem, truth = mock_problem(dataset, emulator, i, np.random.default_rng([draw, i]), True,
+                                              (simulated[i], points.noise_cov[i]), a, points.design[i])
+                row = linear_check(problem, dataset, truth, simulated[i], np.random.default_rng(0))
+                z[i] = [row[f"linear_z_{name}"] for name in names]
+            tests = shared_error_tests(z, correlation, None, names, 0.01)
+            bias_z.append([tests["parameters"][name]["bias"]["z"] for name in names])
+            spread_p.append([tests["parameters"][name]["spread"]["p_value"] for name in names])
+            independent_z.append(z.mean(axis=0) / (z.std(axis=0, ddof=1) / np.sqrt(n)))
+            joint_chi2.append(tests["joint"]["chi2"])
+            joint_p.append(tests["joint"]["p_value"])
+        bias_z, spread_p, independent_z = np.array(bias_z), np.array(spread_p), np.array(independent_z)
+        # Measured (a = 1 / 3): bias z mean within 0.02, sd 0.99, 1.05 / 0.98, 1.04 (theta_1, theta_2);
+        # independent-mocks z sd 2.13, 1.34 / 2.85, 1.47 (theta_1's errors correlate 0.19 / 0.34 between
+        # mocks on average: 3.6 / 2.5 effective mocks of 10); spread p < 0.1 in 7-10 % of draws; joint
+        # chi2 mean 2.03 / 2.01 on 2, p < 0.1 in 10 / 11 %.
+        assert np.all(np.abs(bias_z.mean(axis=0)) < 0.2)
+        assert np.all((0.85 < bias_z.std(axis=0)) & (bias_z.std(axis=0) < 1.15))
+        assert independent_z[:, 0].std() > 1.6
+        assert np.all((0.03 < np.mean(spread_p < 0.1, axis=0)) & (np.mean(spread_p < 0.1, axis=0) < 0.18))
+        assert 1.6 < np.mean(joint_chi2) < 2.4 and 0.03 < np.mean(np.array(joint_p) < 0.1) < 0.18
+
+
+def _shifted_mocks(z):
+    """Mock rows whose standardized errors are z (truth 0, sd 1), with uniform joint HPD levels."""
+    n = len(z)
+    return pd.DataFrame({"mock": range(n), "hpd_level": (np.arange(n) + 0.5) / n, "n_flags": np.zeros(n, dtype=int),
+                         "truth_a": np.zeros(n), "mean_a": z, "sd_a": np.ones(n), "quantile_a": stats.norm.cdf(-z)})
+
+
+def test_shared_error_verdicts_replace_the_uniformity_ones():
+    """Thirty mocks all shifted the same way: a uniformity test calls it overconfident, but if the mocks'
+    errors correlate 0.8 a common shift that size is expected; uncorrelated, it is a bias."""
+    n = 30
+    z = 1.5 + 0.45 * np.random.default_rng(5).standard_normal(n)
+    correlated = np.full((n, n), 0.8)
+    np.fill_diagonal(correlated, 1.0)
+    shared = calibration_summary(_shifted_mocks(z), ("a",), shared_correlation=correlated[:, None, :, None])
+    info = shared["quantities"]["a"]
+    assert info["uniformity_verdict"].startswith("overconfident")
+    assert info["verdict"] == "consistent with calibration" and shared["flags"] == []
+    assert info["bias_standard_error"] == pytest.approx(np.sqrt(correlated.mean()))
+    assert info["bias_standard_error_independent_mocks"] == pytest.approx(z.std(ddof=1) / np.sqrt(n))
+    assert shared["quantities"]["joint"]["verdict"] == "consistent with calibration"
+    assert "not used for the verdicts" in shared["uniformity_test"]
+    independent = calibration_summary(_shifted_mocks(z), ("a",), shared_correlation=np.eye(n)[:, None, :, None])
+    verdict = independent["quantities"]["a"]["verdict"]
+    assert "biased (posterior means above the truths)" in verdict and "overconfident" in verdict
+    assert independent["quantities"]["joint"]["verdict"].startswith("biased")
+    assert len(independent["flags"]) == 2 and all("shared-error test" in f for f in independent["flags"])
+
+
+def test_closure_at_validation_points_end_to_end(val_dir, tmp_path, capsys):
+    edit_yaml(val_dir / "config.yaml", lambda c: c["likelihood"].update(emulator_inflation="cross_validated"))
+    assert main(["closure", str(val_dir / "config.yaml")]) in (0, 3)
+    out = capsys.readouterr().out
+    assert "closure study completed: 4 mocks" in out and "validation points: chi2" in out
+    run = next((tmp_path / "results").glob("synthetic_crn_replicates-closure/*/"))
+    mocks = pd.read_csv(run / "closure" / "mocks.csv")
+    table = pd.read_csv(run / "closure" / "validation_points.csv")
+    check = json.loads((run / "closure" / "validation_check.json").read_text())
+    assert len(mocks) == 4 and len(table) == N_POINTS and set(mocks["design_id"]) <= set(table["design_id"])
+    points = _dataset(val_dir).validation_points
+    for _, row in mocks.iterrows():
+        i = points.ids.index(row["design_id"])
+        assert row["truth_theta_1"] == pytest.approx(points.design[i, 0])
+    # The factor is the one `bpk run` cross-validates on the design (same seeds).
+    config = load_config(val_dir / "config.yaml")
+    from bayesian_pocketknife.validation import cross_validated_inflation
+
+    dataset = _dataset(val_dir)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        expected = cross_validated_inflation(dataset.training_data(), config.emulator.settings,
+                                             config.validation.cross_validation_folds, config.validation.seed,
+                                             derive_seeds(config.run.seed)["cross_validation"],
+                                             dataset.measurement_cov, dataset.scale_powers)
+    inflation = json.loads((run / "closure" / "emulator_inflation.json").read_text())
+    assert inflation["emulators"][0]["estimate"] == pytest.approx(expected)
+    assert check["applied_factor"] == pytest.approx(max(1.0, expected))
+    assert (run / "closure" / "folds.csv").exists() is False
+    summary = (run / "summary.md").read_text()
+    assert "## Emulator check at the validation points" in summary and "mocks from validation points" in summary
+    assert summary.index("## Emulator check") < summary.index("## Calibration")
+    calibration = json.loads((run / "closure" / "calibration.json").read_text())
+    assert "share its error" in calibration["note"]
+    assert calibration["flags"][: len(check["flags"])] == check["flags"]
+    assert calibration["shared_error_test"]["significance"] == pytest.approx(0.01 / 5)
+    shared = calibration["quantities"]["theta_1"]["shared_error"]
+    assert 1.0 <= shared["bias"]["effective_mocks"] and shared["spread"]["degrees_of_freedom"] > 0
+    assert "uniformity_verdict" in calibration["quantities"]["joint"]
+    assert "effective mocks" in summary and "shared-error tests" in summary
+
+
+def test_bpk_validate_reads_the_validation_points(val_dir, capsys):
+    assert main(["validate", str(val_dir / "config.yaml")]) == 0
+    _shift_point_outside(val_dir)
+    assert main(["validate", str(val_dir / "config.yaml")]) == 2

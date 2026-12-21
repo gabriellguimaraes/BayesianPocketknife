@@ -221,6 +221,8 @@ class Dataset:
     simulation_replicates: SimulationReplicates | None = None
     #: Per-bank values for closure mocks (inputs.simulation_banks), if given.
     simulation_banks: SimulationReplicates | None = None
+    #: Points simulated apart from the design (inputs.validation_*), for closure at validation points.
+    validation_points: ValidationPoints | None = None
     simulation_corr_info: dict[str, Any] | None = None
     covariance_info: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
@@ -1127,6 +1129,49 @@ class SimulationReplicates:
     info: dict[str, Any]
 
 
+def _replicate_noise(path: Path, replicates: np.ndarray, attrs: dict[str, Any], values: np.ndarray,
+                     design_ids: Sequence[str], observable_ids: Sequence[str], banks_only: bool = False,
+                     values_file: str = "simulations.csv"):
+    """The kind, noise factor (n, m, R), standard errors (n, m), and each value's distance from its
+    replicate mean in standard errors, (n, m), with the mask of those beyond REPLICATE_VALUE_Z_MAX (which
+    warn), from replicates (n, m, R) and their file's root attributes (see
+    :func:`load_simulation_replicates`)."""
+    kind = attrs.get("kind")
+    if isinstance(kind, bytes):
+        kind = kind.decode("utf-8", errors="replace")
+    if kind is None or str(kind) not in REPLICATE_KINDS:
+        raise InputError(
+            f"{path}: the root attribute 'kind' must be one of {list(REPLICATE_KINDS)}; "
+            + ("it is missing" if kind is None else f"got {kind!r}")
+        )
+    kind = str(kind)
+    if banks_only and kind != "banks":
+        raise InputError(f"{path}: inputs.simulation_banks needs per-bank values (kind 'banks'); got {kind!r}")
+    unknown = sorted(key for key in attrs if key != "kind")
+    if unknown:
+        raise InputError(f"{path}: unsupported root attribute(s) {_preview(unknown)}: remove them; they are never ignored")
+    R = replicates.shape[2]
+    if R < 2:
+        raise InputError(f"{path}: dataset 'replicates' needs at least 2 replicates per value; got {R}")
+    mean = replicates.mean(axis=2)
+    deviations = replicates - mean[:, :, None]
+    factor = deviations / np.sqrt(R * (R - 1) if kind == "banks" else R - 1)
+    se = np.sqrt((factor**2).sum(axis=2))
+    values = np.asarray(values, dtype=float)
+    offset = np.abs(values - mean)
+    z = np.divide(offset, se, out=np.where(offset > 0, np.inf, 0.0), where=se > 0)
+    far = z > REPLICATE_VALUE_Z_MAX
+    if far.any():
+        i, l = np.unravel_index(int(np.argmax(np.where(np.isfinite(z), z, np.finfo(float).max))), z.shape)
+        _warn(
+            f"{path}: {int(far.sum())} of {z.size} simulated values lie more than {REPLICATE_VALUE_Z_MAX:g} "
+            f"standard errors from the mean of their replicates (largest: {design_ids[i]}/{observable_ids[l]}, "
+            f"value {values[i, l]:.6g}, replicate mean {mean[i, l]:.6g}, standard error {se[i, l]:.3g}); "
+            f"check that {values_file} and the replicates belong together"
+        )
+    return kind, factor, se, z, far
+
+
 def load_simulation_replicates(
     path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], values: np.ndarray,
     banks_only: bool = False,
@@ -1154,42 +1199,11 @@ def load_simulation_replicates(
     path = Path(path)
     replicates, shape, attrs = _read_h5_cube(path, NOISE_REPLICATE_DATASETS, observable_ids, design_ids,
                                              "simulation replicates")
-    kind = attrs.get("kind")
-    if isinstance(kind, bytes):
-        kind = kind.decode("utf-8", errors="replace")
-    if kind is None or str(kind) not in REPLICATE_KINDS:
-        raise InputError(
-            f"{path}: the root attribute 'kind' must be one of {list(REPLICATE_KINDS)}; "
-            + ("it is missing" if kind is None else f"got {kind!r}")
-        )
-    kind = str(kind)
-    if banks_only and kind != "banks":
-        raise InputError(f"{path}: inputs.simulation_banks needs per-bank values (kind 'banks'); got {kind!r}")
-    unknown = sorted(key for key in attrs if key != "kind")
-    if unknown:
-        raise InputError(f"{path}: unsupported root attribute(s) {_preview(unknown)}: remove them; they are never ignored")
-    n, m, R = replicates.shape
-    if R < 2:
-        raise InputError(f"{path}: dataset 'replicates' needs at least 2 replicates per value; got {R}")
-    mean = replicates.mean(axis=2)
-    deviations = replicates - mean[:, :, None]
-    factor = deviations / np.sqrt(R * (R - 1) if kind == "banks" else R - 1)
-    se = np.sqrt((factor**2).sum(axis=2))
+    kind, factor, se, z, far = _replicate_noise(path, replicates, attrs, values, design_ids, observable_ids,
+                                                banks_only=banks_only)
     if not np.any(se > 0):
         _warn(f"{path}: all replicates agree; the training data are effectively deterministic")
-
-    values = np.asarray(values, dtype=float)
-    offset = np.abs(values - mean)
-    z = np.divide(offset, se, out=np.where(offset > 0, np.inf, 0.0), where=se > 0)
-    far = z > REPLICATE_VALUE_Z_MAX
-    if far.any():
-        i, l = np.unravel_index(int(np.argmax(np.where(np.isfinite(z), z, np.finfo(float).max))), z.shape)
-        _warn(
-            f"{path}: {int(far.sum())} of {z.size} simulated values lie more than {REPLICATE_VALUE_Z_MAX:g} "
-            f"standard errors from the mean of their replicates (largest: {design_ids[i]}/{observable_ids[l]}, "
-            f"value {values[i, l]:.6g}, replicate mean {mean[i, l]:.6g}, standard error {se[i, l]:.3g}); "
-            "check that simulations.csv and the replicates belong together"
-        )
+    n, m, R = replicates.shape
     minimum = MIN_REPLICATES_PER_DESIGN_POINT * n
     if R < minimum and not banks_only:
         _warn(
@@ -1226,6 +1240,100 @@ def load_simulation_replicates(
         noise_factor=_readonly(factor),
         info=info,
     )
+
+
+@dataclass(frozen=True, eq=False)
+class ValidationPoints:
+    """Points simulated apart from the design, with random numbers of their own: mock truths for
+    ``closure.truths: validation_points`` (decision 42).  Canonical order: sorted by ``design_id``."""
+
+    ids: tuple[str, ...]
+    design: np.ndarray  # (n, d) emulated parameters, parameters.yaml order
+    simulations: np.ndarray  # (n, m) simulated values
+    noise_cov: np.ndarray  # (n, m, m) each value's simulation-noise covariance, from its replicates
+    info: dict[str, Any]
+
+    @property
+    def n_point(self) -> int:
+        return len(self.ids)
+
+
+def load_validation_points(design_path: Path, simulations_path: Path, replicates_path: Path,
+                           parameters: Sequence[Parameter], observable_ids: Sequence[str]) -> ValidationPoints:
+    """Read the validation points: ``validation_design`` (the columns of design.csv),
+    ``validation_simulations`` (long form ``design_id,observable_id,value``, every point x observable) and
+    ``validation_replicates`` (the replicates format, kind ``banks`` or ``bootstrap``), from which each
+    point's noise covariance F F^T is estimated as for the training values.
+
+    The points must lie inside the prior support, since they are mock truths.  Their noise is taken to
+    be independent of the design's and of each other's, so they must be simulated with random numbers
+    of their own; BPK cannot check this.
+    """
+    design_path, simulations_path = Path(design_path), Path(simulations_path)
+    emulated = [p for p in parameters if not p.is_scale]
+    names = [p.name for p in emulated]
+    table = _read_table(
+        design_path, "validation design", required=["design_id", *names],
+        extra_hint="the columns must be exactly 'design_id' plus the emulated parameters, as in design.csv",
+    )
+    ids = _id_column(table, "design_id", design_path)
+    _require_unique(ids, design_path, "design_id(s)")
+    points = np.column_stack([_float_column(table, name, design_path, ids) for name in names])
+    order = sorted(range(len(ids)), key=ids.__getitem__)
+    ids = [ids[i] for i in order]
+    points = points[order]
+    lower = np.array([p.lower for p in emulated])
+    upper = np.array([p.upper for p in emulated])
+    outside = [ids[i] for i in np.flatnonzero(np.any((points < lower) | (points > upper), axis=1))]
+    if outside:
+        raise InputError(f"{design_path}: validation point(s) {_preview(outside)} lie outside the prior support; "
+                         "they are mock truths, so every one must lie inside it")
+
+    table = _read_table(
+        simulations_path, "validation simulations", required=["design_id", "observable_id", "value"],
+        extra_hint="only 'design_id', 'observable_id' and 'value' are supported; the noise of each value comes "
+        "from inputs.validation_replicates",
+    )
+    d_ids = _id_column(table, "design_id", simulations_path)
+    o_ids = _id_column(table, "observable_id", simulations_path)
+    _check_known(d_ids, ids, simulations_path, "design_id")
+    _check_known(o_ids, observable_ids, simulations_path, "observable_id")
+    keys = list(zip(d_ids, o_ids))
+    _require_unique(keys, simulations_path, "(design_id, observable_id) pair(s)")
+    values = _float_column(table, "value", simulations_path, [f"{d}/{o}" for d, o in keys])
+    if len(keys) != len(ids) * len(observable_ids):
+        present = set(keys)
+        missing = [(d, o) for d in ids for o in observable_ids if (d, o) not in present]
+        raise InputError(f"{simulations_path}: every validation point x every observable is required; missing "
+                         f"{_preview(missing)}")
+    d_index = {d: i for i, d in enumerate(ids)}
+    o_index = {o: j for j, o in enumerate(observable_ids)}
+    simulations = np.empty((len(ids), len(observable_ids)))
+    simulations[[d_index[d] for d in d_ids], [o_index[o] for o in o_ids]] = values
+
+    replicates_path = Path(replicates_path)
+    replicates, shape, attrs = _read_h5_cube(replicates_path, NOISE_REPLICATE_DATASETS, observable_ids, ids,
+                                             "validation replicates")
+    kind, factor, se, z, far = _replicate_noise(replicates_path, replicates, attrs, simulations, ids,
+                                                observable_ids, values_file="the validation simulations")
+    R, m = replicates.shape[2], len(observable_ids)
+    if R - 1 < m:
+        _warn(f"{replicates_path}: {R} replicates per validation point estimate each point's {m} x {m} noise "
+              f"covariance from {R - 1} deviations, fewer than the {m} observables; use more")
+    noise_cov = np.einsum("ilr,ikr->ilk", factor, factor)
+    info = {
+        "n_points": len(ids),
+        "kind": kind,
+        "n_replicates": int(R),
+        "file_shape": list(shape),
+        "simulation_se_median": float(np.median(se)),
+        "value_vs_replicate_mean": {"max_abs_z": float(np.max(z)), "n_beyond": int(far.sum()),
+                                    "threshold": REPLICATE_VALUE_Z_MAX},
+        "note": "each point's noise covariance F F^T with F = (replicate - mean) / sqrt(R (R - 1)) (banks) or "
+        "/ sqrt(R - 1) (bootstrap); taken as independent of the design's noise and of the other points'",
+    }
+    return ValidationPoints(ids=tuple(ids), design=_readonly(points), simulations=_readonly(simulations),
+                            noise_cov=_readonly(noise_cov), info=info)
 
 
 def load_truth(path: Path, parameters: Sequence[Parameter]) -> dict[str, float]:
@@ -1295,6 +1403,10 @@ def load_dataset(config: Config) -> Dataset:
         info = {"note": "diagonal covariance built from measurement standard errors"}
     info = {"mode": mode, **info}
     truth = load_truth(paths["truth"], parameters) if "truth" in paths else None
+    validation_points = None
+    if "validation_design" in paths:
+        validation_points = load_validation_points(paths["validation_design"], paths["validation_simulations"],
+                                                   paths["validation_replicates"], parameters, observable_ids)
     return Dataset(
         parameters=parameters,
         design_ids=design_ids,
@@ -1310,6 +1422,7 @@ def load_dataset(config: Config) -> Dataset:
         simulation_noise_factor=simulation_noise_factor,
         simulation_replicates=replicates,
         simulation_banks=banks,
+        validation_points=validation_points,
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,
         sources=paths,

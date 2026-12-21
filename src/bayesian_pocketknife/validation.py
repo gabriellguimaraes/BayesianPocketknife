@@ -19,11 +19,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy import optimize, stats
-from scipy.linalg import solve_triangular
+from scipy.linalg import block_diag, solve_triangular
 from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
-from .data import Dataset, TrainingData
+from .data import Dataset, TrainingData, ValidationPoints
 from .emulator import (
     PCAGPEmulator,
     Prediction,
@@ -45,6 +45,8 @@ THRESHOLDS = {
     "cv_likelihood_chi2_excess_max": 0.10,
     "cv_likelihood_chi2_excess_z_min": 3.0,
     "cv_inflation_factor_max": 1.2,
+    # Two-sided normal quantile of the factor interval at validation points (95 %).
+    "validation_factor_interval_z": 1.96,
 }
 
 #: Range searched for the emulator-covariance inflation factor; an estimate at an end means "at most"
@@ -328,10 +330,11 @@ def direction_chi2(terms: DirectionTerms, measurement_cov: np.ndarray, factor: f
     L = np.linalg.cholesky(measurement_cov + model)
     U, s, _ = np.linalg.svd(solve_triangular(L, terms.jacobian, lower=True), full_matrices=False)
     Q = U[:, s > DIRECTION_RANK_TOL * s.max()] if s.size and s.max() > 0 else U[:, :0]
-    r = Q.T @ solve_triangular(L, terms.residual, lower=True)
+    G = solve_triangular(L.T, Q, lower=False)  # L^-T Q: projections cost O(N^2 rank), not O(N^3)
+    r = G.T @ terms.residual
 
     def projected(cov) -> np.ndarray:
-        return Q.T @ solve_triangular(L, solve_triangular(L, cov, lower=True).T, lower=True) @ Q
+        return G.T @ cov @ G
 
     M = projected(model)
     return {"observed": float(r @ r), "expected": float(np.trace(M)), "variance": float(2.0 * np.sum(M * M)),
@@ -620,6 +623,127 @@ def cross_validated_inflation(training: TrainingData, settings: PCAGPSettings, f
     _, terms, _, _, _ = _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov,
                                             True, dict(scale_powers or {}))
     return solve_inflation(terms, measurement_cov)
+
+
+def validation_point_terms(emulator: PCAGPEmulator, points: ValidationPoints,
+                           scale_powers: Mapping[str, np.ndarray]) -> tuple[DirectionTerms, list[DirectionTerms]]:
+    """The parameter-direction terms at validation points (decision 42): jointly, with the emulator's
+    covariance between the points (:meth:`PCAGPEmulator.joint_covariance`) and the Jacobians block
+    diagonal, and per point.  Residual: simulated values - latent prediction; the points' own noise is
+    not inflated.  Scale parameters at 1, as in the cross-validation."""
+    X = points.design
+    n, m = points.n_point, len(emulator.observable_ids)
+    u, _ = emulator.predict_components(X)
+    mean = emulator.outputs_from_components(u)
+    S = emulator.joint_covariance(X).reshape(n * m, n * m)
+    J = _prediction_jacobian(emulator, X, None, mean, scale_powers)
+    residual = np.asarray(points.simulations) - mean
+    noise = np.asarray(points.noise_cov)
+    joint = DirectionTerms(residual.ravel(), S, block_diag(*noise), block_diag(*J))
+    single = [DirectionTerms(residual[i], S[i * m:(i + 1) * m, i * m:(i + 1) * m], noise[i], J[i]) for i in range(n)]
+    return joint, single
+
+
+def _excess_z(part: Mapping[str, float]) -> float | None:
+    return float((part["observed"] - part["expected"]) / np.sqrt(part["variance"])) if part["variance"] > 0 else None
+
+
+def factor_interval(terms: DirectionTerms, measurement_cov: np.ndarray,
+                    z: float = THRESHOLDS["validation_factor_interval_z"]) -> dict[str, Any]:
+    """The factors a whose chi2 excess, (observed(a) - expected(a)) / sd(a), lies within +-z (Gaussian
+    approximation), searched in INFLATION_BRACKET: a test-inversion interval.  An end at the bracket's
+    edge means "at most" or "at least" that value."""
+    C = np.asarray(measurement_cov)
+
+    def excess(log_factor: float) -> float:
+        return _excess_z(direction_chi2(terms, C, float(np.exp(log_factor)))) or 0.0
+
+    lo, hi = np.log(INFLATION_BRACKET)
+    at_lo, at_hi = excess(lo), excess(hi)  # the excess falls as the factor grows
+
+    def end(target: float) -> tuple[float, bool]:
+        """The factor where the excess crosses ``target``, or the bracket's edge on the side it stays."""
+        if at_lo <= target:
+            return INFLATION_BRACKET[0], True
+        if at_hi >= target:
+            return INFLATION_BRACKET[1], True
+        return float(np.exp(optimize.brentq(lambda x: excess(x) - target, lo, hi, xtol=1e-3))), False
+
+    lower, lower_edge = end(z)
+    upper, upper_edge = end(-z)
+    return {"lower": lower, "upper": upper, "lower_at_bracket_edge": lower_edge,
+            "upper_at_bracket_edge": upper_edge, "z": z}
+
+
+def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_factor: float) -> dict[str, Any]:
+    """The emulator at the validation points, jointly (decision 42): the parameter-direction chi2 at
+    factor 1 and at the factor the likelihood applies, the factor the points need with its interval,
+    the same treating the points as independent (which overstates the evidence when their errors are
+    correlated, as with noise shared between design points), and per point."""
+    points = dataset.validation_points
+    C = np.asarray(dataset.measurement_cov)
+    n = points.n_point
+    joint, single = validation_point_terms(emulator, points, dataset.scale_powers)
+    C_joint = block_diag(*([C] * n))
+    at_one = direction_chi2(joint, C_joint, 1.0)
+    at_applied = direction_chi2(joint, C_joint, applied_factor)
+    has_emulator = at_one["expected_emulator"] > 0
+    factor = solve_inflation([joint], C_joint) if has_emulator else None
+    interval = factor_interval(joint, C_joint) if has_emulator else None
+    independent = [direction_chi2(t, C, 1.0) for t in single]
+    total = {key: sum(p[key] for p in independent) for key in ("observed", "expected", "variance")}
+
+    lower, upper = dataset.design_prior_lower, dataset.design_prior_upper
+    unit_design = (np.asarray(dataset.design) - lower) / (upper - lower)
+    tree = cKDTree(unit_design)
+    nearest, _ = tree.query((np.asarray(points.design) - lower) / (upper - lower))
+    spacing = tree.query(unit_design, k=2)[0][:, 1]
+    rows = [{"design_id": point_id, "chi2_observed": p["observed"], "chi2_expected": p["expected"],
+             "chi2_ratio": p["observed"] / p["expected"] if p["expected"] > 0 else None,
+             "excess_z": _excess_z(p), "directions": p["rank"], "nearest_design_distance": float(d)}
+            for point_id, p, d in zip(points.ids, independent, nearest)]
+    flags = []
+    if interval is not None and not interval["lower"] <= applied_factor <= interval["upper"]:
+        below = applied_factor < interval["lower"]
+        flags.append(
+            f"validation points: the emulator's errors along the parameter directions need a factor of {factor:.2f} "
+            f"(95 % interval {interval['lower']:.2f}-{interval['upper']:.2f}) on its covariance, but the likelihood "
+            f"applies {applied_factor:.3g}: posteriors are likely "
+            + ("overconfident (see likelihood.emulator_inflation)" if below else "wider than needed")
+        )
+    return {
+        "n_points": n,
+        "observables": len(dataset.observable_ids),
+        "directions": at_one["rank"],
+        "applied_factor": applied_factor,
+        "joint": {
+            "chi2_observed": at_one["observed"], "chi2_expected": at_one["expected"],
+            "chi2_sd": float(np.sqrt(at_one["variance"])), "excess_z": _excess_z(at_one),
+            "at_applied_factor": {"chi2_observed": at_applied["observed"], "chi2_expected": at_applied["expected"],
+                                  "excess_z": _excess_z(at_applied)},
+            "factor": factor,
+            "factor_interval": interval,
+        },
+        "as_independent_points": {
+            "chi2_observed": total["observed"], "chi2_expected": total["expected"],
+            "excess_z": float((total["observed"] - total["expected"]) / np.sqrt(total["variance"]))
+            if total["variance"] > 0 else None,
+            "factor": solve_inflation(single, C),
+        },
+        "design_spacing_median": float(np.median(spacing)),
+        "nearest_design_distance_median": float(np.median(nearest)),
+        "points": rows,
+        "flags": flags,
+        "note": "chi2 of the residuals (simulated values - latent emulator prediction) projected on the directions "
+        "the parameters move the prediction in, whitened by C_meas + a S + N (scale parameters at 1). Jointly: S "
+        "is the emulator's covariance over all points, including between them (GP posterior covariance, and with "
+        "noise shared between design points the shared noise coefficients); N the points' own noise, from their "
+        "replicates, independent between points. The factor solves observed = expected; its interval holds the "
+        "factors whose excess z lies within +-1.96 (Gaussian approximation). As independent points: the same "
+        "without the covariance between points, which overstates the evidence when the errors are correlated. "
+        "Distances: in the prior box scaled to the unit cube; the design's spacing is the median distance of a "
+        "design point to its nearest neighbour",
+    }
 
 
 def _chi2_band(total: float, dof: int) -> dict[str, Any]:

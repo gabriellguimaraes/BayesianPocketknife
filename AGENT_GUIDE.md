@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.6.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.7.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -24,7 +24,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.6.0
+bpk --version                       # bpk 0.7.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -92,6 +92,9 @@ parameters:
 | `measurements.csv` | `observable_id,value,standard_error` with `likelihood.measurement_covariance: diagonal_from_standard_errors`; `observable_id,value` with `full` (a `standard_error` column is then rejected). Every observable required |
 | `measurement_covariance.csv` | `full` only. `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal; symmetric, positive definite |
 | `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
+| `validation_design.csv` | `closure.truths: validation_points` only: the columns of `design.csv`, for points simulated apart from the design with random numbers of their own. Every point must lie inside the prior |
+| `validation_simulations.csv` | Same: long form `design_id,observable_id,value` (no `standard_error`), every point × observable |
+| `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates |
 
 **Producing inputs.** `hic_observables.write_bpk_inputs(result, directory, noise=...)` writes
 `simulations.csv`, `observables.csv` (with `group`) and the correlation file; its `noise`
@@ -136,6 +139,9 @@ inputs:                        # relative to this file
   # simulation_replicates: ...              # CRN noise only, instead of simulation_correlation (recipe 5.5)
   # simulation_banks: ...                   # CRN noise only, optional: per-bank values for closure
   # truth: truth.yaml                       # only for synthetic data
+  # validation_design: ...                  # with closure.truths: validation_points (recipe 5.6), and
+  # validation_simulations: ...             #   only then: points simulated apart from the design
+  # validation_replicates: ...
 emulator:
   backend: sklearn             # only value
   method: pca_gp               # only value
@@ -179,7 +185,7 @@ closure:                       # read only by `bpk closure`
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
 | `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without |
-| `closure` | `mocks` (min(100, design points inside the prior)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
+| `closure` | `truths` (`design_points`; `validation_points` uses the `validation_*` inputs, recipe 5.6), `mocks` (min(100, design points inside the prior, or validation points)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
 | `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
 
 ## 5. Recipes
@@ -348,6 +354,39 @@ if banks.exists():
     print(info["caveats"])   # mock noise > 3x measurement, < 5 groups, or too few banks per mock's emulator
 ```
 
+**With validation points** (`closure.truths: validation_points` and the three `validation_*`
+inputs). Points simulated apart from the design, with random numbers of their own: the only check
+of the emulator `bpk run` uses (fitted on all design points with the run's seeds and factor) away
+from its training points. Simulate tens of them (an independent space-filling design over the
+prior box). Each becomes a mock, and the emulator is checked at all of them jointly:
+
+```python
+import pandas as pd
+
+check = json.loads((study / "closure/validation_check.json").read_text())
+joint = check["joint"]
+print(joint["chi2_observed"], joint["chi2_expected"], joint["excess_z"])     # without inflation
+print(joint["factor"], joint["factor_interval"]["lower"], joint["factor_interval"]["upper"])
+print(check["applied_factor"], joint["at_applied_factor"]["excess_z"], check["flags"])
+points = pd.read_csv(study / "closure/validation_points.csv")  # per point: chi2_ratio, nearest_design_distance
+```
+
+The factor is the one the emulator covariance needs along the parameter directions at these
+points; compare it with the cross-validated one (`closure/emulator_inflation.json`). An applied
+factor outside the 95 % interval is a calibration flag. One draw of the factor is noisy and
+skewed: read the interval.
+
+The mocks' verdicts come from shared-error tests, not from coverage or uniformity:
+
+```python
+cal = json.loads((study / "closure/calibration.json").read_text())
+for name, q in cal["quantities"].items():
+    shared = q["shared_error"]       # joint: chi2, dof, p_value of the mean z vector
+    if name != "joint":
+        print(name, q["verdict"], shared["bias"]["z"], shared["bias"]["effective_mocks"],
+              shared["spread"]["mean"], q["uniformity_verdict"])
+```
+
 ### 5.7 Resume, extend or repeat a run
 
 ```bash
@@ -409,7 +448,8 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
 | `inference/chain.h5`, `emulator/` | emcee chain (HDF5). Fitted emulator (`model.joblib` is a pickle: load only your own) |
 
 `bpk closure` writes `<run.name>-closure/<timestamp>/`: `closure/calibration.json`,
-`closure/mocks.csv`, `closure/folds.csv`, `figures/closure_*.png`, `summary.md`; with CRN
+`closure/mocks.csv`, `closure/folds.csv` (with validation points instead `closure/validation_points.csv`
+and `closure/validation_check.json`), `figures/closure_*.png`, `summary.md`; with CRN
 banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 `closure/emulator_inflation.json` (each mock emulator's factor), and with CRN noise and emulator uncertainty off
 `closure/ignored_shared_noise_error.json`.
@@ -451,11 +491,21 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 - **PCA truncation with shared noise.** With CRN the in-sample truncation covariance can be
   about 2× too small, and the held-out checks cannot detect it. Keep
   `truncation_sd_over_measurement_sd` (`validation/metrics_by_observable.csv`) small.
-- **Closure truths are design points.** Mocks come only from design points inside the prior,
-  so the design caps their number (`60 mocks requested but only 50 design points lie inside
-  the prior support`). Each uses an emulator fitted without its fold. With CRN its noise is
-  shared with the training noise unless per-bank values are given (then banks are held out).
-  Closure ignores the measured values but needs the measurement errors.
+- **Closure truths are design points** by default. Mocks come only from design points inside
+  the prior, so the design caps their number (`60 mocks requested but only 50 design points lie
+  inside the prior support`). Each uses an emulator fitted without its fold. With CRN its noise
+  is shared with the training noise unless per-bank values are given (then banks are held out).
+  Only validation points (`closure.truths: validation_points`) test the emulator the analysis
+  uses, away from the design. Closure ignores the measured values but needs the measurement
+  errors.
+- **Validation points share the emulator's error.** Their mocks use one emulator, so their
+  coverages are correlated; with CRN the errors at different points correlate strongly (0.4–0.75
+  in the tests and on a heavy-ion campaign). Judge the emulator by the joint check
+  (`validation_check.json` `joint`), not by the `as_independent_points` numbers, and the mocks
+  by their verdicts, which come from the shared-error tests. The coverages, binomial bands and
+  uniformity p-values assume independent mocks and carry no verdict (`uniformity_verdict` keeps
+  the one they would give). Thirty mocks can be worth fewer than ten independent ones
+  (`shared_error.bias.effective_mocks`).
 - **Scale parameters are not emulator inputs.** They are absent from `design.csv` (a column is
   rejected) and `emulator.predict`, but present in `truth.yaml`, the samples and n_parameter:
   with DE `nwalkers` ≥ 2 (n_parameter + 1), also in `closure.inference` overrides.

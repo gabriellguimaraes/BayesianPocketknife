@@ -78,7 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     resume.add_argument("--progress", action="store_true", help="show the emcee progress bar (needs tqdm)")
     closure = commands.add_parser(
         "closure",
-        help="closure study: analyse held-out design points as mock data and check calibration",
+        help="closure study: analyse held-out design points (or validation points) as mock data and check "
+             "calibration",
         description="Exit status: 0 completed, 2 invalid configuration or inputs, "
         "3 calibration flags raised (with closure.on_diagnostic_flags: fail).",
     )
@@ -116,6 +117,11 @@ def main(argv: list[str] | None = None) -> int:
             record = run_closure(args.config, output_root=args.output_root, mocks=args.mocks, jobs=args.jobs)
             calibration = record.calibration
             print(f"closure study completed: {record.n_mocks} mocks")
+            if record.point_check is not None:
+                joint = record.point_check["joint"]
+                factor = "none" if joint["factor"] is None else f"{joint['factor']:.2f}"
+                print(f"  validation points: chi2 {joint['chi2_observed']:.1f} vs {joint['chi2_expected']:.1f} "
+                      f"expected; factor needed {factor}, applied {record.point_check['applied_factor']:.3g}")
             for name, info in calibration["quantities"].items():
                 print(f"  {name}: 68% coverage {info['coverage']['0.68']:.2f}, 95% coverage "
                       f"{info['coverage']['0.95']:.2f}; {info['verdict']}")
