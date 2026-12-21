@@ -58,6 +58,7 @@ from .emulator import (
 from .errors import CalibrationCheckError, ConfigError, PocketknifeWarning
 from .inference import OptimizedStart, minimum_walkers, run_emcee, truth_credible_level
 from .likelihood import Problem
+from .multifidelity import make_emulator
 from .priors import Prior
 from .runner import (
     RunRecord,
@@ -257,6 +258,8 @@ def resolve_held_out_banks(config: Config, dataset: Dataset) -> int:
 
 def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tuple[int, EmceeSettings]:
     """Check that the study is feasible; returns the number of mocks and the mock sampler settings."""
+    if config.emulator.settings.multifidelity is not None:
+        raise ConfigError("closure studies with multifidelity emulation are not available yet (decision 43, phase 3)")
     settings = config.closure_inference_settings()
     if config.closure.truths == "validation_points":
         return _validation_preflight(config, dataset, mocks, settings)
@@ -420,7 +423,7 @@ def _fit_emulator(settings, seed: int, training: TrainingData, output_scale, inf
     """
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        emulator = PCAGPEmulator(settings, seed=seed).fit(training, output_scale)
+        emulator = make_emulator(settings, seed=seed).fit(training, output_scale)
         factor = None if inflation is None else cross_validated_inflation(training, settings, **inflation)
     return emulator, factor, [(str(w.message), w.category) for w in caught]
 

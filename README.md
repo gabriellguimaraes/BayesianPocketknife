@@ -23,6 +23,10 @@ Features:
 - **Noisy training data.** Simulators that average over finitely many events can supply
   standard errors, optionally with a correlation between observables, or also between design
   points (common random numbers). The emulator then predicts the noise-free mean.
+- **Multifidelity emulation.** Runs of a cheaper, possibly biased model, at their own design
+  points, can help emulate the expensive one. The model is autoregressive co-kriging per PCA
+  component, and its cross-validation checks the gain against the expensive runs alone.
+  Emukit's linear and nonlinear models are available as an option.
 - **Validation.** A reproducible holdout split, with calibration metrics for the predictive
   uncertainty, plus a cross-validated check that warns when the emulator error is larger
   than the likelihood assumes.
@@ -60,7 +64,10 @@ python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 ```
 
-This installs the `bpk` command and the `bayesian_pocketknife` Python package.
+This installs the `bpk` command and the `bayesian_pocketknife` Python package. For
+[multifidelity emulation](#multifidelity-emulation) with Emukit's models, add the `emukit`
+extra: `pip install -e '.[dev,emukit]'`. It installs Emukit and GPy; BPK's own
+multifidelity emulator needs neither.
 
 ## Quickstart
 
@@ -102,6 +109,8 @@ less CPU.
 - [`examples/synthetic_crn`](examples/synthetic_crn/README.md): the same toy simulator with
   noisy training data simulated with common random numbers, so the noise is correlated between
   design points.
+- [`examples/synthetic_multifidelity`](examples/synthetic_multifidelity/README.md): the same toy
+  simulator as the target model, run at 12 points, helped by a biased source model run at 60.
 - [`examples/trento_pbpb`](examples/trento_pbpb/README.md): TRENTo Pb–Pb initial conditions
   with seven parameters (proton and neutron Woods–Saxon radii and diffusenesses,
   reduced-thickness p, nucleon width w, fluctuation k) and 35 centrality-binned
@@ -128,6 +137,8 @@ All paths are resolved relative to the configuration file.
 | `validation_design.csv` | With `closure.truths: validation_points` only ([Closure at validation points](#closure-at-validation-points)): the columns of `design.csv`, for points simulated apart from the design; all inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value`, every point × observable; no `standard_error` |
 | `validation_replicates.h5` | Same: replicates of every value, in the format of `simulation_replicates.h5` (`kind: banks` or `bootstrap`), from which each point's noise covariance is estimated |
+| `source_design.csv` | With `emulator.settings.multifidelity` only ([Multifidelity emulation](#multifidelity-emulation)): the source model's runs, in the format of `design.csv`; their own points, which may include the design's |
+| `source_simulations.csv` | Same: the source runs' values, in the format of `simulations.csv` (`standard_error` with `independent_standard_errors`). An observable may be constant over the source runs, with a warning |
 
 Tables are joined by identifier, so their row order does not matter. Parameters follow the
 order of `parameters.yaml` and observables the order of `observables.csv`.
@@ -194,6 +205,8 @@ inputs:                       # parameters, design, observables, simulations, me
   validation_design: null        # with closure.truths: validation_points, and only then:
   validation_simulations: null   #   points simulated apart from the design (CSV, CSV, HDF5)
   validation_replicates: null
+  source_design: null            # with emulator.settings.multifidelity, and only then:
+  source_simulations: null       #   the source model's runs (CSV, CSV)
 emulator:
   backend: sklearn            # only
   method: pca_gp              # only
@@ -207,12 +220,17 @@ emulator:
                                      #     design_correlated_standard_errors
     truncation_error: training_residual   # only
     jitter: 1.0e-8                   # numerical regularization, not noise
+    multifidelity: null              # or a block (see "Multifidelity emulation"):
+    #   model: linear                #   or: nonlinear (implementation emukit only)
+    #   implementation: builtin      #   or: emukit (extra 'emukit'; deterministic runs only)
+    #   samples: 100                 #   Monte Carlo samples per prediction, nonlinear only
 validation:
   method: holdout             # only
   fraction: 0.2               # required
   seed: 24680                 # required
   refit_on_all_data: true     # inference uses the emulator refit on all design points
   cross_validation_folds: 5   # emulator-error check in the likelihood's metric; null to skip
+  source_counterparts: drop   # multifidelity only: or keep (see "Multifidelity emulation")
 likelihood:
   family: gaussian            # only
   measurement_covariance: diagonal_from_standard_errors   # or: full
@@ -722,6 +740,96 @@ the errors, projected on those directions, match their expected χ²:
   one common factor for the GP and truncation terms (and, with shared noise, the noise-model
   terms).
 
+## Multifidelity emulation
+
+Sometimes the model of interest, the *target*, is expensive, and a cheaper model approximates it
+(a coarser grid, fewer events, simpler physics). Runs of the cheaper *source* model can then help
+emulate the target. The analysis stays at the target model:
+- `design.csv` and `simulations.csv` hold the target runs;
+- the measurement is compared with the target model;
+- the source runs only train the emulator.
+
+```yaml
+inputs:
+  source_design: source_design.csv          # the source runs' parameters, in the format of design.csv
+  source_simulations: source_simulations.csv
+emulator:
+  settings:
+    multifidelity:
+      model: linear          # or: nonlinear (implementation: emukit)
+      implementation: builtin
+```
+
+**The model.** Each retained PCA component follows the autoregressive model of Kennedy and
+O'Hagan (2000):
+
+    target(θ) = ρ source(θ) + δ(θ)
+
+The source and the discrepancy δ are independent GPs, each a constant (its level's mean) plus an
+ARD Matérn-5/2. The coefficient ρ > 0 is fitted with their hyperparameters. The whole model is one
+GP over all runs, whose kernel on (θ, fidelity) is:
+- between source runs: k_S;
+- between a source run and a target run: ρ k_S;
+- between target runs: ρ² k_S + k_δ.
+
+Consequences:
+- **Bias.** The source may be biased by an offset, a scale or a discrepancy that varies smoothly
+  with θ.
+- **Designs.** They need not be nested: the source design may include the target points or not.
+- **Noise.** With `independent_standard_errors`, each run's standard errors (at both fidelities)
+  are fixed GP observation noise, as for a single fidelity.
+
+**PCA basis.** Both fidelities share one basis:
+- each fidelity is centred on its own mean;
+- both are scaled by a common scale: the square root of the mean of the two fidelities'
+  variances, or the measurement standard errors (`measurement_sd`);
+- the basis is the leading eigenvectors of the average of the two fidelities' covariances, so
+  each fidelity weighs equally, however many runs it has.
+
+Predictions use the target runs' mean. The truncation covariance comes from the target runs'
+residuals outside the basis. `pca_components` is checked against the number of target runs.
+
+**Validation.** The holdout and the cross-validation hold out target points:
+- **Counterparts.** By default (`validation.source_counterparts: drop`), the source run at a
+  held-out point's parameters is held out too. The point is then predicted as a new parameter
+  point, which is the task inference faces. `keep` keeps that source run.
+- **Comparison.** The cross-validation also fits the same folds with the target runs alone. For
+  each point it takes the squared error over the training variance, and tests the mean log ratio
+  of the two against its standard error (|z| ≥ 2).
+- **Warnings.** A source that makes the emulator worse is reported as negative transfer, with a
+  warning. A fitted ρ at its lower bound (0.01) means the source does not inform that component;
+  the fit warns about that too.
+
+**Emukit.** `implementation: emukit` uses [Emukit](https://github.com/EmuKit/emukit)'s models,
+which need the `emukit` extra, on the same PCA basis:
+- **`linear`** is Emukit's `GPyLinearMultiFidelityModel`, the same autoregressive model, so it
+  cross-checks the builtin one. At fixed hyperparameters, the two agree to 1e-5 in the tests.
+  Fitted with BPK's hyperparameter bounds, which BPK applies to Emukit too, their ρ agree to 0.4%
+  on the toy.
+- **`nonlinear`** models target(θ) = g(θ, source(θ)) (NARGP; Perdikaris et al. 2017). It suits a
+  source related to the target nonlinearly. Its prediction is a Monte Carlo over the source's
+  prediction (`samples` per point). It gives no joint covariance between points and no joint
+  draws, so `sensitivity.emulator_draws` must be 0.
+- **Noise.** Both take deterministic runs only: Emukit's noise is one level per fidelity.
+
+**On the toy** ([`examples/synthetic_multifidelity`](examples/synthetic_multifidelity/README.md)):
+12 target runs and 60 runs of a biased source.
+- **Accuracy.** In cross-validation, every target point is predicted better with the source
+  runs. The typical error ratio is 0.33, z = −4.3.
+- **Calibration.** The likelihood χ²/m is 1.17, against 2.34 for the target runs alone.
+- **Size.** Over random designs, the relative RMSE falls from 0.26 to 0.054 with 8 target runs,
+  and from 0.10 to 0.044 with 12. With 24 target runs the two are about equal.
+
+**Current limits** (decision 43, phase 1):
+- **Fidelities.** Two.
+- **Training noise.** `deterministic` or `independent_standard_errors` for `builtin`, and
+  `deterministic` for `emukit`. Noise correlated between observables or design points, and random
+  numbers shared between the fidelities, come later.
+- **Unavailable.** `bpk closure` and `likelihood.emulator_inflation: cross_validated`. The
+  cross-validation still reports the inflation factor.
+- **Few target runs.** Hyperparameters are plug-in estimates, as for one fidelity, so with very
+  few target runs the predictions are often overconfident. The cross-validation check says so.
+
 ## Sensitivity analysis
 
 Three questions, answered at the end of every `bpk run` (`sensitivity.enabled`) and by
@@ -1037,6 +1145,12 @@ With D = diag(s):
     −Ā; the held-out checks and closure mocks use this.
   - The subtracted noise contribution is P [Σᵢ (Aᵢ − Ā)(Aᵢ − Ā)ᵀ / (n_train − 1)] P, which
     equals P N̄ P for noise independent between design points.
+- **Multifidelity.** With source runs, each score j is the target fidelity's prediction of one
+  joint GP over the source and target runs, with kernel ρⱼ^(l+l′) k_S,j + l l′ k_δ,j between runs of
+  fidelities l, l′ ∈ {0 (source), 1 (target)}. The formulas above hold with that u_j and v_j:
+  - W is the common basis (see [Multifidelity emulation](#multifidelity-emulation));
+  - m is the target runs' mean, and s their common scale;
+  - S_trunc comes from the target runs' residuals.
 - **What the covariance describes.** C_emulator is the uncertainty about the simulator
   output at θ. It excludes measurement noise.
 
@@ -1109,10 +1223,10 @@ data = bpk.load_dataset(config)
 validation = bpk.validate_holdout(data.training_data(), config.emulator.settings, fraction=0.2,
                                   split_seed=1, fit_seed=2, measurement_cov=data.measurement_cov)
 settings = config.emulator.settings
-emulator = bpk.PCAGPEmulator(settings, seed=3).fit(
+emulator = bpk.make_emulator(settings, seed=3).fit(  # PCAGPEmulator, or multifidelity
     data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))  # None unless measurement_sd
 prediction = emulator.predict([[0.3, 1.0]])        # .mean (1, m), .cov (1, m, m), .semantics
-emulator.save("my_emulator")                        # bpk.PCAGPEmulator.load("my_emulator")
+emulator.save("my_emulator")                        # bpk.load_emulator("my_emulator")
 
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
                       data.measurement, data.measurement_cov)
@@ -1130,6 +1244,12 @@ as always, and `emulator.predict(points, noise_factor=F)` (F of shape (n_point, 
 units) predicts simulated values whose noise has factor F, such as held-out design points
 (`data.simulation_noise_factor[rows]`), given the noisy training values.
 
+`bpk.make_emulator(settings, seed)` builds the emulator the settings describe: `PCAGPEmulator`,
+or with `settings.multifidelity` a `MultiFidelityEmulator` (Emukit: `EmukitMultiFidelityEmulator`).
+Their training data carry the source runs as `TrainingData.source`, which `data.training_data()`
+fills from `inputs.source_*`; `PCAGPEmulator` refuses training data that carry them rather than
+ignore them. `bpk.load_emulator(directory)` loads a saved emulator of any of these classes.
+
 `Problem` depends on the emulator only through `predict(points) -> Prediction`. Other
 emulators, or analytic test models, can therefore be plugged in without changing the
 statistical model.
@@ -1137,7 +1257,7 @@ statistical model.
 ## Tests
 
 ```bash
-pytest -q        # about 1.5 minutes
+pytest -q        # about 2.5 minutes
 ```
 
 The suite checks:
@@ -1151,6 +1271,14 @@ The suite checks:
 - **closure:** the synthetic example's emulator posterior against the exact-simulator
   posterior;
 - **reproducibility:** a run repeated from its archived configuration matches bit for bit;
+- **multifidelity:**
+  - the autoregressive kernel's blocks and gradients;
+  - the joint GP against the recursive predictor for nested, noise-free designs (Le Gratiet and
+    Garnier 2014);
+  - Emukit's linear model at the same hyperparameters;
+  - the gain over the target runs alone, and negative transfer from a misleading source.
+
+  The Emukit tests are skipped without the `emukit` extra.
 - **resuming:** runs interrupted during sampling, during the optimized start, or after
   inference, then resumed, match uninterrupted runs bit for bit, and an extended run matches
   a fresh longer run.
@@ -1166,6 +1294,9 @@ The suite checks:
   is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
   understated emulator error by one common, cross-validated factor; it does not model which
   terms are understated.
+- **Multifidelity.** There are two fidelities. Training noise is deterministic or independent.
+  There is no closure study and no cross-validated inflation yet (see
+  [Multifidelity emulation](#multifidelity-emulation)).
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
   Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single

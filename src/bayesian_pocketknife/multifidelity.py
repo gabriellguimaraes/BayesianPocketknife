@@ -1,0 +1,764 @@
+"""Multifidelity emulation (decision 43): runs of a cheaper, possibly biased source model help emulate
+the target model, at which the analysis is made.
+
+Both fidelities share one PCA basis.  Outputs are scaled with the target's mean and a common scale (the
+square root of the mean of the two fidelities' variances, or the measurement standard errors); each
+fidelity is centred on its own mean, and the basis is the leading eigenvectors of the average of the two
+fidelities' covariances, so both weigh equally however many runs each has.  The truncation error is the
+target runs' residual covariance outside the basis.
+
+Each retained score follows the autoregressive model of Kennedy and O'Hagan (2000),
+
+    target(x) = rho source(x) + delta(x),
+
+with source and delta independent GPs and rho > 0 one number per component.  It is fitted as one GP over
+all source and target runs, whose kernel (:class:`AutoregressiveKernel`) on (x, fidelity) is
+
+    k_SS = k_S,   k_ST = rho k_S,   k_TT = rho^2 k_S + k_delta,
+
+so the designs need not be nested, and per-point training noise enters as fixed observation noise.  Each
+of k_S and k_delta is a constant plus an ARD Matern-5/2 kernel; the constant is the prior variance of that
+level's mean (fixed, in normalized units), so predictions carry the uncertainty of the target's mean,
+which few target runs estimate poorly.  The emulator predicts the target fidelity, with the interface of
+:class:`~bayesian_pocketknife.emulator.PCAGPEmulator`.
+
+:class:`EmukitMultiFidelityEmulator` uses Emukit's models instead (optional dependency): its linear model
+(the same autoregressive model) and its nonlinear one, target(x) = g(x, source(x)) (NARGP, Perdikaris et
+al. 2017), whose prediction is by Monte Carlo through the levels.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import warnings
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern
+
+from .config import PCAGPSettings
+from .data import TrainingData, matching_points
+from .emulator import (
+    CONSTANT_BOUNDS,
+    FORMAT_VERSION,
+    INITIAL_LENGTH_SCALE,
+    LENGTH_SCALE_BOUNDS,
+    MIN_EIGENVALUE_RATIO,
+    NOISE_DOMINATED_FRACTION,
+    OPTIMUM_CONFIRMATION_TOLERANCE,
+    PCAGPEmulator,
+    RecordingLBFGSB,
+    _remove_truncation_noise,
+    check_pca_components,
+    uncertainty_semantics,
+)
+from .errors import ConfigError, PocketknifeError, PocketknifeWarning
+
+#: Bounds of rho, in normalized score units.  At the lower bound the source does not inform the component.
+RHO_BOUNDS = (1e-2, 1e2)
+INITIAL_RHO = 1.0
+#: Prior variance of each level's mean (normalized score units, where the scores have variance 1): the
+#: scores are centred on each fidelity's sample mean, so this carries the uncertainty of that estimate.
+LEVEL_MEAN_VARIANCE = 1.0
+
+MULTIFIDELITY_NOTE = (
+    " Multifidelity: the retained components are predicted at the target fidelity from the target and source "
+    "runs together (autoregressive model target = rho source + delta per component, one PCA basis for both); "
+    "the truncation covariance is the target runs' residual covariance."
+)
+
+
+class AutoregressiveKernel(Kernel):
+    """The autoregressive two-fidelity kernel on rows (x, l), l = 0 (source) or 1 (target) in the last column:
+
+        k((x, l), (x', l')) = rho^(l + l') k_source(x, x') + l l' k_delta(x, x').
+
+    So k_SS = k_source, k_ST = rho k_source and k_TT = rho^2 k_source + k_delta: the target is rho times the
+    source plus an independent discrepancy delta.  rho is a hyperparameter (log scale, positive).
+    """
+
+    def __init__(self, source_kernel, delta_kernel, rho=INITIAL_RHO, rho_bounds=RHO_BOUNDS):
+        self.source_kernel = source_kernel
+        self.delta_kernel = delta_kernel
+        self.rho = rho
+        self.rho_bounds = rho_bounds
+
+    def get_params(self, deep=True):
+        params = dict(source_kernel=self.source_kernel, delta_kernel=self.delta_kernel, rho=self.rho,
+                      rho_bounds=self.rho_bounds)
+        if deep:
+            params.update(("source_kernel__" + k, v) for k, v in self.source_kernel.get_params().items())
+            params.update(("delta_kernel__" + k, v) for k, v in self.delta_kernel.get_params().items())
+        return params
+
+    @property
+    def hyperparameter_rho(self):
+        return Hyperparameter("rho", "numeric", self.rho_bounds)
+
+    @property
+    def hyperparameters(self):
+        out = [Hyperparameter("source_kernel__" + h.name, h.value_type, h.bounds, h.n_elements)
+               for h in self.source_kernel.hyperparameters]
+        out += [Hyperparameter("delta_kernel__" + h.name, h.value_type, h.bounds, h.n_elements)
+                for h in self.delta_kernel.hyperparameters]
+        out.append(self.hyperparameter_rho)
+        return out
+
+    @property
+    def theta(self):
+        parts = [self.source_kernel.theta, self.delta_kernel.theta]
+        if not self.hyperparameter_rho.fixed:
+            parts.append(np.log([self.rho]))
+        return np.concatenate(parts)
+
+    @theta.setter
+    def theta(self, theta):
+        theta = np.asarray(theta, dtype=float)
+        a, b = len(self.source_kernel.theta), len(self.delta_kernel.theta)
+        self.source_kernel.theta = theta[:a]
+        self.delta_kernel.theta = theta[a:a + b]
+        if not self.hyperparameter_rho.fixed:
+            self.rho = float(np.exp(theta[a + b]))
+
+    @property
+    def bounds(self):
+        parts = [self.source_kernel.bounds, self.delta_kernel.bounds]
+        if not self.hyperparameter_rho.fixed:
+            parts.append(np.log(np.atleast_2d(np.asarray(self.rho_bounds, dtype=float))))
+        parts = [np.atleast_2d(part) for part in parts if np.size(part)]
+        return np.vstack(parts) if parts else np.empty((0, 2))
+
+    def __eq__(self, other):
+        return (type(self) is type(other) and self.source_kernel == other.source_kernel
+                and self.delta_kernel == other.delta_kernel and self.rho == other.rho
+                and self.rho_bounds == other.rho_bounds)
+
+    @staticmethod
+    def _levels(X: np.ndarray) -> np.ndarray:
+        level = X[:, -1]
+        if not np.all((level == 0.0) | (level == 1.0)):
+            raise ValueError("the last input column must be the fidelity: 0 (source) or 1 (target)")
+        return level
+
+    def __call__(self, X, Y=None, eval_gradient=False):
+        X = np.asarray(X, dtype=float)
+        lx = self._levels(X)
+        if Y is None:
+            ly, Yx = lx, None
+        else:
+            if eval_gradient:
+                raise ValueError("Gradient can only be evaluated when Y is None.")
+            Y = np.asarray(Y, dtype=float)
+            ly, Yx = self._levels(Y), Y[:, :-1]
+        power = lx[:, None] + ly[None, :]
+        F = self.rho ** power
+        M = lx[:, None] * ly[None, :]
+        if not eval_gradient:
+            return F * self.source_kernel(X[:, :-1], Yx) + M * self.delta_kernel(X[:, :-1], Yx)
+        Ks, dKs = self.source_kernel(X[:, :-1], eval_gradient=True)
+        Kd, dKd = self.delta_kernel(X[:, :-1], eval_gradient=True)
+        gradients = [F[:, :, None] * dKs, M[:, :, None] * dKd]
+        if not self.hyperparameter_rho.fixed:
+            gradients.append((power * F * Ks)[:, :, None])  # d/dlog(rho) of rho^power = power rho^power
+        return F * Ks + M * Kd, np.concatenate(gradients, axis=2)
+
+    def diag(self, X):
+        X = np.asarray(X, dtype=float)
+        level = self._levels(X)
+        return self.rho ** (2 * level) * self.source_kernel.diag(X[:, :-1]) + level * self.delta_kernel.diag(X[:, :-1])
+
+    def is_stationary(self):
+        return False
+
+    @property
+    def requires_vector_input(self):
+        return True
+
+    def __repr__(self):
+        return f"rho^(l+l') [{self.source_kernel}] + l l' [{self.delta_kernel}], rho={self.rho:.3g}"
+
+
+def level_kernel(n_inputs: int) -> Kernel:
+    """One level's kernel: the fixed prior variance of its mean plus an amplitude times an ARD Matern-5/2."""
+    return ConstantKernel(LEVEL_MEAN_VARIANCE, "fixed") + ConstantKernel(1.0, CONSTANT_BOUNDS) * Matern(
+        length_scale=np.full(n_inputs, INITIAL_LENGTH_SCALE), length_scale_bounds=LENGTH_SCALE_BOUNDS, nu=2.5)
+
+
+def _level_parts(kernel) -> tuple[float, np.ndarray]:
+    """Amplitude and length scales of a :func:`level_kernel`."""
+    product = kernel.k2
+    return float(product.k1.constant_value), np.atleast_1d(product.k2.length_scale).astype(float)
+
+
+def nested_fraction(target_design: np.ndarray, source_design: np.ndarray) -> tuple[int, int]:
+    """(target points with a source run at the same parameters, target points)."""
+    return int(matching_points(target_design, source_design).any(axis=1).sum()), len(target_design)
+
+
+def _principal_basis(Z_target: np.ndarray, Z_source: np.ndarray, k: int):
+    """Leading k eigenvectors (k, m) and eigenvalues of the mean of the two fidelities' covariances (each
+    centred on its own mean, ddof 0), with a deterministic sign (largest entry of each vector positive)."""
+    C = 0.5 * Z_target.T @ Z_target / len(Z_target) + 0.5 * Z_source.T @ Z_source / len(Z_source)
+    C = 0.5 * (C + C.T)
+    eigenvalues, vectors = np.linalg.eigh(C)
+    order = np.argsort(eigenvalues)[::-1]
+    eigenvalues, vectors = eigenvalues[order], vectors[:, order]
+    W = vectors[:, :k].T.copy()
+    signs = np.sign(W[np.arange(k), np.argmax(np.abs(W), axis=1)])
+    W *= signs[:, None]
+    return W, np.clip(eigenvalues, 0.0, None), float(np.trace(C))
+
+
+class MultiFidelityEmulator(PCAGPEmulator):
+    """PCA + autoregressive two-fidelity GP emulator of the target fidelity (see the module docstring)."""
+
+    method = "pca_gp_multifidelity"
+    implementation = "builtin"
+
+    # ------------------------------------------------------------------ fitting
+
+    def _prepare(self, training: TrainingData, output_scale: np.ndarray | None) -> dict[str, Any]:
+        """Scaling, the common basis, scores, the target truncation covariance and the projected noise."""
+        settings = self.settings
+        source = training.source
+        if source is None:
+            raise PocketknifeError("multifidelity emulation needs source runs (inputs.source_design and "
+                                   "inputs.source_simulations)")
+        if training.output_corr is not None or training.output_noise_factor is not None:
+            raise PocketknifeError("multifidelity emulation supports independent training noise only (decision 43, "
+                                   "phase 2 adds correlated noise)")
+        noisy = settings.training_noise != "deterministic"
+        for name, data in (("target", training), ("source", source)):
+            if noisy and data.output_se is None:
+                raise PocketknifeError(f"emulator.settings.training_noise = {settings.training_noise!r} requires "
+                                       f"the {name} runs' standard errors (a 'standard_error' column)")
+            if not noisy and data.output_se is not None:
+                raise PocketknifeError(f"the {name} runs carry standard errors but emulator.settings.training_noise "
+                                       "is 'deterministic'; they must not be ignored")
+        XT, YT = np.asarray(training.design, dtype=float), np.asarray(training.outputs, dtype=float)
+        XS, YS = np.asarray(source.design, dtype=float), np.asarray(source.outputs, dtype=float)
+        nT, nS, m = len(XT), len(XS), YT.shape[1]
+        if nT < 2:
+            raise PocketknifeError(f"multifidelity emulation needs at least 2 target runs; got {nT}")
+        if nS < 2:
+            dropped = ("; in validation, the source runs at held-out target points are dropped (validation."
+                       "source_counterparts: drop): set it to 'keep' or add source runs"
+                       if training.drop_source_counterparts else "")
+            raise PocketknifeError(f"multifidelity emulation needs at least 2 source runs; got {nS}{dropped}")
+        k = settings.pca_components
+        check_pca_components(k, nT + nS - 1, m)
+
+        X = np.vstack([XS, XT])
+        lower, upper = X.min(axis=0), X.max(axis=0)
+        if np.any(upper <= lower):
+            raise PocketknifeError("a training parameter column is constant; cannot scale inputs")
+        mean_T, mean_S = YT.mean(axis=0), YS.mean(axis=0)
+        spread = np.sqrt(0.5 * (YT.var(axis=0) + YS.var(axis=0)))
+        if np.any(spread == 0.0):
+            constant = [training.observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
+            raise PocketknifeError(f"observable(s) constant over the training runs: {constant}")
+        if settings.output_scaling == "measurement_sd":
+            if output_scale is None:
+                raise PocketknifeError("emulator.settings.output_scaling = 'measurement_sd' requires the measurement "
+                                       "standard errors as output_scale (see output_scale_for)")
+            y_scale = np.array(output_scale, dtype=float)
+            if y_scale.shape != (m,) or not np.all(np.isfinite(y_scale) & (y_scale > 0)):
+                raise PocketknifeError(f"output_scale must hold {m} finite positive values")
+        else:
+            if output_scale is not None:
+                raise PocketknifeError("output_scale was given but emulator.settings.output_scaling is 'standard'; "
+                                       "it must not be ignored")
+            y_scale = spread
+        ZT = (YT - mean_T) / y_scale  # the target, centred on its mean: the prediction's reference
+        ZS = (YS - mean_S) / y_scale  # the source, centred on its own mean
+        W, eigenvalues, total = _principal_basis(ZT, ZS, k)
+        if eigenvalues[k - 1] <= MIN_EIGENVALUE_RATIO * eigenvalues[0]:
+            raise ConfigError(f"emulator.settings.pca_components = {k}: component {k} carries no variance "
+                              f"(eigenvalue ratio {eigenvalues[k - 1] / eigenvalues[0]:.2e}); use fewer components")
+        tT, tS = ZT @ W.T, ZS @ W.T
+        residual = ZT - tT @ W
+        truncation_cov = residual.T @ residual / (nT - 1)
+        truncation_cov = 0.5 * (truncation_cov + truncation_cov.T)
+        target_total = float(np.trace(ZT.T @ ZT))
+        noise_T, noise_S = np.zeros((nT, k)), np.zeros((nS, k))
+        noise_info = None
+        if noisy:
+            AT, AS = np.asarray(training.output_se) / y_scale, np.asarray(source.output_se) / y_scale
+            noise_T, noise_S = (AT**2) @ (W**2).T, (AS**2) @ (W**2).T
+            truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, np.diag((AT**2).mean(axis=0)), W)
+            noise_info["mean_standardized_noise_variance_by_observable"] = (AT**2).mean(axis=0).tolist()
+            noise_info["mean_noise_variance_over_output_variance"] = float((AT**2).mean())
+            noise_info["source_mean_noise_variance_over_output_variance"] = float((AS**2).mean())
+        unit = lambda x: (x - lower) / (upper - lower)  # noqa: E731
+        inputs = np.vstack([np.hstack([unit(XS), np.zeros((nS, 1))]), np.hstack([unit(XT), np.ones((nT, 1))])])
+        return {
+            "W": W, "eigenvalues": eigenvalues, "total": total, "target_total": target_total, "tT": tT, "tS": tS,
+            "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
+            "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
+            "y_scale": y_scale, "nT": nT, "nS": nS, "noisy": noisy,
+        }
+
+    def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> MultiFidelityEmulator:
+        prep = self._prepare(training, output_scale)
+        settings = self.settings
+        k, p = settings.pca_components, training.design.shape[1]
+        seeds = np.random.SeedSequence(self.seed).generate_state(k)
+        models, infos, score_sds = [], [], []
+        for j in range(k):
+            y = np.concatenate([prep["tS"][:, j], prep["tT"][:, j]])
+            score_var = float(np.var(y))
+            score_sds.append(float(np.sqrt(score_var)))
+            alpha = settings.jitter + (prep["noise"][:, j] / score_var if prep["noisy"] else 0.0)
+            model, info = self._fit_component(j, prep["inputs"], y, alpha, int(seeds[j]), p, training.parameter_names)
+            if prep["noisy"]:
+                fraction = float(prep["noise"][prep["nS"]:, j].mean() / score_var)
+                info["training_noise_fraction_of_score_variance"] = fraction
+                if fraction > NOISE_DOMINATED_FRACTION:
+                    info["notes"].append(f"PCA component {j + 1}: the target runs' training noise is {fraction:.0%} "
+                                         "of the score variance; this component is noise dominated")
+            for message in info["warnings"]:
+                warnings.warn(message, PocketknifeWarning, stacklevel=2)
+            models.append(model)
+            infos.append(info)
+        nested, _ = nested_fraction(training.design, training.source.design)
+        W = prep["W"]
+        target_ratio = (np.sum(prep["tT"] ** 2, axis=0) / prep["target_total"]).tolist()
+        self._state = {
+            "parameter_names": tuple(training.parameter_names),
+            "observable_ids": tuple(training.observable_ids),
+            "training_design_ids": tuple(training.design_ids),
+            "source_design_ids": tuple(training.source.design_ids),
+            "input_lower": prep["lower"],
+            "input_upper": prep["upper"],
+            "output_mean": prep["mean_T"],
+            "source_output_mean": prep["mean_S"],
+            "output_scale": prep["y_scale"],
+            "pca": None,
+            "components": W,
+            "pca_mean": np.zeros(W.shape[1]),
+            "explained_variance": prep["eigenvalues"][:k],
+            "explained_variance_ratio": prep["eigenvalues"][:k] / prep["total"],
+            "target_explained_variance_ratio": np.array(target_ratio),
+            "truncation_cov": prep["truncation_cov"],
+            "training_noise": settings.training_noise,
+            "training_noise_info": prep["noise_info"],
+            "noise_correlation": None,
+            "noise_rank": None,
+            "score_sd": np.array(score_sds),
+            "gps": models,
+            "gp_info": infos,
+            "nested_target_points": nested,
+        }
+        return self
+
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names):
+        kernel = AutoregressiveKernel(level_kernel(p), level_kernel(p))
+        optimizer = RecordingLBFGSB()
+        gp = GaussianProcessRegressor(kernel=kernel, optimizer=optimizer, alpha=alpha, normalize_y=True,
+                                      n_restarts_optimizer=self.settings.optimizer_restarts, random_state=seed)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            try:
+                gp.fit(inputs, y)
+            except np.linalg.LinAlgError as error:
+                raise PocketknifeError(f"GP for principal component {j + 1} failed ({error}); the kernel matrix is "
+                                       "ill-conditioned. Increase emulator.settings.jitter (numerical "
+                                       "regularization)") from None
+        return gp, describe_autoregressive_gp(gp, j, seed, parameter_names, optimizer.runs)
+
+    # ------------------------------------------------------------------ prediction
+
+    def _gp_inputs(self, j: int, unit_X: np.ndarray, score_factor: np.ndarray | None = None) -> np.ndarray:
+        """GP inputs at the target fidelity: the scaled parameters and the fidelity column 1."""
+        return np.hstack([unit_X, np.ones((len(unit_X), 1))])
+
+    @property
+    def pca(self):
+        raise PocketknifeError("the multifidelity emulator's basis is not a scikit-learn PCA: use "
+                               "transform_outputs and the metadata")
+
+    @property
+    def semantics(self) -> str:
+        return uncertainty_semantics(self.training_noise) + MULTIFIDELITY_NOTE
+
+    def transform_outputs(self, outputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Project target-fidelity outputs onto the retained components: (scores, standardized residual)."""
+        state = self._require_fitted()
+        Z = (np.atleast_2d(outputs) - state["output_mean"]) / state["output_scale"]
+        W = state["components"]
+        scores = Z @ W.T
+        return scores, Z - scores @ W
+
+    def noise_covariance(self, points, noise_factor=None):
+        raise PocketknifeError("noise_covariance needs training noise correlated between design points, which "
+                               "multifidelity emulation does not support yet")
+
+    # ------------------------------------------------------------------ persistence
+
+    def metadata(self) -> dict[str, Any]:
+        state = self._require_fitted()
+        trunc = state["truncation_cov"]
+        trunc_eigen = np.linalg.eigvalsh(trunc)
+        rank = int(np.sum(trunc_eigen > 1e-10 * max(trunc_eigen.max(), 1e-300)))
+        nT, nS = len(state["training_design_ids"]), len(state["source_design_ids"])
+        mf = self.settings.multifidelity
+        noise = self.training_noise
+        return {
+            "format_version": FORMAT_VERSION,
+            "backend": self.backend,
+            "method": self.method,
+            "settings": self.settings.model_dump(mode="json"),
+            "seed": self.seed,
+            "parameter_names": list(state["parameter_names"]),
+            "observable_ids": list(state["observable_ids"]),
+            "training_design_ids": list(state["training_design_ids"]),
+            "n_train": nT,
+            "multifidelity": {
+                "model": mf.model,
+                "implementation": self.implementation,
+                "n_target": nT,
+                "n_source": nS,
+                "source_design_ids": list(state["source_design_ids"]),
+                "nested_target_points": state["nested_target_points"],
+                "rho": [gp.get("rho") for gp in state["gp_info"]],
+                "source_share_of_target_variance": [gp.get("source_share_of_target_variance")
+                                                    for gp in state["gp_info"]],
+                "source_output_mean": state["source_output_mean"].tolist(),
+                "note": "the analysis is at the target fidelity (design.csv); the source runs only train the "
+                "emulator. rho: the source's coefficient per component (normalized score units); source share: "
+                "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes",
+            },
+            "input_scaling": {
+                "method": "training_bounds",
+                "lower": state["input_lower"].tolist(),
+                "upper": state["input_upper"].tolist(),
+                "note": "bounds of the target and source designs together; fixed at fit time",
+            },
+            "output_scaling": {
+                "method": self.settings.output_scaling,
+                "mean": state["output_mean"].tolist(),
+                "scale": state["output_scale"].tolist(),
+                "note": "mean: the target runs'; scale: "
+                + ("sqrt of the mean of the two fidelities' variances (ddof 0)"
+                   if self.settings.output_scaling == "standard" else
+                   "measurement standard errors (sqrt of the measurement covariance diagonal)"),
+            },
+            "pca": {
+                "n_components": len(state["gps"]),
+                "method": "eigenvectors of the mean of the two fidelities' covariances, each centred on its own mean",
+                "explained_variance": state["explained_variance"].tolist(),
+                "explained_variance_ratio": state["explained_variance_ratio"].tolist(),
+                "retained_variance_fraction": float(state["explained_variance_ratio"].sum()),
+                "target_explained_variance_ratio": state["target_explained_variance_ratio"].tolist(),
+                "target_retained_variance_fraction": float(state["target_explained_variance_ratio"].sum()),
+                "components": state["components"].tolist(),
+                "mean": state["pca_mean"].tolist(),
+            },
+            "training_noise": {
+                "mode": noise,
+                **({"model": "outputs are exact simulator evaluations"} if noise == "deterministic" else {
+                    "model": "simulated value = latent simulator mean + Gaussian noise with the supplied standard "
+                    "error, independent between observables and runs, at both fidelities; the per-run projected "
+                    "noise variance is the GP observation noise of each retained component",
+                    **state["training_noise_info"]}),
+            },
+            "truncation": {
+                "method": "training_residual",
+                "definition": "S = R^T R / (n_target - 1), R = standardized target outputs minus their "
+                "reconstruction from the retained components; constant in theta; in-sample"
+                + ("; the expected training-noise contribution P mean(N_i) P is subtracted and the result clipped "
+                   "to positive semidefinite" if noise != "deterministic" else ""),
+                "trace_standardized": float(np.trace(trunc)),
+                "fraction_of_standardized_variance": float(np.trace(trunc) / trunc.shape[0]),
+                "rank": rank,
+                "sd_original_units": np.sqrt(np.clip(np.diag(self.truncation_cov), 0, None)).tolist(),
+            },
+            "jitter": {
+                "value": self.settings.jitter,
+                "applied_to": "diagonal of each component GP kernel matrix (normalized target units)",
+                "meaning": "numerical regularization; not a training-noise model",
+            },
+            "gaussian_processes": state["gp_info"],
+            "uncertainty_semantics": self.semantics,
+            "versions": self._versions(),
+        }
+
+
+
+def autoregressive_bound_checks(c: int, rho: float, source_amp: float, source_ell, delta_amp: float, delta_ell,
+                                parameter_names) -> tuple[list[str], list[str], list[str]]:
+    """Bound hits, warnings and notes of component ``c``'s fitted autoregressive hyperparameters."""
+    hits, messages, notes = [], [], []
+    if np.isclose(rho, RHO_BOUNDS[0], rtol=1e-3):
+        hits.append(f"rho at lower bound {RHO_BOUNDS[0]}")
+        messages.append(f"PCA component {c}: rho is at its lower bound ({RHO_BOUNDS[0]}); the source runs do not "
+                        "inform this component (the target runs alone carry it)")
+    elif np.isclose(rho, RHO_BOUNDS[1], rtol=1e-3):
+        hits.append(f"rho at upper bound {RHO_BOUNDS[1]}")
+        messages.append(f"PCA component {c}: rho is at its upper bound ({RHO_BOUNDS[1]}); the source varies far less "
+                        "than the target in this component")
+    if np.isclose(source_amp, CONSTANT_BOUNDS[0], rtol=1e-3):
+        hits.append(f"source signal variance at lower bound {CONSTANT_BOUNDS[0]}")
+    elif np.isclose(source_amp, CONSTANT_BOUNDS[1], rtol=1e-3):
+        hits.append(f"source signal variance at upper bound {CONSTANT_BOUNDS[1]} (very smooth output)")
+    if np.isclose(delta_amp, CONSTANT_BOUNDS[0], rtol=1e-3):
+        hits.append(f"discrepancy variance at lower bound {CONSTANT_BOUNDS[0]}")
+        notes.append(f"PCA component {c}: the discrepancy delta is at its smallest; rho times the source carries the "
+                     "target")
+    elif np.isclose(delta_amp, CONSTANT_BOUNDS[1], rtol=1e-3):
+        hits.append(f"discrepancy variance at upper bound {CONSTANT_BOUNDS[1]} (very smooth discrepancy)")
+    for level, ells in (("source", source_ell), ("discrepancy", delta_ell)):
+        for name, ell in zip(parameter_names, ells):
+            if np.isclose(ell, LENGTH_SCALE_BOUNDS[0], rtol=1e-3):
+                hits.append(f"{level} length scale of {name} at lower bound {LENGTH_SCALE_BOUNDS[0]}")
+                messages.append(f"PCA component {c}: the {level} GP's length scale for {name} is at its lower bound "
+                                f"({LENGTH_SCALE_BOUNDS[0]}); outputs may be rough or noisy in this direction")
+            elif np.isclose(ell, LENGTH_SCALE_BOUNDS[1], rtol=1e-3):
+                hits.append(f"{level} length scale of {name} at upper bound {LENGTH_SCALE_BOUNDS[1]} (insensitive)")
+    return hits, messages, notes
+
+
+def describe_autoregressive_gp(gp, component: int, seed: int, parameter_names, runs) -> dict[str, Any]:
+    """Fitted hyperparameters of one component's autoregressive GP, with bound checks."""
+    kernel = gp.kernel_
+    source_amp, source_ell = _level_parts(kernel.source_kernel)
+    delta_amp, delta_ell = _level_parts(kernel.delta_kernel)
+    rho = float(kernel.rho)
+    c = component + 1
+    hits, messages, notes = autoregressive_bound_checks(c, rho, source_amp, source_ell, delta_amp, delta_ell,
+                                                        parameter_names)
+    confirmed = None
+    if runs:
+        best = min(run["negative_log_marginal_likelihood"] for run in runs)
+        confirmed = any(run["converged"] and run["negative_log_marginal_likelihood"]
+                        <= best + OPTIMUM_CONFIRMATION_TOLERANCE for run in runs)
+        if not confirmed:
+            failures = sorted({run["message"] for run in runs if not run["converged"]})
+            messages.append(f"PCA component {c}: no converged L-BFGS-B run reached the selected hyperparameter optimum "
+                            f"({'; '.join(failures)}); the fitted hyperparameters may be imprecise (try more "
+                            "emulator.settings.optimizer_restarts)")
+    explained = rho**2 * source_amp
+    return {
+        "component": c,
+        "kernel": str(kernel),
+        "signal_variance_normalized": source_amp,
+        "length_scales_unit_inputs": dict(zip(parameter_names, source_ell.tolist())),
+        "rho": rho,
+        "discrepancy_variance_normalized": delta_amp,
+        "discrepancy_length_scales_unit_inputs": dict(zip(parameter_names, delta_ell.tolist())),
+        "source_share_of_target_variance": float(explained / (explained + delta_amp)),
+        "log_marginal_likelihood": float(gp.log_marginal_likelihood_value_),
+        "random_state": seed,
+        "bound_hits": hits,
+        "optimizer_runs": runs,
+        "optimum_confirmed_by_converged_run": confirmed,
+        "warnings": messages,
+        "notes": notes,
+    }
+
+
+# --------------------------------------------------------------------------- Emukit
+
+
+def _require_emukit():
+    try:
+        import GPy  # noqa: F401
+        import emukit  # noqa: F401
+    except ImportError:
+        raise PocketknifeError("emulator.settings.multifidelity.implementation 'emukit' needs Emukit with GPy: "
+                               "pip install 'bayesian-pocketknife[emukit]'") from None
+
+
+@contextlib.contextmanager
+def _seeded_global_numpy(seed: int):
+    """GPy and Emukit draw from NumPy's global generator (restarts, Monte Carlo numbers): seed it, then restore."""
+    state = np.random.get_state()
+    np.random.seed(seed % 2**32)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
+
+
+def _bound_gpy(kernel) -> None:
+    """Give every Matern-5/2 part of a GPy kernel BPK's hyperparameter bounds (CONSTANT_BOUNDS on its variance,
+    LENGTH_SCALE_BOUNDS on its length scales), so that Emukit fits the model the builtin emulator fits: unbounded,
+    GPy runs very smooth outputs to amplitudes of 1e4-1e5 with long length scales, whose predictions are
+    overconfident (on the multifidelity example: cross-validated likelihood chi2/m 3.5 against 1.2 bounded)."""
+    import GPy
+
+    if isinstance(kernel, GPy.kern.Matern52):
+        kernel.variance.constrain_bounded(*CONSTANT_BOUNDS, warning=False)
+        kernel.lengthscale.constrain_bounded(*LENGTH_SCALE_BOUNDS, warning=False)
+    for part in getattr(kernel, "parts", []):
+        _bound_gpy(part)
+
+
+def _emukit_hyperparameters(model, parameter_names) -> dict[str, Any]:
+    """The fitted hyperparameters of Emukit's linear model, in the builtin metadata's terms."""
+    out = {"rho": float(np.asarray(model.multifidelity.scaling_param).ravel()[0])}
+    for level, kern in zip(("source", "discrepancy"), model.multifidelity.kernels):
+        variance = float(np.asarray(kern.Mat52.variance).ravel()[0])
+        ells = dict(zip(parameter_names, np.asarray(kern.Mat52.lengthscale).ravel().astype(float).tolist()))
+        if level == "source":
+            out["signal_variance_normalized"], out["length_scales_unit_inputs"] = variance, ells
+        else:
+            out["discrepancy_variance_normalized"] = variance
+            out["discrepancy_length_scales_unit_inputs"] = ells
+    explained = out["rho"] ** 2 * out["signal_variance_normalized"]
+    out["source_share_of_target_variance"] = explained / (explained + out["discrepancy_variance_normalized"])
+    return out
+
+
+class EmukitComponent:
+    """One retained score's Emukit model, on normalized scores (y / sd); predicts the target fidelity."""
+
+    def __init__(self, model, nonlinear: bool, sd: float):
+        self.model = model
+        self.nonlinear = nonlinear
+        self.sd = sd
+
+    def predict(self, X_target: np.ndarray, return_std: bool = False, return_cov: bool = False):
+        if self.nonlinear:
+            if return_cov:
+                raise PocketknifeError("the nonlinear multifidelity model gives no joint covariance between points")
+            mean, var = self.model.predict(X_target)
+        elif return_cov:
+            mean, cov = self.model.predict_noiseless(X_target, full_cov=True)
+            return mean[:, 0] * self.sd, cov * self.sd**2
+        else:
+            mean, var = self.model.predict_noiseless(X_target)
+        mean, var = mean[:, 0] * self.sd, np.clip(var[:, 0], 0.0, None) * self.sd**2
+        return (mean, np.sqrt(var)) if return_std else mean
+
+
+class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
+    """The multifidelity emulator with Emukit's per-component models (linear or nonlinear), on BPK's common
+    PCA basis.  Deterministic training data only (Emukit's noise is one level per fidelity)."""
+
+    method = "pca_gp_multifidelity_emukit"
+    implementation = "emukit"
+
+    def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> EmukitMultiFidelityEmulator:
+        _require_emukit()
+        if self.settings.training_noise != "deterministic":
+            raise PocketknifeError("the Emukit multifidelity models take deterministic training data only")
+        return super().fit(training, output_scale)
+
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names):
+        import GPy
+        from emukit.multi_fidelity.kernels import LinearMultiFidelityKernel
+        from emukit.multi_fidelity.models import GPyLinearMultiFidelityModel
+        from emukit.multi_fidelity.models.non_linear_multi_fidelity_model import (
+            NonLinearMultiFidelityModel,
+            make_non_linear_kernels,
+        )
+
+        mf = self.settings.multifidelity
+        sd = float(np.std(y))
+        Y = (y / sd)[:, None]
+        noise = max(float(self.settings.jitter), 1e-6)
+        restarts = self.settings.optimizer_restarts
+        with _seeded_global_numpy(seed), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if mf.model == "linear":
+                kernels = [GPy.kern.Bias(p, variance=LEVEL_MEAN_VARIANCE) + GPy.kern.Matern52(
+                    p, lengthscale=np.full(p, INITIAL_LENGTH_SCALE), ARD=True) for _ in range(2)]
+                for kern in kernels:
+                    kern.bias.variance.fix()
+                    _bound_gpy(kern)
+                kernel = LinearMultiFidelityKernel(kernels)
+                kernel.scaling_param.constrain_bounded(*RHO_BOUNDS, warning=False)
+                model = GPyLinearMultiFidelityModel(inputs, Y, kernel, n_fidelities=2)
+                model.mixed_noise.Gaussian_noise.fix(noise)
+                model.mixed_noise.Gaussian_noise_1.fix(noise)
+                model.optimize_restarts(max(1, restarts + 1), verbose=False, robust=True)
+                fitted = _emukit_hyperparameters(model, parameter_names)
+            else:
+                kernels = make_non_linear_kernels(GPy.kern.Matern52, 2, p, ARD=True)
+                for kern in kernels:
+                    _bound_gpy(kern)
+                model = NonLinearMultiFidelityModel(inputs, Y, n_fidelities=2, kernels=kernels, n_samples=mf.samples,
+                                                    verbose=False, optimization_restarts=max(1, restarts + 1))
+                for level in model.models:
+                    level.Gaussian_noise.variance.fix(noise)
+                model.optimize()
+                fitted = {}
+        component = EmukitComponent(model, mf.model == "nonlinear", sd)
+        hits, messages, notes = [], [], []
+        if fitted:
+            hits, messages, notes = autoregressive_bound_checks(
+                j + 1, fitted["rho"], fitted["signal_variance_normalized"],
+                list(fitted["length_scales_unit_inputs"].values()), fitted["discrepancy_variance_normalized"],
+                list(fitted["discrepancy_length_scales_unit_inputs"].values()), parameter_names)
+        info = {
+            "component": j + 1,
+            "kernel": f"Emukit {mf.model} multifidelity model (GPy)",
+            "signal_variance_normalized": None,
+            "length_scales_unit_inputs": {},
+            "rho": None,
+            "source_share_of_target_variance": None,
+            **fitted,
+            "log_marginal_likelihood": float(model.log_likelihood()) if mf.model == "linear" else None,
+            "random_state": seed,
+            "bound_hits": hits,
+            "optimizer_runs": [],
+            "optimum_confirmed_by_converged_run": None,
+            "warnings": messages,
+            "notes": notes,
+        }
+        return component, info
+
+    def sample_component_functions(self, points, n_draws, rng):
+        if self.settings.multifidelity.model == "nonlinear":
+            raise PocketknifeError("the nonlinear multifidelity model gives no joint draws of the emulator")
+        return super().sample_component_functions(points, n_draws, rng)
+
+    def joint_covariance(self, points):
+        if self.settings.multifidelity.model == "nonlinear":
+            raise PocketknifeError("the nonlinear multifidelity model gives no joint covariance between points")
+        return super().joint_covariance(points)
+
+    @classmethod
+    def _versions(cls) -> dict[str, str]:
+        _require_emukit()
+        import GPy
+        import emukit
+
+        return {**super()._versions(), "emukit": emukit.__version__, "GPy": GPy.__version__}
+
+
+EMULATOR_CLASSES = {cls.method: cls for cls in (PCAGPEmulator, MultiFidelityEmulator, EmukitMultiFidelityEmulator)}
+
+
+def make_emulator(settings: PCAGPSettings, seed: int | None = None) -> PCAGPEmulator:
+    """The emulator ``settings`` describe: PCA-GP, or multifidelity (builtin or Emukit)."""
+    mf = settings.multifidelity
+    if mf is None:
+        return PCAGPEmulator(settings, seed=seed)
+    if mf.implementation == "emukit":
+        _require_emukit()
+        return EmukitMultiFidelityEmulator(settings, seed=seed)
+    return MultiFidelityEmulator(settings, seed=seed)
+
+
+def load_emulator(directory: str | Path) -> PCAGPEmulator:
+    """Load an emulator saved by ``save`` (of whichever class saved it); trusted files only (pickle)."""
+    path = Path(directory) / "metadata.json"
+    method = json.loads(path.read_text()).get("method") if path.is_file() else PCAGPEmulator.method
+    if method not in EMULATOR_CLASSES:
+        raise PocketknifeError(f"{directory}: unknown emulator method {method!r}")
+    return EMULATOR_CLASSES[method].load(directory)
+
+
+def target_only_settings(settings: PCAGPSettings) -> PCAGPSettings:
+    """The same settings without multifidelity: the target-only emulator the comparison fits."""
+    return settings.model_copy(update={"multifidelity": None})
+
+
+__all__ = ["AutoregressiveKernel", "EmukitMultiFidelityEmulator", "MultiFidelityEmulator", "load_emulator",
+           "make_emulator", "nested_fraction", "target_only_settings"]

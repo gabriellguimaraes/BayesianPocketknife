@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.7.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.8.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -9,7 +9,8 @@ full reference; section 9 points into it.
 BPK fits an emulator to simulator outputs at design points, then samples the posterior of the
 parameters given measurements. The emulator is PCA on standardized outputs plus one
 scikit-learn Gaussian process (ARD Matérn-5/2) per retained component; its predictions carry a
-full covariance across observables, including the PCA truncation error. The likelihood is
+full covariance across observables, including the PCA truncation error. Runs of a cheaper,
+possibly biased model can help emulate an expensive one (multifidelity, recipe 5.9). The likelihood is
 Gaussian (measurement plus emulator covariance), and the sampler is emcee. BPK also validates
 the emulator, tests calibration (`bpk closure`) and computes sensitivities.
 
@@ -24,12 +25,13 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.7.0
+bpk --version                       # bpk 0.8.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
 PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
-pytest (`pip install -e '.[dev]'`).
+pytest (`pip install -e '.[dev]'`), Emukit's multifidelity models the `emukit` extra (Emukit
+and GPy; `pip install -e '.[emukit]'`).
 
 | Command | What it does | Main flags |
 | --- | --- | --- |
@@ -94,6 +96,8 @@ parameters:
 | `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
 | `validation_design.csv` | `closure.truths: validation_points` only: the columns of `design.csv`, for points simulated apart from the design with random numbers of their own. Every point must lie inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value` (no `standard_error`), every point × observable |
+| `source_design.csv` | `emulator.settings.multifidelity` only: the cheaper source model's runs, in the format of `design.csv` (the same parameter columns), at their own points. They may include design points (nested) or not |
+| `source_simulations.csv` | Same: the source runs' values in the format of `simulations.csv`, `standard_error` with `independent_standard_errors`; an observable may be constant over the source runs (warned) |
 | `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates. The points need random numbers of their own: replicates correlated between points warn (`correlated between points`) |
 
 **Producing inputs.** `hic_observables.write_bpk_inputs(result, directory, noise=...)` writes
@@ -114,6 +118,7 @@ the three noisy `training_noise` modes. You still write `parameters.yaml`, `desi
 | `parameters must match parameters.yaml exactly` | `truth.yaml` lacks a parameter, often a scale parameter |
 | `pca_components = k is too large` | k ≤ min(n_train − 1, n_observable) |
 | `nwalkers = N must be at least` | ≥ 2 n_parameter (stretch) or 2 (n_parameter + 1) (DE); scale parameters count |
+| `multifidelity is set but` / `is given but emulator.settings.multifidelity is not set` | `source_design` and `source_simulations` go with an `emulator.settings.multifidelity` block, and only with it |
 | `is given but` / `is not given` | File entries must match modes: `full` needs `measurement_covariance`, the two correlated noise modes need `simulation_correlation` (`design_correlated_standard_errors`: or `simulation_replicates`, not both), other modes must not have them |
 | `the standard errors are estimated from the replicates` | With `simulation_replicates`, remove the `standard_error` column |
 
@@ -183,6 +188,7 @@ closure:                       # read only by `bpk closure`
 | `initialization` (`prior`) | `optimized` whenever the data are informative. Tuning: `optimization: {candidates: 4096, starts: 16, window: 20.0, initial_scale: 0.02}` (the defaults) |
 | `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
+| `emulator.settings.multifidelity` (null) | With source runs (recipe 5.9): `{model: linear}` (builtin; `implementation: emukit` cross-checks it with Emukit's model) or `{model: nonlinear, implementation: emukit}` for a source related to the target nonlinearly. `validation.source_counterparts` (`drop`): whether a held-out target point's source run at the same parameters is held out too; keep `drop` |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
 | `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without |
 | `closure` | `truths` (`design_points`; `validation_points` uses the `validation_*` inputs, recipe 5.6), `mocks` (min(100, design points inside the prior, or validation points)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
@@ -413,7 +419,7 @@ study = bpk.run_closure("config.yaml", mocks=20, jobs=2) # bpk closure; study.ca
 config = bpk.load_config("config.yaml")                  # step by step, no run directory
 data = bpk.load_dataset(config)
 settings = config.emulator.settings
-emulator = bpk.PCAGPEmulator(settings, seed=1).fit(
+emulator = bpk.make_emulator(settings, seed=1).fit(   # PCAGPEmulator, or multifidelity
     data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
 prediction = emulator.predict([[0.3, 1.0]])   # emulated parameters only; .mean (n, m), .cov (n, m, m)
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator, data.measurement,
@@ -425,6 +431,45 @@ print(result.diagnostics["flags"], result.summary_table(data.truth))
 
 `record` has `run_dir`, `status`, `validation.metrics`, `inference` (`flat_samples()`,
 `diagnostics`) and `predictive`. A relative `output_root=` is relative to the current directory.
+`bpk.make_emulator(settings, seed=1)` builds whichever emulator the settings describe (with
+multifidelity, `data.training_data()` carries the source runs as `.source`, which
+`PCAGPEmulator` refuses rather than ignore), and `bpk.load_emulator(directory)` loads a saved
+one of any class.
+
+### 5.9 Multifidelity: add runs of a cheaper model
+
+The design's runs stay the *target*, the model the analysis is about. Write the cheaper model's
+runs as `source_design.csv` and `source_simulations.csv`, in the formats of `design.csv` and
+`simulations.csv`, with their own `design_id`s. Then:
+
+```yaml
+inputs:
+  source_design: source_design.csv
+  source_simulations: source_simulations.csv
+emulator:
+  settings:
+    multifidelity: {model: linear}     # target = rho * source + delta, per PCA component
+```
+
+Then check the run:
+1. **Validate.** `bpk validate` prints the number of source runs and how many design points
+   also have a source run.
+2. **The gain.** Read the `summary.md` line `Multifidelity against the target runs alone`. It
+   holds the cross-validated error ratio with and without the source runs (below 1: they help)
+   and the verdict. `negative transfer` means the source runs make the emulator worse: check
+   the source model, or drop it.
+3. **Per component.** In the emulator table, `rho` is the source's coefficient. One at its lower
+   bound 0.01 means the source does not inform that component, and the fit warns.
+4. **Cross-check.** Optionally, refit with `implementation: emukit`, which needs the extra. Its
+   linear model is the same model in another library.
+
+Example: `examples/synthetic_multifidelity` (12 target runs, 60 source runs; about 15 s).
+
+Phase 1 limits:
+- training noise `deterministic` or `independent_standard_errors`, the same mode for both
+  fidelities (Emukit: `deterministic` only);
+- no `bpk closure` and no `emulator_inflation: cross_validated`;
+- the nonlinear model needs `sensitivity.emulator_draws: 0`.
 
 ## 6. Outputs
 
@@ -464,6 +509,11 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 | 4 | `bpk run` or `bpk resume` interrupted by Ctrl-C or SIGTERM; continue with `bpk resume` |
 
 ## 7. Pitfalls
+
+- **Multifidelity with very few target runs is overconfident.** Source runs cut the emulator
+  error several-fold when target runs are few: with 8 target runs, 0.054 against 0.26 relative
+  RMSE on the toy. But the error bars are fitted to those few runs, and the predictions come
+  out overconfident (rms z ≈ 1.5). Read the cross-validation's χ²/m, not only the gain.
 
 - **Prior starts strand walkers.** With `initialization: prior`, walkers that start in an
   emulator artifact far below the main mode stay there, and the posterior comes out many times
@@ -567,6 +617,6 @@ pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
 [Sampler start and checks](README.md#sampler-start-and-checks), [Closure studies](README.md#closure-studies),
 [Closure with held-out banks](README.md#closure-with-noise-correlated-between-design-points-held-out-banks),
 [Interrupting, resuming and extending runs](README.md#interrupting-resuming-and-extending-runs),
-[Emulator error and small designs](README.md#emulator-error-and-small-designs), [Sensitivity analysis](README.md#sensitivity-analysis),
+[Emulator error and small designs](README.md#emulator-error-and-small-designs), [Multifidelity emulation](README.md#multifidelity-emulation), [Sensitivity analysis](README.md#sensitivity-analysis),
 [Statistical model](README.md#statistical-model), [Python API](README.md#python-api), [Limitations](README.md#limitations).
 Each example in [`examples/`](examples/) has its own README.

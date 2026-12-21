@@ -10,14 +10,14 @@ Typical Python use::
     config = bpk.load_config("config.yaml")           # or step by step
     data = bpk.load_dataset(config)
     settings = config.emulator.settings
-    emulator = bpk.PCAGPEmulator(settings, seed=1).fit(
+    emulator = bpk.make_emulator(settings, seed=1).fit(  # multifidelity too
         data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
     problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
                           data.measurement, data.measurement_cov)
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
 """
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 from .closure import ClosureRecord, run_closure
 from .config import Config, load_config
@@ -27,6 +27,7 @@ from .emulator import PCAGPEmulator, Prediction, output_scale_for
 from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning, RunInterrupted
 from .inference import EmceeResult, run_emcee
 from .likelihood import Problem, gaussian_loglike
+from .multifidelity import EmukitMultiFidelityEmulator, MultiFidelityEmulator, load_emulator, make_emulator
 from .priors import Distribution, Prior, UniformPrior
 from .predictive import PosteriorPredictive, posterior_predictive
 from .runner import RunRecord, check_inputs, resume_run, run_analysis
@@ -39,7 +40,9 @@ __all__ = [
     "ConfigError",
     "Dataset",
     "EmceeResult",
+    "EmukitMultiFidelityEmulator",
     "InputError",
+    "MultiFidelityEmulator",
     "PCAGPEmulator",
     "Parameter",
     "PocketknifeError",
@@ -61,6 +64,8 @@ __all__ = [
     "holdout_split",
     "load_config",
     "load_dataset",
+    "load_emulator",
+    "make_emulator",
     "posterior_predictive",
     "resume_run",
     "run_analysis",

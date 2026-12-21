@@ -300,6 +300,12 @@ class PCAGPEmulator:
         ``output_scaling: measurement_sd`` (see :func:`output_scale_for`) and rejected otherwise.
         """
         settings = self.settings
+        if training.source is not None:
+            raise PocketknifeError(
+                "the training data carry source runs but this emulator uses the target runs only; they must not "
+                "be ignored: set emulator.settings.multifidelity and build the emulator with make_emulator, or "
+                "pass training.without_source()"
+            )
         X = np.asarray(training.design, dtype=float)
         Y = np.asarray(training.outputs, dtype=float)
         n, p = X.shape
@@ -1017,7 +1023,7 @@ class PCAGPEmulator:
             },
             "gaussian_processes": state["gp_info"],
             "uncertainty_semantics": self.semantics,
-            "versions": {"scikit-learn": sklearn.__version__, "numpy": np.__version__},
+            "versions": self._versions(),
         }
 
     def save(self, directory: str | Path) -> Path:
@@ -1034,11 +1040,16 @@ class PCAGPEmulator:
             "settings": self.settings.model_dump(mode="json"),
             "seed": self.seed,
             "state": state,
-            "versions": {"scikit-learn": sklearn.__version__, "numpy": np.__version__},
+            "versions": self._versions(),
         }
         joblib.dump(payload, model_path)
         (directory / "metadata.json").write_text(json.dumps(self.metadata(), indent=2) + "\n")
         return directory
+
+    @classmethod
+    def _versions(cls) -> dict[str, str]:
+        """Library versions the fitted objects depend on (saved, and compared on load)."""
+        return {"scikit-learn": sklearn.__version__, "numpy": np.__version__}
 
     @classmethod
     def load(cls, directory: str | Path) -> PCAGPEmulator:
@@ -1053,7 +1064,7 @@ class PCAGPEmulator:
         if payload.get("format_version") != FORMAT_VERSION or payload.get("method") != cls.method:
             raise PocketknifeError(f"{model_path}: unsupported emulator format")
         saved = payload["versions"]
-        current = {"scikit-learn": sklearn.__version__, "numpy": np.__version__}
+        current = cls._versions()
         if saved != current:
             warnings.warn(
                 f"emulator saved with {saved}, loaded with {current}; predictions may differ",

@@ -1,0 +1,463 @@
+"""Multifidelity emulation (decision 43): the autoregressive kernel, the emulator, its validation and runs."""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pytest
+from sklearn.base import clone
+from sklearn.gaussian_process import GaussianProcessRegressor
+
+from bayesian_pocketknife.closure import run_closure
+from bayesian_pocketknife.config import Config, MultiFidelitySettings, PCAGPSettings, load_config
+from bayesian_pocketknife.data import TrainingData, load_dataset
+from bayesian_pocketknife.emulator import PCAGPEmulator
+from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
+from bayesian_pocketknife.multifidelity import (
+    AutoregressiveKernel,
+    MultiFidelityEmulator,
+    level_kernel,
+    load_emulator,
+    make_emulator,
+)
+from bayesian_pocketknife.runner import run_analysis
+from bayesian_pocketknife.validation import cross_validate
+
+from .conftest import ROOT, edit_yaml
+
+EXAMPLE = ROOT / "examples" / "synthetic_multifidelity"
+HAS_EMUKIT = importlib.util.find_spec("emukit") is not None and importlib.util.find_spec("GPy") is not None
+needs_emukit = pytest.mark.skipif(not HAS_EMUKIT, reason="Emukit with GPy is not installed (extra 'emukit')")
+
+
+@pytest.fixture(scope="module")
+def mf():
+    """The multifidelity example's generator module (target and source models, designs)."""
+    spec = importlib.util.spec_from_file_location("mf_generate", EXAMPLE / "generate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _runs(X, Y, prefix, source=None, se=None, drop=True):
+    return TrainingData(design_ids=tuple(f"{prefix}{i:03d}" for i in range(len(X))), parameter_names=("theta_1", "theta_2"),
+                        observable_ids=tuple(f"o{j}" for j in range(Y.shape[1])), design=X, outputs=Y, output_se=se,
+                        source=source, drop_source_counterparts=drop)
+
+
+def _example_training(mf, nested=False, n_target=12):
+    target, source = mf.designs(n_target=n_target, nested=nested)
+    return _runs(target, mf.target_model(target), "t", _runs(source, mf.source_model(source), "s"))
+
+
+def _fixed(kernel, theta):
+    kernel = clone(kernel)
+    kernel.theta = np.asarray(theta, dtype=float)
+    return kernel
+
+
+def _gp(kernel, X, y, alpha=1e-10):
+    return GaussianProcessRegressor(kernel=kernel, optimizer=None, alpha=alpha).fit(X, y)
+
+
+def _level(X, level):
+    return np.hstack([X, np.full((len(X), 1), float(level))])
+
+
+# --------------------------------------------------------------------------- the kernel
+
+
+def test_kernel_blocks_and_gradient():
+    rng = np.random.default_rng(0)
+    X = np.hstack([rng.random((9, 2)), rng.integers(0, 2, (9, 1)).astype(float)])
+    kernel = AutoregressiveKernel(level_kernel(2), level_kernel(2), rho=0.7)
+    kernel.theta = rng.normal(0.0, 0.5, len(kernel.theta))
+    K, dK = kernel(X, eval_gradient=True)
+    x, level = X[:, :2], X[:, 2]
+    Ks, Kd = kernel.source_kernel(x), kernel.delta_kernel(x)
+    rho = kernel.rho
+    expected = rho ** (level[:, None] + level[None, :]) * Ks + np.outer(level, level) * Kd
+    np.testing.assert_allclose(K, expected, rtol=1e-12)
+    np.testing.assert_allclose(kernel.diag(X), np.diag(K), rtol=1e-12)
+    np.testing.assert_allclose(kernel(X, X), K, rtol=1e-12)
+    # 3 + 3 free hyperparameters (amplitude, two length scales per level; the mean variances are fixed) and rho
+    assert len(kernel.theta) == 7 and kernel.bounds.shape == (7, 2)
+    theta, h, numeric = kernel.theta.copy(), 1e-6, []
+    for i in range(len(theta)):
+        up, down = theta.copy(), theta.copy()
+        up[i] += h
+        down[i] -= h
+        numeric.append((kernel.clone_with_theta(up)(X) - kernel.clone_with_theta(down)(X)) / (2 * h))
+    np.testing.assert_allclose(np.stack(numeric, axis=2), dK, atol=1e-7)
+    with pytest.raises(ValueError, match="fidelity"):
+        kernel(np.array([[0.1, 0.2, 0.5]]))
+
+
+def test_nested_noise_free_prediction_is_the_recursive_one(mf):
+    """Le Gratiet and Garnier (2014): with nested designs, no noise and fixed hyperparameters, the joint GP
+    predicts the target as rho times the source GP's posterior plus the discrepancy GP's posterior on
+    y_T - rho y_S, with variance rho^2 var_S + var_delta."""
+    target, source = mf.designs(n_target=6, n_source=15, nested=True)
+    yT, yS = mf.target_model(target)[:, 0], mf.source_model(source)[:, 0]
+    k_source = _fixed(level_kernel(2), np.log([1.3, 0.4, 0.7]))
+    k_delta = _fixed(level_kernel(2), np.log([0.2, 0.9, 0.5]))
+    rho = 0.8
+    joint = _gp(AutoregressiveKernel(k_source, k_delta, rho=rho), np.vstack([_level(source, 0), _level(target, 1)]),
+                np.concatenate([yS, yT]))
+    gp_source = _gp(k_source, source, yS)
+    counterpart = np.array([np.flatnonzero(np.all(np.isclose(source, x), axis=1))[0] for x in target])
+    gp_delta = _gp(k_delta, target, yT - rho * yS[counterpart])
+    test = mf.latin_hypercube(30, 7)
+    mean, sd = joint.predict(_level(test, 1), return_std=True)
+    mean_s, sd_s = gp_source.predict(test, return_std=True)
+    mean_d, sd_d = gp_delta.predict(test, return_std=True)
+    np.testing.assert_allclose(mean, rho * mean_s + mean_d, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(sd**2, rho**2 * sd_s**2 + sd_d**2, rtol=1e-4, atol=1e-8)
+
+
+def test_without_rho_the_source_runs_do_not_inform_the_target(mf):
+    target, source = mf.designs(n_target=8, n_source=20)
+    yT, yS = mf.target_model(target)[:, 3], mf.source_model(source)[:, 3]
+    k_source = _fixed(level_kernel(2), np.log([1.0, 0.5, 0.5]))
+    k_delta = _fixed(level_kernel(2), np.log([0.5, 0.6, 0.8]))
+    joint = _gp(AutoregressiveKernel(k_source, k_delta, rho=1e-9, rho_bounds="fixed"),
+                np.vstack([_level(source, 0), _level(target, 1)]), np.concatenate([yS, yT]))
+    alone = _gp(k_delta, target, yT)
+    test = mf.latin_hypercube(20, 3)
+    np.testing.assert_allclose(joint.predict(_level(test, 1)), alone.predict(test), rtol=1e-6, atol=1e-8)
+
+
+# --------------------------------------------------------------------------- the emulator
+
+
+def _rmse(emulator, mf, test):
+    mean, var = emulator.predict_marginal(test)
+    truth = mf.target_model(test)
+    return np.sqrt(((truth - mean) ** 2).mean(axis=0)) / truth.std(axis=0), (truth - mean) / np.sqrt(var)
+
+
+def test_the_source_runs_improve_the_emulator_and_it_is_calibrated(mf):
+    settings = PCAGPSettings(pca_components=3, multifidelity={"model": "linear"})
+    test = mf.latin_hypercube(300, 9)
+    fits = {}
+    for n_target in (8, 12):
+        training = _example_training(mf, n_target=n_target)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fits[n_target] = (make_emulator(settings, seed=3).fit(training), PCAGPEmulator(
+                settings.model_copy(update={"multifidelity": None}), seed=3).fit(training.without_source()))
+    emulator = fits[12][0]
+    assert isinstance(emulator, MultiFidelityEmulator)
+    # Measured, relative RMSE with / without the source runs: 0.055 / 0.30 with 8 target runs (the source carries
+    # the emulator), 0.047 / 0.065 with 12 (this design suits the target runs alone).  rms z with 12: 1.05 (0.80
+    # alone); with 8: 1.64 (overconfident, as the target runs alone often are with so few).
+    errors = {n: [_rmse(e, mf, test)[0].mean() for e in fits[n]] for n in fits}
+    assert errors[8][0] < 0.3 * errors[8][1]
+    assert errors[12][0] < errors[12][1]
+    z = _rmse(emulator, mf, test)[1]
+    assert 0.7 < np.sqrt((z**2).mean()) < 1.4
+    training = _example_training(mf)
+    meta = emulator.metadata()
+    info = meta["multifidelity"]
+    assert info["n_target"] == 12 and info["n_source"] == 60 and info["nested_target_points"] == 0
+    assert all(0.8 < rho < 1.5 for rho in info["rho"])  # the source's scale relative to the target
+    assert meta["pca"]["target_retained_variance_fraction"] > 0.99
+    # The prediction is of the target model: its mean, not the source's.
+    np.testing.assert_allclose(emulator.output_scaling[0], training.outputs.mean(axis=0))
+
+
+def test_joint_draws_and_covariance_are_consistent(mf):
+    training = _example_training(mf)
+    emulator = MultiFidelityEmulator(PCAGPSettings(pca_components=3, optimizer_restarts=1,
+                                                   multifidelity={"model": "linear"}), seed=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator.fit(training)
+    points = mf.latin_hypercube(4, 5)
+    prediction = emulator.predict(points)
+    joint = emulator.joint_covariance(points)
+    for p in range(4):
+        np.testing.assert_allclose(joint[p, :, p, :], prediction.cov[p], rtol=1e-6, atol=1e-12)
+    draws = emulator.sample_component_functions(points, 4000, np.random.default_rng(0))
+    np.testing.assert_allclose(draws.mean(axis=0), prediction.component_mean, atol=0.1 * np.sqrt(
+        prediction.component_var.max()))
+    np.testing.assert_allclose(draws.var(axis=0), prediction.component_var, rtol=0.15)
+    scores, residual = emulator.transform_outputs(training.outputs)
+    np.testing.assert_allclose(emulator.outputs_from_components(scores) + residual * emulator.output_scaling[1],
+                               training.outputs, rtol=1e-10)
+
+
+def test_save_and_load_round_trip(mf, tmp_path):
+    emulator = make_emulator(PCAGPSettings(pca_components=2, optimizer_restarts=0,
+                                           multifidelity={"model": "linear"}), seed=2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator.fit(_example_training(mf))
+    emulator.save(tmp_path / "emulator")
+    loaded = load_emulator(tmp_path / "emulator")
+    assert type(loaded) is MultiFidelityEmulator
+    points = mf.latin_hypercube(5, 1)
+    np.testing.assert_array_equal(loaded.predict(points).cov, emulator.predict(points).cov)
+    plain = PCAGPEmulator(PCAGPSettings(pca_components=2, optimizer_restarts=0), seed=2)
+    plain.fit(_example_training(mf).without_source()).save(tmp_path / "plain")
+    assert type(load_emulator(tmp_path / "plain")) is PCAGPEmulator
+
+
+def test_noisy_runs_at_both_fidelities(mf):
+    """independent_standard_errors: per-run noise at both fidelities is GP observation noise; the emulator
+    predicts the latent target model."""
+    target, source = mf.designs(n_target=16)
+    rng = np.random.default_rng(11)
+    se_t = 0.02 * np.abs(mf.target_model(target)) + 0.003
+    se_s = 0.02 * np.abs(mf.source_model(source)) + 0.003
+    noisy_t = mf.target_model(target) + se_t * rng.standard_normal(se_t.shape)
+    noisy_s = mf.source_model(source) + se_s * rng.standard_normal(se_s.shape)
+    training = _runs(target, noisy_t, "t", _runs(source, noisy_s, "s", se=se_s), se=se_t)
+    settings = PCAGPSettings(pca_components=3, training_noise="independent_standard_errors",
+                             multifidelity={"model": "linear"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(settings, seed=4).fit(training)
+    noise = emulator.metadata()["training_noise"]
+    assert noise["mode"] == "independent_standard_errors" and noise["source_mean_noise_variance_over_output_variance"] > 0
+    _, z = _rmse(emulator, mf, mf.latin_hypercube(300, 9))
+    # Measured: rms z 1.20 against the noise-free target model.
+    assert 0.6 < np.sqrt((z**2).mean()) < 1.6
+    with pytest.raises(PocketknifeError, match="source runs' standard errors"):
+        make_emulator(settings, seed=4).fit(_runs(target, noisy_t, "t", _runs(source, noisy_s, "s"), se=se_t))
+
+
+def test_held_out_points_lose_their_source_counterparts(mf):
+    nested = _example_training(mf, nested=True)
+    held_out = nested.design_ids[:3]
+    kept = [d for d in nested.design_ids if d not in held_out]
+    subset = nested.subset(kept)
+    assert subset.source.n_design == nested.source.n_design - 3
+    assert not np.isclose(subset.source.design[:, None, :], nested.design[:3][None]).all(axis=2).any()
+    keep = _runs(nested.design, nested.outputs, "t", nested.source, drop=False).subset(kept)
+    assert keep.source.n_design == nested.source.n_design
+    # Not nested: nothing to drop.
+    assert _example_training(mf).subset(kept).source.n_design == 60
+
+
+def test_multifidelity_needs_source_runs():
+    settings = PCAGPSettings(pca_components=2, multifidelity={"model": "linear"})
+    X = np.random.default_rng(0).random((6, 2))
+    with pytest.raises(PocketknifeError, match="needs source runs"):
+        make_emulator(settings).fit(_runs(X, np.column_stack([X, X.sum(axis=1)]), "t"))
+    # A held-out fit can lose every source run when the source is small and nested in the held-out points.
+    Y = np.column_stack([X, X.sum(axis=1)])
+    training = _runs(X, Y, "t", _runs(X[:2], 0.9 * Y[:2], "s"))
+    with pytest.raises(PocketknifeError, match="at least 2 source runs; got 0.*source_counterparts"):
+        make_emulator(settings).fit(training.subset(list(training.design_ids[2:])))
+    # The target-only emulator refuses source runs instead of ignoring them.
+    with pytest.raises(PocketknifeError, match="source runs.*must not be ignored"):
+        PCAGPEmulator(settings.model_copy(update={"multifidelity": None})).fit(training)
+
+
+def test_a_source_observable_may_be_constant(tmp_path, mf):
+    """A cheap model may leave an effect out: the observable is then constant over the source runs only."""
+    config_path = _config(tmp_path, lambda c: None)
+    table = config_path.parent / "source_simulations.csv"
+    lines = table.read_text().splitlines()
+    observable = lines[1].split(",")[1]
+    table.write_text("\n".join([lines[0]] + [",".join(line.split(",")[:2] + ["0.0"])
+                                              if line.split(",")[1] == observable else line
+                                              for line in lines[1:]]) + "\n")
+    with pytest.warns(PocketknifeWarning, match=f"{observable}.* constant across these runs"):
+        dataset = load_dataset(load_config(config_path))
+    assert np.all(dataset.source_simulations[:, dataset.observable_ids.index(observable)] == 0.0)
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity={"model": "linear"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(settings, seed=1).fit(dataset.training_data())
+    assert np.all(np.isfinite(emulator.predict(mf.latin_hypercube(5, 2)).mean))
+
+
+# --------------------------------------------------------------------------- configuration
+
+
+def _config(tmp_path, change):
+    example = tmp_path / "mf"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    edit_yaml(example / "config.yaml", change)
+    return example / "config.yaml"
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda c: c["inputs"].pop("source_design"), "inputs.source_design is not given"),
+    (lambda c: c["emulator"]["settings"].pop("multifidelity"), "multifidelity is not set"),
+    (lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear"), "set implementation: emukit"),
+    (lambda c: c["emulator"]["settings"].update(training_noise="correlated_standard_errors"), "phase 2"),
+    (lambda c: c["emulator"]["settings"].update(training_noise="independent_standard_errors")
+     or c["emulator"]["settings"]["multifidelity"].update(implementation="emukit"), "one noise level per fidelity"),
+    (lambda c: c["likelihood"].update(emulator_inflation="cross_validated"), "phase 3"),
+    (lambda c: c["emulator"]["settings"]["multifidelity"].update(samples=50), "nonlinear model only"),
+    # `bpk sensitivity` runs whatever sensitivity.enabled says.
+    (lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear", implementation="emukit")
+     or c.update(sensitivity={"enabled": False, "emulator_draws": 5}), "joint draws"),
+])
+def test_configuration_rules(tmp_path, change, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(_config(tmp_path, change))
+
+
+def test_source_counterparts_need_multifidelity(tmp_path):
+    def change(config):
+        config["emulator"]["settings"].pop("multifidelity")
+        for key in ("source_design", "source_simulations"):
+            config["inputs"].pop(key)
+        config["validation"]["source_counterparts"] = "keep"
+
+    with pytest.raises(ConfigError, match="multifidelity emulation only"):
+        load_config(_config(tmp_path, change))
+    assert Config  # the schema stays importable
+
+
+# --------------------------------------------------------------------------- validation and runs
+
+
+def test_cross_validation_compares_with_the_target_runs_alone(mf):
+    training = _example_training(mf)
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1, multifidelity={"model": "linear"})
+    C = np.diag((0.03 * np.abs(training.outputs.mean(axis=0)) + 0.01) ** 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        metrics, table = cross_validate(training, settings, 4, 1, 2, C)
+    comparison = metrics["multifidelity"]
+    # Measured: typical error ratio 0.21 (RMS 0.13), 11 of 12 points better, log-ratio z = -7.1.
+    assert comparison["verdict"] == "the source runs improve the emulator"
+    assert comparison["typical_error_ratio"] < 0.6
+    assert "target_only_squared_error_over_training_variance" in table
+
+
+def test_a_misleading_source_is_negative_transfer(mf):
+    """A source unrelated to the target (its parameters swapped and its sign flipped) makes the emulator worse."""
+    target, source = mf.designs(n_target=16)
+    misleading = -mf.target_model(source[:, ::-1] * [2.0, 0.5]) ** 2
+    training = _runs(target, mf.target_model(target), "t", _runs(source, misleading, "s"))
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1, multifidelity={"model": "linear"})
+    C = np.diag((0.03 * np.abs(training.outputs.mean(axis=0)) + 0.01) ** 2)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        metrics, _ = cross_validate(training, settings, 4, 1, 2, C)
+    comparison = metrics["multifidelity"]
+    # Measured: typical error ratio 145, no point better with the source runs, log-ratio z = +16.7.
+    assert comparison["verdict"] == "negative transfer" and comparison["typical_error_ratio"] > 10
+    assert any("negative transfer" in str(w.message) for w in caught)
+
+
+@pytest.fixture(scope="module")
+def mf_run(tmp_path_factory):
+    work = tmp_path_factory.mktemp("mf_pipeline")
+    example = work / "example"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
+
+    def change(config):
+        config["run"]["output_root"] = str(work / "results")
+        config["emulator"]["settings"]["optimizer_restarts"] = 1
+        config["inference"]["settings"].update(nwalkers=8, nsteps=120, discard=40)
+        config["predictions"] = {"posterior_draws": 50}
+        config["sensitivity"] = {"samples": 256, "emulator_draws": 2, "draw_samples": 64}
+
+    edit_yaml(example / "config.yaml", change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(example / "config.yaml")
+    return record, example / "config.yaml"
+
+
+def test_a_multifidelity_run(mf_run):
+    record, _ = mf_run
+    run_dir = Path(record.run_dir)
+    for name in ("inputs/source_design.csv", "inputs/source_simulations.csv", "emulator/model.joblib",
+                 "validation/cross_validation.csv", "summary.md"):
+        assert (run_dir / name).is_file(), name
+    assert isinstance(load_emulator(run_dir / "emulator"), MultiFidelityEmulator)
+    assert record.emulator.metadata()["multifidelity"]["n_source"] == 60
+    assert "multifidelity" in record.validation.metrics["cross_validation"]
+    summary = (run_dir / "summary.md").read_text()
+    assert "Multifidelity PCA-GP (builtin, linear model) fitted on 12 target runs" in summary
+    assert "Multifidelity against the target runs alone" in summary
+
+
+def test_closure_is_refused_with_multifidelity(mf_run):
+    _, config = mf_run
+    with pytest.raises(ConfigError, match="phase 3"):
+        run_closure(config, mocks=2)
+
+
+# --------------------------------------------------------------------------- Emukit
+
+
+def _emukit_gpy_kernel(k, p):
+    import GPy
+
+    amplitude, ell = k.k2.k1.constant_value, np.atleast_1d(k.k2.k2.length_scale)
+    kernel = GPy.kern.Bias(p, variance=k.k1.constant_value) + GPy.kern.Matern52(p, variance=amplitude,
+                                                                               lengthscale=ell, ARD=True)
+    return kernel
+
+
+@needs_emukit
+def test_emukit_linear_model_matches_the_builtin_kernel(mf):
+    """Same hyperparameters, same data: Emukit's linear multifidelity GP and the builtin kernel agree."""
+    from emukit.multi_fidelity.kernels import LinearMultiFidelityKernel
+    from emukit.multi_fidelity.models import GPyLinearMultiFidelityModel
+
+    target, source = mf.designs(n_target=7, n_source=20)
+    yT, yS = mf.target_model(target)[:, 2], mf.source_model(source)[:, 2]
+    k_source = _fixed(level_kernel(2), np.log([1.3, 0.4, 0.7]))
+    k_delta = _fixed(level_kernel(2), np.log([0.2, 0.9, 0.5]))
+    rho, noise = 0.85, 1e-8
+    X = np.vstack([_level(source, 0), _level(target, 1)])
+    y = np.concatenate([yS, yT])
+    builtin = _gp(AutoregressiveKernel(k_source, k_delta, rho=rho), X, y, alpha=noise)
+    kernel = LinearMultiFidelityKernel([_emukit_gpy_kernel(k_source, 2), _emukit_gpy_kernel(k_delta, 2)])
+    kernel.scaling_param[:] = rho
+    model = GPyLinearMultiFidelityModel(X, y[:, None], kernel, n_fidelities=2)
+    model.mixed_noise.Gaussian_noise.variance[:] = noise
+    model.mixed_noise.Gaussian_noise_1.variance[:] = noise
+    test = _level(mf.latin_hypercube(25, 2), 1)
+    mean, sd = builtin.predict(test, return_std=True)
+    e_mean, e_var = model.predict_noiseless(test)
+    np.testing.assert_allclose(e_mean[:, 0], mean, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(e_var[:, 0], sd**2, rtol=1e-3, atol=1e-8)
+
+
+@needs_emukit
+@pytest.mark.parametrize("model", ["linear", "nonlinear"])
+def test_emukit_emulators_fit_and_cross_check(mf, model, tmp_path):
+    training = _example_training(mf, n_target=8)
+    test = mf.latin_hypercube(200, 9)
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1,
+                             multifidelity={"model": model, "implementation": "emukit"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(settings, seed=5).fit(training)
+        builtin = make_emulator(settings.model_copy(update={"multifidelity": MultiFidelitySettings()}),
+                                seed=5).fit(training)
+        alone = PCAGPEmulator(settings.model_copy(update={"multifidelity": None}), seed=5).fit(
+            training.without_source())
+    error, z = _rmse(emulator, mf, test)
+    # Measured with 8 target runs, relative RMSE: Emukit linear 0.049, nonlinear 0.050, builtin 0.049, target alone
+    # 0.29; rho: Emukit 1.000, 1.138, 1.084, builtin 1.000, 1.142, 1.084 (the same model with the same bounds).
+    assert error.mean() < 0.3 * _rmse(alone, mf, test)[0].mean()
+    assert error.mean() < 2.0 * _rmse(builtin, mf, test)[0].mean()
+    assert np.all(np.isfinite(z))
+    meta = emulator.metadata()
+    assert meta["method"] == "pca_gp_multifidelity_emukit" and "emukit" in meta["versions"]
+    if model == "linear":
+        np.testing.assert_allclose(meta["multifidelity"]["rho"], builtin.metadata()["multifidelity"]["rho"], rtol=0.05)
+        assert any("upper bound" in hit for gp in meta["gaussian_processes"] for hit in gp["bound_hits"])
+    else:
+        with pytest.raises(PocketknifeError, match="joint"):
+            emulator.joint_covariance(test[:2])
+    emulator.save(tmp_path / "emukit")
+    loaded = load_emulator(tmp_path / "emukit")
+    np.testing.assert_allclose(loaded.predict_marginal(test[:5])[0], emulator.predict_marginal(test[:5])[0],
+                               rtol=1e-6)

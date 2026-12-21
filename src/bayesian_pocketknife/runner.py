@@ -41,6 +41,7 @@ from ._yaml import dump_yaml, load_yaml
 from .config import Config, load_config
 from .data import Dataset, load_dataset
 from .emulator import PCAGPEmulator, output_scale_for
+from .multifidelity import load_emulator, make_emulator
 from .errors import ConfigError, PocketknifeWarning, RunInterrupted, SamplerCheckError
 from .inference import (
     EmceeResult,
@@ -148,6 +149,17 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         "moves": _describe_moves([(m.type, m.weight) for m in config.inference.settings.moves]),
         "on_diagnostic_flags": config.inference.settings.on_diagnostic_flags,
     }
+    if settings.multifidelity is not None:
+        from .multifidelity import nested_fraction
+
+        nested, _ = nested_fraction(dataset.design, dataset.source_design)
+        summary["multifidelity"] = {
+            "model": settings.multifidelity.model,
+            "implementation": settings.multifidelity.implementation,
+            "n_source": dataset.n_source,
+            "nested_target_points": nested,
+            "source_counterparts": config.validation.source_counterparts,
+        }
     if dataset.simulation_se is not None:
         # Typical simulation standard error relative to the measurement standard deviation, per observable.
         ratio = np.median(dataset.simulation_se, axis=0) / dataset.measurement_sd
@@ -658,7 +670,7 @@ def _prepare(record: RunRecord) -> None:
 
     with _stage(record, "emulator"):
         if config.validation.refit_on_all_data:
-            record.emulator = PCAGPEmulator(settings, seed=seeds["emulator_final"]).fit(
+            record.emulator = make_emulator(settings, seed=seeds["emulator_final"]).fit(
                 dataset.training_data(), output_scale_for(settings, dataset.measurement_cov)
             )
         else:
@@ -825,8 +837,8 @@ def _restore(run_dir: Path, provenance: dict[str, Any], started: str) -> RunReco
     config = load_config(run_dir / "config" / "resolved.yaml")
     dataset = load_dataset(config)
     summary = preflight(config, dataset)
-    validation = ValidationResult.load(run_dir / "validation", PCAGPEmulator.load(run_dir / "emulator_validation"))
-    emulator = PCAGPEmulator.load(run_dir / "emulator")
+    validation = ValidationResult.load(run_dir / "validation", load_emulator(run_dir / "emulator_validation"))
+    emulator = load_emulator(run_dir / "emulator")
     coverage = json.loads((run_dir / "coverage.json").read_text())
     previous = provenance.get("packages", {})
     changed = {name: [previous.get(name), version] for name, version in package_versions().items()

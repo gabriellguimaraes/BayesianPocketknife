@@ -1001,7 +1001,8 @@ def run_sensitivity(
 ):
     """`bpk sensitivity`: from a configuration (prior-based, fits the emulator) or from a completed
     run (its emulator and posterior).  Writes ``<output_root>/<run.name>-sensitivity/<timestamp>``."""
-    from .emulator import PCAGPEmulator, output_scale_for
+    from .emulator import output_scale_for
+    from .multifidelity import load_emulator, make_emulator
     from .runner import (
         _archive_inputs,
         _now,
@@ -1048,10 +1049,10 @@ def run_sensitivity(
             _archive_inputs(record)
         with _stage(record, "emulator"):
             if run_dir is not None:
-                emulator = PCAGPEmulator.load(run_dir / "emulator")
+                emulator = load_emulator(run_dir / "emulator")
             else:
                 settings = config.emulator.settings
-                emulator = PCAGPEmulator(settings, seed=record.seeds["emulator_final"]).fit(
+                emulator = make_emulator(settings, seed=record.seeds["emulator_final"]).fit(
                     dataset.training_data(), output_scale_for(settings, dataset.measurement_cov))
                 emulator.save(out_dir / "emulator")
         with _stage(record, "sensitivity"):

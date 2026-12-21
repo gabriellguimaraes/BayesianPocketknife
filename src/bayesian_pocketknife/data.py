@@ -147,6 +147,12 @@ class TrainingData:
     #: value (i, l) is F[i, l] . xi with xi ~ N(0, I_r) shared by all design points, so
     #: Cov(noise_il, noise_jq) = F[i, l] . F[j, q] and |F[i, l]| = output_se[i, l].  None otherwise.
     output_noise_factor: np.ndarray | None = None
+    #: Runs of a cheaper, possibly biased model at the source fidelity (multifidelity emulation, decision
+    #: 43): same parameters and observables, their own design.  These rows are then the target fidelity.
+    source: TrainingData | None = None
+    #: With a source, :meth:`subset` drops the source runs at the parameters of the target points it leaves
+    #: out (validation.source_counterparts: drop), so that held-out points are predicted as new points.
+    drop_source_counterparts: bool = True
 
     def __post_init__(self) -> None:
         n, p, m = len(self.design_ids), len(self.parameter_names), len(self.observable_ids)
@@ -176,6 +182,12 @@ class TrainingData:
                 raise ValueError(
                     f"noise factor has shape {self.output_noise_factor.shape}, expected {(n, m)} + (rank,)"
                 )
+        if self.source is not None:
+            if self.source.source is not None:
+                raise ValueError("source runs cannot have a source of their own (two fidelities only)")
+            if (self.source.parameter_names != self.parameter_names
+                    or self.source.observable_ids != self.observable_ids):
+                raise ValueError("source runs must have the target's parameters and observables, in its order")
 
     @property
     def n_design(self) -> int:
@@ -188,6 +200,10 @@ class TrainingData:
         if unknown:
             raise ValueError(f"unknown design IDs: {_preview(sorted(unknown))}")
         rows = [i for i, d in enumerate(self.design_ids) if d in wanted]
+        source = self.source
+        if source is not None and self.drop_source_counterparts:
+            left_out = [i for i, d in enumerate(self.design_ids) if d not in wanted]
+            source = source.without_points(self.design[left_out])
         return TrainingData(
             design_ids=tuple(self.design_ids[i] for i in rows),
             parameter_names=self.parameter_names,
@@ -198,7 +214,34 @@ class TrainingData:
             output_corr=self.output_corr if self.output_corr is None or self.output_corr.ndim == 2
             else self.output_corr[rows],
             output_noise_factor=None if self.output_noise_factor is None else self.output_noise_factor[rows],
+            source=source,
+            drop_source_counterparts=self.drop_source_counterparts,
         )
+
+    def without_points(self, points: np.ndarray) -> TrainingData:
+        """These runs without those at any of ``points`` (n, n_parameter), matched as in
+        :func:`matching_points`."""
+        if len(points) == 0:
+            return self
+        drop = matching_points(self.design, np.asarray(points, dtype=float)).any(axis=1)
+        return self.subset([d for d, out in zip(self.design_ids, drop) if not out]) if drop.any() else self
+
+    def without_source(self) -> TrainingData:
+        """The target runs alone (for a target-only emulator)."""
+        return TrainingData(design_ids=self.design_ids, parameter_names=self.parameter_names,
+                            observable_ids=self.observable_ids, design=self.design, outputs=self.outputs,
+                            output_se=self.output_se, output_corr=self.output_corr,
+                            output_noise_factor=self.output_noise_factor)
+
+
+def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = 1e-9) -> np.ndarray:
+    """(len(a), len(b)) mask of rows of ``a`` and ``b`` at the same parameters: every coordinate equal within
+    ``tolerance`` times that parameter's range over both."""
+    a, b = np.atleast_2d(a), np.atleast_2d(b)
+    both = np.vstack([a, b])
+    span = np.ptp(both, axis=0)
+    span = np.where(span > 0, span, 1.0)
+    return np.all(np.abs(a[:, None, :] - b[None, :, :]) <= tolerance * span, axis=2)
 
 
 @dataclass(frozen=True, eq=False)
@@ -226,6 +269,14 @@ class Dataset:
     simulation_banks: SimulationReplicates | None = None
     #: Points simulated apart from the design (inputs.validation_*), for closure at validation points.
     validation_points: ValidationPoints | None = None
+    #: Source-fidelity runs (inputs.source_*, multifidelity emulation): design IDs, parameters
+    #: (n_source, n_emulated), values and standard errors (None if deterministic).
+    source_design_ids: tuple[str, ...] | None = None
+    source_design: np.ndarray | None = None
+    source_simulations: np.ndarray | None = None
+    source_simulation_se: np.ndarray | None = None
+    #: validation.source_counterparts: drop (default) or keep a held-out target point's source run.
+    source_counterparts: str = "drop"
     simulation_corr_info: dict[str, Any] | None = None
     covariance_info: dict[str, Any] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
@@ -308,6 +359,16 @@ class Dataset:
         return np.array([self.truth[name] for name in self.parameter_names])
 
     def training_data(self) -> TrainingData:
+        source = None
+        if self.source_design is not None:
+            source = TrainingData(
+                design_ids=self.source_design_ids,
+                parameter_names=self.emulated_names,
+                observable_ids=self.observable_ids,
+                design=self.source_design,
+                outputs=self.source_simulations,
+                output_se=self.source_simulation_se,
+            )
         return TrainingData(
             design_ids=self.design_ids,
             parameter_names=self.emulated_names,
@@ -317,7 +378,13 @@ class Dataset:
             output_se=self.simulation_se,
             output_corr=self.simulation_corr,
             output_noise_factor=self.simulation_noise_factor,
+            source=source,
+            drop_source_counterparts=self.source_counterparts == "drop",
         )
+
+    @property
+    def n_source(self) -> int:
+        return 0 if self.source_design_ids is None else len(self.source_design_ids)
 
     def ordering(self) -> dict[str, list[str]]:
         return {
@@ -634,13 +701,14 @@ def resolve_scale_powers(
     return powers
 
 
-def load_design(path: Path, parameters: Sequence[Parameter]) -> tuple[tuple[str, ...], np.ndarray]:
-    """Read ``design.csv``; return sorted design IDs and the design matrix."""
+def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design") -> tuple[tuple[str, ...], np.ndarray]:
+    """Read ``design.csv`` (or another table of its format, named ``role`` in messages); return sorted design
+    IDs and the design matrix."""
     path = Path(path)
     names = [p.name for p in parameters]
     table = _read_table(
         path,
-        "design",
+        role,
         required=["design_id", *names],
         extra_hint="design columns must be exactly 'design_id' plus the emulated parameters in parameters.yaml "
         "(scale parameters, those with a 'scales' entry, are not part of the design)",
@@ -698,12 +766,15 @@ def load_simulations(
     observable_ids: Sequence[str],
     training_noise: str = "deterministic",
     replicates: bool = False,
+    role: str = "simulations",
+    allow_constant: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Read long-form ``simulations.csv`` into complete (n_design, n_observable) matrices.
 
     Returns the values and, for noisy training data, their standard errors (otherwise None).  With
     ``replicates`` the standard errors are estimated from the replicates instead, and a
-    ``standard_error`` column is rejected.
+    ``standard_error`` column is rejected.  ``allow_constant`` (source runs) turns the error for an
+    observable constant across the runs into a warning.
     """
     path = Path(path)
     if training_noise not in NOISE_MODES:  # pragma: no cover - guarded by the configuration schema
@@ -725,7 +796,7 @@ def load_simulations(
             "correlated_standard_errors with inputs.simulation_correlation). Uncertainty columns are never "
             "discarded silently"
         )
-    table = _read_table(path, "simulations", required=required, extra_hint=hint)
+    table = _read_table(path, role, required=required, extra_hint=hint)
     d_ids = _id_column(table, "design_id", path)
     o_ids = _id_column(table, "observable_id", path)
     _check_known(d_ids, design_ids, path, "design_id")
@@ -762,13 +833,17 @@ def load_simulations(
 
     spread = np.ptp(outputs, axis=0)
     constant = [observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
-    if constant:
+    if constant and allow_constant:
+        # A source model may leave an effect out; the multifidelity emulator scales by both fidelities' spread.
+        _warn(f"{path}: observable(s) {_preview(constant)} are constant across these runs, which carry no "
+              "information on how they vary")
+    elif constant:
         raise InputError(
             f"{path}: observable(s) {_preview(constant)} are constant across the design and cannot be "
             "standardized or emulated; remove them from observables.csv and the other tables"
         )
     scale = np.max(np.abs(outputs), axis=0)
-    tiny = [observable_ids[j] for j in np.flatnonzero(spread <= 1e-10 * scale)]
+    tiny = [observable_ids[j] for j in np.flatnonzero((spread > 0.0) & (spread <= 1e-10 * scale))]
     if tiny:
         _warn(f"observable(s) {_preview(tiny)} vary by less than 1e-10 relative to their magnitude")
     return _readonly(outputs), (None if output_se is None else _readonly(output_se))
@@ -1423,6 +1498,13 @@ def load_dataset(config: Config) -> Dataset:
     if "validation_design" in paths:
         validation_points = load_validation_points(paths["validation_design"], paths["validation_simulations"],
                                                    paths["validation_replicates"], parameters, observable_ids)
+    source_ids = source_design = source_simulations = source_se = None
+    if "source_design" in paths:
+        source_ids, source_design = load_design(paths["source_design"], [p for p in parameters if not p.is_scale],
+                                                role="source design")
+        source_simulations, source_se = load_simulations(paths["source_simulations"], source_ids, observable_ids,
+                                                         training_noise, role="source simulations",
+                                                         allow_constant=True)
     return Dataset(
         parameters=parameters,
         design_ids=design_ids,
@@ -1439,6 +1521,11 @@ def load_dataset(config: Config) -> Dataset:
         simulation_replicates=replicates,
         simulation_banks=banks,
         validation_points=validation_points,
+        source_design_ids=source_ids,
+        source_design=source_design,
+        source_simulations=source_simulations,
+        source_simulation_se=source_se,
+        source_counterparts=config.validation.source_counterparts,
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,
         sources=paths,

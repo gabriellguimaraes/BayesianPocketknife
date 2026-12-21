@@ -33,6 +33,7 @@ from .emulator import (
     output_scale_for,
 )
 from .errors import ConfigError, PocketknifeWarning
+from .multifidelity import make_emulator, target_only_settings
 
 #: Heuristic thresholds (recorded in outputs).
 THRESHOLDS = {
@@ -45,6 +46,8 @@ THRESHOLDS = {
     "cv_likelihood_chi2_excess_max": 0.10,
     "cv_likelihood_chi2_excess_z_min": 3.0,
     "cv_inflation_factor_max": 1.2,
+    # Multifidelity against target-only cross-validated errors: |z| of the paired difference for a verdict.
+    "multifidelity_difference_z": 2.0,
     # Two-sided normal quantile of the factor interval at validation points (95 %).
     "validation_factor_interval_z": 1.96,
 }
@@ -247,7 +250,7 @@ def validate_holdout(
     """Fit on a holdout training subset and evaluate predictions on the held-out points."""
     train_ids, test_ids = holdout_split(training.design_ids, fraction, split_seed)
     train, test = training.subset(train_ids), training.subset(test_ids)
-    emulator = PCAGPEmulator(settings, seed=fit_seed).fit(train, output_scale_for(settings, measurement_cov))
+    emulator = make_emulator(settings, seed=fit_seed).fit(train, output_scale_for(settings, measurement_cov))
     # With noise correlated between design points, the held-out values' noise is correlated with the
     # training noise: predict the noisy values themselves, given the noisy training values.
     shared = test.output_noise_factor is not None
@@ -418,6 +421,8 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
     shared = training.output_noise_factor is not None
     C = np.asarray(measurement_cov)
     ids = np.array(training.design_ids)
+    spread = training.outputs.std(axis=0, ddof=1)
+    spread = np.where(spread > 0, spread, 1.0)
     rows: list[dict[str, Any]] = []
     terms: list[DirectionTerms] = []
     term_folds: list[int] = []
@@ -426,7 +431,7 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
         noise_split and shared and emulator_uncertainty) else None
     for k in range(folds):
         test = np.flatnonzero(fold == k)
-        emulator = PCAGPEmulator(settings, seed=int(seeds[k])).fit(training.subset(ids[fold != k].tolist()),
+        emulator = make_emulator(settings, seed=int(seeds[k])).fit(training.subset(ids[fold != k].tolist()),
                                                                    output_scale)
         factor = training.output_noise_factor[test] if shared else None
         prediction = emulator.predict(training.design[test], noise_factor=factor)
@@ -454,6 +459,7 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
                 "emulator_term_observed": float(e @ A @ e),
                 "emulator_term_expected": float(np.trace(AS)),
                 "emulator_term_variance": float(2 * np.trace(AS @ AS)),
+                "squared_error_over_training_variance": float(np.mean((e / spread) ** 2)),
             })
             if emulator_uncertainty:
                 # With shared noise the prediction is of the noisy value and its covariance includes the
@@ -469,6 +475,60 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
                 split["share_targets"].append(_noise_share(prediction.cov[j], target_noise[j], J[j], C))
                 split["share_latent"].append(_noise_share(latent[j], latent_noise[j], J[j], C))
     return rows, terms, np.array(term_folds, dtype=int), ignored, split
+
+
+def _target_only_comparison(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
+                            table: pd.DataFrame) -> dict[str, Any]:
+    """Multifidelity emulation against the target runs alone, on the same folds (decision 43).
+
+    Paired over design points: the log ratio of their squared errors (over the training variance, mean
+    over observables), whose mean over points, over its standard error, is the test statistic; the
+    log keeps a few large errors from swamping the comparison.  A significant excess is negative
+    transfer, and warned about.  Adds the target-only errors to ``table`` (as a column)."""
+    rows = _cross_validation_pass(training.without_source(), target_only_settings(settings), folds, split_seed,
+                                  fit_seed, measurement_cov, emulator_uncertainty, {})[0]
+    alone = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
+    key = "squared_error_over_training_variance"
+    table[f"target_only_{key}"] = alone[key].to_numpy()
+    with_source, without = table[key].to_numpy(), alone[key].to_numpy()
+    tiny = np.finfo(float).tiny
+    log_ratio = np.log(np.maximum(with_source, tiny)) - np.log(np.maximum(without, tiny))
+    n = len(log_ratio)
+    se = float(log_ratio.std(ddof=1) / np.sqrt(n)) if n > 1 else 0.0
+    z = float(log_ratio.mean() / se) if se > 0 else None
+    bound = THRESHOLDS["multifidelity_difference_z"]
+    out: dict[str, Any] = {
+        "n_source": training.source.n_design,
+        "source_counterparts": "drop" if training.drop_source_counterparts else "keep",
+        "mean_squared_error_over_training_variance": float(with_source.mean()),
+        "target_only_mean_squared_error_over_training_variance": float(without.mean()),
+        "error_ratio": float(np.sqrt(with_source.mean() / without.mean())) if without.mean() > 0 else None,
+        "typical_error_ratio": float(np.exp(0.5 * log_ratio.mean())),
+        "log_ratio_z": z,
+        "points_better_with_source": int(np.sum(log_ratio < 0)),
+        "n_points": n,
+        "likelihood_chi2_per_observable": float(table["likelihood_chi2_per_observable"].mean()),
+        "target_only_likelihood_chi2_per_observable": float(alone["likelihood_chi2_per_observable"].mean()),
+        "note": "the same folds, fitted with and without the source runs (held-out target points' source "
+        "counterparts " + ("dropped" if training.drop_source_counterparts else "kept") + "). Per point, the "
+        "squared error over the training variance (mean over observables). error_ratio: RMS error with over "
+        "without the source runs; typical_error_ratio: the same from the geometric mean of the per-point "
+        "ratios; log_ratio_z: the mean per-point log ratio over its standard error (negative: the source runs "
+        "help). Points share their fold's emulator, so z is approximate",
+    }
+    if z is not None and z >= bound:
+        out["verdict"] = "negative transfer"
+        out["warning"] = (
+            f"the multifidelity emulator's cross-validated errors are larger than the target runs' alone (typical "
+            f"error ratio {out['typical_error_ratio']:.2f}, z = {z:.1f}): the source runs make the emulator worse "
+            "here (negative transfer). Check the source model, or emulate the target runs alone"
+        )
+        _warn(out["warning"])
+    elif z is not None and z <= -bound:
+        out["verdict"] = "the source runs improve the emulator"
+    else:
+        out["verdict"] = "no significant difference"
+    return out
 
 
 def _noise_share(cov: np.ndarray, noise_cov: np.ndarray, jacobian: np.ndarray, C: np.ndarray) -> float:
@@ -575,6 +635,9 @@ def cross_validate(
     metrics["emulator_inflation"] = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation)
     if split is not None:
         metrics["emulator_inflation"]["shared_noise"] = _noise_model_split(split, term_folds, C, folds)
+    if training.source is not None:
+        metrics["multifidelity"] = _target_only_comparison(training, settings, folds, split_seed, fit_seed,
+                                                           measurement_cov, emulator_uncertainty, table)
     if "warning" in metrics["emulator_inflation"]:
         _warn(metrics["emulator_inflation"]["warning"])
     if ignored:

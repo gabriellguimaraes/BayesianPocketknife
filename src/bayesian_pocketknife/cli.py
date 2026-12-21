@@ -19,6 +19,11 @@ def _print_check(result) -> None:
         print(f"  scale parameter {name} (not emulated): multiplies {'; '.join(terms)}")
     print(f"  observables: {s['n_observable']}")
     print(f"  design points: {s['n_design']} ({s['n_train']} training / {s['n_test']} held out)")
+    if "multifidelity" in s:
+        mf = s["multifidelity"]
+        print(f"  source runs (multifidelity, {mf['model']} model, {mf['implementation']}): {mf['n_source']}; "
+              f"target points with a source run: {mf['nested_target_points']}; held-out points' source runs: "
+              f"{'dropped' if mf['source_counterparts'] == 'drop' else 'kept'}")
     print(f"  PCA components: {s['pca_components']}")
     print(f"  training noise: {s['training_noise']}")
     print(f"  output scaling before PCA: {s['output_scaling']}")

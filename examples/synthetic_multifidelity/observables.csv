@@ -1,0 +1,10 @@
+observable_id,label,unit,group,x
+curve_00,Curve at x=0,dimensionless,curve,0
+curve_01,Curve at x=0.25,dimensionless,curve,0.25
+curve_02,Curve at x=0.5,dimensionless,curve,0.5
+curve_03,Curve at x=0.75,dimensionless,curve,0.75
+curve_04,Curve at x=1,dimensionless,curve,1
+curve_05,Curve at x=1.25,dimensionless,curve,1.25
+curve_06,Curve at x=1.5,dimensionless,curve,1.5
+curve_07,Curve at x=1.75,dimensionless,curve,1.75
+scalar_a,Scalar A,arbitrary,scalar,

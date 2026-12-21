@@ -394,11 +394,25 @@ def _section_emulator(record: RunRecord) -> list[str]:
     meta = record.emulator.metadata()
     pca, trunc = meta["pca"], meta["truncation"]
     lines = ["## Emulator", ""]
+    mf = meta.get("multifidelity")
+    if mf:
+        lines.append(
+            f"Multifidelity PCA-GP ({mf['implementation']}, {mf['model']} model) fitted on {mf['n_target']} target "
+            f"runs (the design) and {mf['n_source']} source runs ({mf['nested_target_points']} of the target points "
+            f"also have a source run); one PCA basis for both fidelities, whose {pca['n_components']} components "
+            f"retain {_fmt(pca['target_retained_variance_fraction'], 6)} of the target runs' scaled variance. "
+            + ("Per component, rho (source coefficient) " + ", ".join(_fmt(r, 3) for r in mf["rho"])
+               + ("" if None in mf["source_share_of_target_variance"] else "; source share of the target variance "
+                  + ", ".join(_fmt(r, 3) for r in mf["source_share_of_target_variance"])) + "."
+               if None not in mf["rho"] else "")
+        )
+        lines.append("")
     lines.append(
-        f"scikit-learn PCA-GP fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
-        f"{_fmt(pca['retained_variance_fraction'], 6)} of the scaled output variance "
-        f"(output scaling: `{record.config.emulator.settings.output_scaling}`). "
-        f"Truncation covariance (training residuals): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
+        (f"Output scaling: `{record.config.emulator.settings.output_scaling}`. " if mf else
+         f"scikit-learn PCA-GP fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
+         f"{_fmt(pca['retained_variance_fraction'], 6)} of the scaled output variance "
+         f"(output scaling: `{record.config.emulator.settings.output_scaling}`). ")
+        + f"Truncation covariance (training residuals): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
         f"rank {trunc['rank']}. GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
     )
     noise = meta["training_noise"]
@@ -423,6 +437,19 @@ def _section_emulator(record: RunRecord) -> list[str]:
         )
     rows, notes = [], []
     for gp in meta["gaussian_processes"]:
+        if "rho" in gp:  # multifidelity: the source GP, rho and the discrepancy GP
+            row = {"component": gp["component"], "source variance (normalized)": gp["signal_variance_normalized"],
+                   "rho": gp["rho"]}
+            row.update({f"source length scale {k}": v for k, v in gp["length_scales_unit_inputs"].items()})
+            if gp.get("discrepancy_variance_normalized") is not None:
+                row["discrepancy variance (normalized)"] = gp["discrepancy_variance_normalized"]
+                row.update({f"discrepancy length scale {k}": v
+                            for k, v in gp["discrepancy_length_scales_unit_inputs"].items()})
+            row["log marginal likelihood"] = gp["log_marginal_likelihood"]
+            row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
+            rows.append({key: value for key, value in row.items() if value is not None})  # Emukit nonlinear
+            notes += gp.get("notes", [])
+            continue
         row = {"component": gp["component"], "signal variance (normalized)": gp["signal_variance_normalized"]}
         if "training_noise_fraction_of_score_variance" in gp:
             row["noise / score variance"] = gp["training_noise_fraction_of_score_variance"]
@@ -520,6 +547,18 @@ def _section_validation(record: RunRecord) -> list[str]:
                     f"{_fmt(split['noise_model_share_targets'], 2)} for the held-out values, "
                     f"{_fmt(split['noise_model_share_latent'], 2)} for the latent output)."
                 )
+        mf = cv.get("multifidelity")
+        if mf:
+            lines.append(
+                f"- Multifidelity against the target runs alone (same folds; {mf['n_source']} source runs, held-out "
+                f"points' source counterparts {'dropped' if mf['source_counterparts'] == 'drop' else 'kept'}): "
+                f"error ratio {_fmt(mf['typical_error_ratio'], 3)} typical, {_fmt(mf['error_ratio'], 3)} RMS "
+                f"({mf['points_better_with_source']} of {mf['n_points']} points better with the source runs; "
+                f"paired log-ratio z = {_fmt(mf['log_ratio_z'], 2)}), likelihood "
+                f"chi2/m {_fmt(mf['likelihood_chi2_per_observable'], 3)} against "
+                f"{_fmt(mf['target_only_likelihood_chi2_per_observable'], 3)}: "
+                + (f"**{mf['verdict']}**." if "warning" in mf else f"{mf['verdict']}.")
+            )
         if "caveat" in cv:
             lines.append(f"- **Caveat:** {cv['caveat']}.")
     columns = ["observable_id", "rmse_over_training_sd", "rms_z", "within_2sd", "n_test",

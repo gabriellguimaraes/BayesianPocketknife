@@ -56,6 +56,37 @@ class InputsConfig(_Section):
     validation_design: str | None = None
     validation_simulations: str | None = None
     validation_replicates: str | None = None
+    #: Runs of a cheaper, possibly biased model at the source fidelity, for multifidelity emulation
+    #: (emulator.settings.multifidelity, decision 43): their parameters (the columns of design.csv, their own
+    #: points, nested in the target design or not) and their values (the format of simulations.csv, with a
+    #: standard_error column when the training noise needs one).  design.csv and simulations.csv stay the
+    #: target fidelity, at which the analysis is made.
+    source_design: str | None = None
+    source_simulations: str | None = None
+
+
+class MultiFidelitySettings(_Section):
+    """Multifidelity emulation (decision 43): source runs (inputs.source_*) help emulate the target."""
+
+    #: linear: autoregressive co-kriging per PCA component, target(x) = rho source(x) + delta(x)
+    #: (Kennedy and O'Hagan).  nonlinear: target(x) = g(x, source(x)) (NARGP, Perdikaris et al. 2017;
+    #: implementation emukit only).
+    model: Literal["linear", "nonlinear"] = "linear"
+    #: builtin: BPK's own kernel on scikit-learn (training noise: deterministic or
+    #: independent_standard_errors).  emukit: Emukit's models (optional dependency,
+    #: pip install bayesian-pocketknife[emukit]; deterministic training data only).
+    implementation: Literal["builtin", "emukit"] = "builtin"
+    #: Monte Carlo samples per prediction of the nonlinear model (Emukit's n_samples).
+    samples: Annotated[int, Field(ge=10)] = 100
+
+    @model_validator(mode="after")
+    def _check_model(self) -> MultiFidelitySettings:
+        if self.model == "nonlinear" and self.implementation != "emukit":
+            raise ValueError("the nonlinear multifidelity model is Emukit's: set implementation: emukit")
+        # Defaults are tolerated: saved settings and resolved configurations hold every field.
+        if self.samples != type(self).model_fields["samples"].default and self.model != "nonlinear":
+            raise ValueError("samples applies to the nonlinear model only; remove it")
+        return self
 
 
 class PCAGPSettings(_Section):
@@ -75,6 +106,26 @@ class PCAGPSettings(_Section):
     ] = "deterministic"
     truncation_error: Literal["training_residual"] = "training_residual"
     jitter: Annotated[float, Field(gt=0.0, lt=1.0)] = 1.0e-8
+    #: Multifidelity emulation with source runs (inputs.source_design, inputs.source_simulations); None: the
+    #: design's runs only.
+    multifidelity: MultiFidelitySettings | None = None
+
+    @model_validator(mode="after")
+    def _check_multifidelity(self) -> PCAGPSettings:
+        mf = self.multifidelity
+        if mf is None:
+            return self
+        supported = ("deterministic",) if mf.implementation == "emukit" else (
+            "deterministic", "independent_standard_errors")
+        if self.training_noise not in supported:
+            raise ValueError(
+                f"training_noise {self.training_noise!r} is not supported with multifidelity emulation "
+                f"(implementation {mf.implementation}): use one of {list(supported)}"
+                + ("; Emukit's models take one noise level per fidelity, not per-point standard errors"
+                   if mf.implementation == "emukit" else "; noise correlated between observables or design "
+                   "points comes later (decision 43, phase 2)")
+            )
+        return self
 
 
 class EmulatorConfig(_Section):
@@ -89,6 +140,10 @@ class ValidationConfig(_Section):
     seed: NonNegInt
     refit_on_all_data: bool = True
     cross_validation_folds: Annotated[int, Field(ge=2)] | None = 5
+    #: With multifidelity emulation: whether a held-out target point's source run at the same parameters is
+    #: dropped from the training runs (drop: the point is predicted as at a new parameter point, the task
+    #: inference faces) or kept.  Applies to the holdout, the cross-validation and closure folds.
+    source_counterparts: Literal["drop", "keep"] = "drop"
 
 
 class LikelihoodConfig(_Section):
@@ -312,6 +367,26 @@ class Config(_Section):
         if self.closure.truths == "validation_points" and self.closure.held_out_banks:
             raise ValueError("closure.held_out_banks applies to design-point mocks; with closure.truths "
                              "'validation_points' the mocks' noise comes from their own replicates: remove it")
+        multifidelity = self.emulator.settings.multifidelity
+        sources = [name for name in ("source_design", "source_simulations") if getattr(self.inputs, name) is not None]
+        if multifidelity is not None and len(sources) < 2:
+            missing = ", ".join(f"inputs.{n}" for n in ("source_design", "source_simulations") if n not in sources)
+            raise ValueError(f"emulator.settings.multifidelity is set but {missing} is not given; supply the source "
+                             "runs' design and simulations")
+        if multifidelity is None and sources:
+            raise ValueError(f"{', '.join(f'inputs.{n}' for n in sources)} is given but emulator.settings."
+                             "multifidelity is not set; add it (for example multifidelity: {model: linear}) to use "
+                             "the source runs, or remove the file entries")
+        if multifidelity is None and self.validation.source_counterparts != "drop":
+            raise ValueError("validation.source_counterparts applies to multifidelity emulation only; remove it")
+        if multifidelity is not None and self.likelihood.emulator_inflation == "cross_validated":
+            raise ValueError("likelihood.emulator_inflation 'cross_validated' is not available with multifidelity "
+                             "emulation yet (decision 43, phase 3); the cross-validation still reports the factor")
+        # Whatever sensitivity.enabled says: `bpk sensitivity` runs the analysis regardless.
+        if (multifidelity is not None and multifidelity.model == "nonlinear"
+                and self.sensitivity.emulator_draws > 0):
+            raise ValueError("sensitivity.emulator_draws needs joint draws of the emulator, which the nonlinear "
+                             "multifidelity model does not give: set it to 0")
         if self.likelihood.emulator_inflation == "cross_validated" and self.validation.cross_validation_folds is None:
             raise ValueError(
                 "likelihood.emulator_inflation is 'cross_validated' but validation.cross_validation_folds is null; "
