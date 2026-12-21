@@ -1124,7 +1124,9 @@ def _validation_emulator(record: ClosureRecord) -> tuple[dict, dict]:
             _write_json(run_dir / "closure" / "ignored_shared_noise_error.json", record.ignored_noise)
             warnings.warn(f"closure: {_ignored_message(record)}", PocketknifeWarning, stacklevel=1)
     with _stage(record, "validation_points"):
-        record.point_check = validation_point_check(emulator, dataset, applied)
+        # Without the emulator uncertainty the likelihood gives the emulator covariance factor 0.
+        in_likelihood = applied if config.likelihood.emulator_uncertainty else 0.0
+        record.point_check = validation_point_check(emulator, dataset, in_likelihood)
         table = pd.DataFrame(record.point_check["points"])
         table.insert(1, "mock", record.folds["mock"].to_numpy())
         table.to_csv(run_dir / "closure" / "validation_points.csv", index=False)
@@ -1379,7 +1381,9 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
         f"- Without inflation: chi2 {joint['chi2_observed']:.1f} against {joint['chi2_expected']:.1f} expected "
         f"(sd {joint['chi2_sd']:.1f}, excess z {_fmt(joint['excess_z'], 3)}).",
         f"- Factor on the emulator covariance that the points need: {factor}.",
-        f"- At the factor the likelihood applies ({check['applied_factor']:.3g}): chi2 {at['chi2_observed']:.1f} "
+        f"- At the factor the likelihood applies ({check['applied_factor']:.3g}"
+        + ("; it leaves out the emulator uncertainty" if check["applied_factor"] == 0 else "")
+        + f"): chi2 {at['chi2_observed']:.1f} "
         f"against {at['chi2_expected']:.1f} (excess z {_fmt(at['excess_z'], 3)}).",
         f"- Treated as independent points instead: chi2 {independent['chi2_observed']:.1f} against "
         f"{independent['chi2_expected']:.1f} (excess z {_fmt(independent['excess_z'], 3)}), factor "

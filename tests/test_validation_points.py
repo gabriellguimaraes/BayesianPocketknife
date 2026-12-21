@@ -30,7 +30,7 @@ from bayesian_pocketknife.closure import (
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator, output_scale_for
-from bayesian_pocketknife.errors import ConfigError, InputError
+from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeWarning
 from bayesian_pocketknife.runner import derive_seeds
 from bayesian_pocketknife.validation import (
     DirectionTerms,
@@ -68,11 +68,22 @@ def _write_h5(path, ids, observables, replicates, kind="banks"):
             handle.attrs["kind"] = kind
 
 
-def write_validation_points(crn, out: Path, n: int = N_POINTS, replicates: int = N_REPLICATES, seed: int = 4242):
-    """Validation points of the CRN example: their own Latin hypercube and their own random numbers
-    (banks seeded apart from the design's), written next to the example's files."""
+def validation_banks(crn, points, replicates: int = N_REPLICATES, seed: int = 4242, shared: bool = False):
+    """Banks at the validation points, (n, m, R): each point with random numbers of its own (seeded apart
+    from the design's and from each other's), or with ``shared`` the same ones at every point, as the
+    design's common random numbers."""
+    if shared:
+        return crn.simulate_replicates(points, replicates, seed=seed)
+    return np.concatenate([crn.simulate_replicates(points[i:i + 1], replicates, seed=[seed, i])
+                           for i in range(len(points))])
+
+
+def write_validation_points(crn, out: Path, n: int = N_POINTS, replicates: int = N_REPLICATES, seed: int = 4242,
+                            shared: bool = False):
+    """Validation points of the CRN example: their own Latin hypercube and their own random numbers,
+    written next to the example's files."""
     points = crn.design_points(n, seed=77)
-    banks = crn.simulate_replicates(points, replicates, seed=seed)
+    banks = validation_banks(crn, points, replicates, seed, shared)
     ids = [f"v{i:02d}" for i in range(n)]
     rows = ["design_id," + ",".join(p[0] for p in crn.PARAMETERS)]
     rows += [f"{d}," + ",".join(repr(float(v)) for v in x) for d, x in zip(ids, points)]
@@ -128,7 +139,7 @@ def test_validation_points_are_read_with_their_noise(val_dir, crn):
     dataset = _dataset(val_dir)
     points = dataset.validation_points
     expected = crn.design_points(N_POINTS, seed=77)
-    banks = crn.simulate_replicates(expected, N_REPLICATES, seed=4242)
+    banks = validation_banks(crn, expected)
     assert points.ids == tuple(f"v{i:02d}" for i in range(N_POINTS))
     np.testing.assert_allclose(points.design, expected)
     np.testing.assert_allclose(points.simulations, banks.mean(axis=2), rtol=1e-15)
@@ -136,6 +147,17 @@ def test_validation_points_are_read_with_their_noise(val_dir, crn):
     i = 3
     np.testing.assert_allclose(points.noise_cov[i], np.cov(banks[i]) / N_REPLICATES, rtol=1e-10)
     assert points.info["kind"] == "banks" and points.info["n_replicates"] == N_REPLICATES
+    # Measured: 0.013 median (independent points: about +-0.024).
+    assert abs(points.info["noise_correlation_between_points"]["median"]) < 0.08
+
+
+def test_noise_shared_between_validation_points_warns(val_dir, crn):
+    """The same random numbers at every validation point (the design's CRN scheme reused) make their
+    noise correlate (0.92 here), which the joint check and the shared-error tests take as independent."""
+    write_validation_points(crn, val_dir, shared=True)
+    with pytest.warns(PocketknifeWarning, match="correlated between points"):
+        dataset = load_dataset(load_config(val_dir / "config.yaml"))
+    assert dataset.validation_points.info["noise_correlation_between_points"]["median"] > 0.8
 
 
 def test_bootstrap_replicates_give_their_own_covariance(val_dir):
@@ -307,10 +329,10 @@ def test_the_joint_check_is_calibrated_and_the_independent_one_is_not(val_dir):
                 factors.append(solve_inflation([terms], C_joint))
                 interval = factor_interval(terms, C_joint)
                 covered.append(interval["lower"] <= a <= interval["upper"])
-        # Measured (a = 1 / 2.5): joint z mean -0.01 / -0.06, sd 1.03 / 0.99; as independent points sd
-        # 1.61 / 1.56 (the points' errors correlate 0.75 here); interval coverage 40 and 38 of 40. One
-        # draw's factor is noisy and skewed (median 0.64 / 2.08, 16-84 % 0.24-1.93 / 1.13-4.77), which is
-        # why the report leads with the interval.
+        # Measured (a = 1 / 2.5): joint z mean 0.01 / -0.06, sd 1.02 / 1.00; as independent points sd
+        # 1.58 / 1.59 (the emulator errors of one observable correlate 0.66 between points on average);
+        # interval coverage 39 and 38 of 40. One draw's factor is noisy and skewed (median 0.69 / 2.21,
+        # 16-84 % 0.27-2.12 / 1.24-4.59), which is why the report leads with the interval.
         assert abs(np.mean(z_joint)) < 0.3 and 0.75 < np.std(z_joint) < 1.3
         assert np.std(z_single) > 1.3
         assert 0.35 * a < np.median(factors) < 1.6 * a
@@ -382,10 +404,10 @@ def test_shared_error_tests_are_calibrated_and_independent_mocks_are_not(val_dir
             joint_chi2.append(tests["joint"]["chi2"])
             joint_p.append(tests["joint"]["p_value"])
         bias_z, spread_p, independent_z = np.array(bias_z), np.array(spread_p), np.array(independent_z)
-        # Measured (a = 1 / 3): bias z mean within 0.02, sd 0.99, 1.05 / 0.98, 1.04 (theta_1, theta_2);
-        # independent-mocks z sd 2.13, 1.34 / 2.85, 1.47 (theta_1's errors correlate 0.19 / 0.34 between
-        # mocks on average: 3.6 / 2.5 effective mocks of 10); spread p < 0.1 in 7-10 % of draws; joint
-        # chi2 mean 2.03 / 2.01 on 2, p < 0.1 in 10 / 11 %.
+        # Measured (a = 1 / 3): bias z mean within 0.03, sd 1.00, 1.05 / 1.00, 1.03 (theta_1, theta_2);
+        # independent-mocks z sd 2.07, 1.34 / 2.81, 1.52 (theta_1's errors correlate 0.19 / 0.33 between
+        # mocks on average: 3.7 / 2.5 effective mocks of 10); spread p < 0.1 in 6.5-11 % of draws; joint
+        # chi2 mean 2.05 / 2.05 on 2, p < 0.1 in 9.5 / 11 %.
         assert np.all(np.abs(bias_z.mean(axis=0)) < 0.2)
         assert np.all((0.85 < bias_z.std(axis=0)) & (bias_z.std(axis=0) < 1.15))
         assert independent_z[:, 0].std() > 1.6
@@ -462,6 +484,24 @@ def test_closure_at_validation_points_end_to_end(val_dir, tmp_path, capsys):
     assert 1.0 <= shared["bias"]["effective_mocks"] and shared["spread"]["degrees_of_freedom"] > 0
     assert "uniformity_verdict" in calibration["quantities"]["joint"]
     assert "effective mocks" in summary and "shared-error tests" in summary
+
+
+def test_without_emulator_uncertainty_the_check_is_judged_at_factor_zero(val_dir):
+    """The likelihood then gives the emulator covariance factor 0, not 1: that is the factor the check
+    tests, and it lies below any interval."""
+    def change(config):
+        config["likelihood"].update(emulator_uncertainty=False)
+        config["closure"].update(mocks=2)
+
+    edit_yaml(val_dir / "config.yaml", change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_closure(val_dir / "config.yaml")
+    check = record.point_check
+    assert check["applied_factor"] == 0.0
+    assert check["joint"]["at_applied_factor"]["chi2_expected"] < check["joint"]["chi2_expected"]
+    assert len(check["flags"]) == 1 and "overconfident" in check["flags"][0]
+    assert "leaves out the emulator uncertainty" in (record.run_dir / "summary.md").read_text()
 
 
 def test_bpk_validate_reads_the_validation_points(val_dir, capsys):

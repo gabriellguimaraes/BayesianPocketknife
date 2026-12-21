@@ -975,20 +975,26 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   bias. The coverages and the uniformity p-values are still shown, without verdicts
   (`calibration.json` keeps theirs as `uniformity_verdict`).
 
-On the synthetic CRN example (10 points whose errors correlate 0.75), residuals drawn from the
-emulator's own joint error model give a joint excess z with mean 0 and sd 1.0, and the 95 %
-interval covers the true factor 78 times in 80; treated as independent points the same z has
-sd 1.6. One draw of the factor is noisy and skewed (at a true factor 1: median 0.64, 16–84 %
-0.24–1.9), so read the interval. For the mocks (their linearized analyses, with data drawn the
-same way), the shared-error bias z has sd 0.98–1.05, and the spread and joint p-values are
-uniform. With the standard error of independent mocks the same z has sd 1.3–2.9: the first
-parameter's 10 mocks are worth 2.5–3.6 independent ones.
+On the synthetic CRN example (10 points; the emulator's errors in one observable correlate 0.66
+between points on average), residuals drawn from the emulator's own joint error model give a
+joint excess z with mean 0 and sd 1.0, and the 95 % interval covers the true factor 77 times in
+80; treated as independent points the same z has sd 1.6. One draw of the factor is noisy and
+skewed (at a true factor 1: median 0.69, 16–84 % 0.27–2.1), so read the interval. For the mocks
+(their linearized analyses, with data drawn the same way), the shared-error bias z has sd
+1.00–1.05, and the spread and joint p-values are uniform. With the standard error of independent
+mocks the same z has sd 1.3–2.8: the first parameter's 10 mocks are worth 2.5–3.7 independent
+ones.
 
-The points' noise must be independent of the design's and of each other's; BPK cannot check
-that. Every point uses the configuration's measurement covariance, and each point's noise
-covariance is estimated from its replicates (use more replicates than observables).
+The points' noise must be independent of the design's and of each other's: simulate each point
+with random numbers of its own, not the design's common random numbers. BPK cannot check
+independence from the design. Between the points, it warns when the replicates correlate
+(median over observables of the mean correlation between points above 0.1 and 4 sd of
+independent points), as when every point reuses one bank's random numbers. Bootstrap replicates
+resampled separately per point cannot show this. Every point uses the configuration's measurement
+covariance, and each point's noise covariance is estimated from its replicates (use more replicates
+than observables).
 
-## Statistical model## Statistical model
+## Statistical model
 
 Notation: θ is the parameter vector, y the vector of m observables, and d the measurement.
 

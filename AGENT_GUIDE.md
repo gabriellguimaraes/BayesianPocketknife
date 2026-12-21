@@ -94,7 +94,7 @@ parameters:
 | `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
 | `validation_design.csv` | `closure.truths: validation_points` only: the columns of `design.csv`, for points simulated apart from the design with random numbers of their own. Every point must lie inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value` (no `standard_error`), every point × observable |
-| `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates |
+| `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates. The points need random numbers of their own: replicates correlated between points warn (`correlated between points`) |
 
 **Producing inputs.** `hic_observables.write_bpk_inputs(result, directory, noise=...)` writes
 `simulations.csv`, `observables.csv` (with `group`) and the correlation file; its `noise`
@@ -499,7 +499,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   uses, away from the design. Closure ignores the measured values but needs the measurement
   errors.
 - **Validation points share the emulator's error.** Their mocks use one emulator, so their
-  coverages are correlated; with CRN the errors at different points correlate strongly (0.4–0.75
+  coverages are correlated; with CRN the errors at different points correlate strongly (0.4–0.7
   in the tests and on a heavy-ion campaign). Judge the emulator by the joint check
   (`validation_check.json` `joint`), not by the `as_independent_points` numbers, and the mocks
   by their verdicts, which come from the shared-error tests. The coverages, binomial bands and

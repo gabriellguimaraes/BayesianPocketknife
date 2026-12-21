@@ -64,6 +64,9 @@ REPLICATE_KINDS = ("banks", "bootstrap")
 MIN_REPLICATES_PER_DESIGN_POINT = 3
 #: A simulated value further than this many standard errors from its replicates' mean is reported.
 REPLICATE_VALUE_Z_MAX = 4.0
+#: Validation points whose replicates correlate more than this between points (median over observables of
+#: the mean correlation, and beyond 4 sd of independent points) are reported: their noise must be independent.
+VALIDATION_NOISE_CORRELATION_MAX = 0.1
 #: Largest accepted |R_ii - 1|, |R_ij - R_ji| and negative eigenvalue of a supplied correlation matrix.
 CORRELATION_TOLERANCE = 1e-8
 PARAMETER_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.\-]*$"
@@ -1267,7 +1270,10 @@ def load_validation_points(design_path: Path, simulations_path: Path, replicates
 
     The points must lie inside the prior support, since they are mock truths.  Their noise is taken to
     be independent of the design's and of each other's, so they must be simulated with random numbers
-    of their own; BPK cannot check this.
+    of their own.  BPK cannot check independence from the design.  Between the points it measures the
+    replicates' mean correlation (replicate r of every point paired) and warns when it is clearly
+    positive, as when every point reuses the same random numbers per bank; bootstrap replicates resampled
+    separately per point cannot show it.
     """
     design_path, simulations_path = Path(design_path), Path(simulations_path)
     emulated = [p for p in parameters if not p.is_scale]
@@ -1321,14 +1327,24 @@ def load_validation_points(design_path: Path, simulations_path: Path, replicates
         _warn(f"{replicates_path}: {R} replicates per validation point estimate each point's {m} x {m} noise "
               f"covariance from {R - 1} deviations, fewer than the {m} observables; use more")
     noise_cov = np.einsum("ilr,ikr->ilk", factor, factor)
+    between = _between_point_correlation(factor, observable_ids)["mean_between_design_point_correlation"]
+    n = len(ids)
+    # Independent points: each pair's correlation scatters by ~1/sqrt(R - 1), the mean of n(n-1)/2 pairs less.
+    null_sd = float(np.sqrt(2.0 / ((R - 1) * n * (n - 1)))) if n > 1 else None
+    if between is not None and between["median"] > max(VALIDATION_NOISE_CORRELATION_MAX, 4 * null_sd):
+        _warn(f"{replicates_path}: the validation points' noise is correlated between points (mean correlation "
+              f"between points {between['median']:.2f}, median over observables; about +-{null_sd:.2f} if "
+              "independent); the joint check at the validation points and the closure's shared-error tests take "
+              "it as independent. Simulate each point with random numbers of its own")
     info = {
-        "n_points": len(ids),
+        "n_points": n,
         "kind": kind,
         "n_replicates": int(R),
         "file_shape": list(shape),
         "simulation_se_median": float(np.median(se)),
         "value_vs_replicate_mean": {"max_abs_z": float(np.max(z)), "n_beyond": int(far.sum()),
                                     "threshold": REPLICATE_VALUE_Z_MAX},
+        "noise_correlation_between_points": None if between is None else {**between, "sd_if_independent": null_sd},
         "note": "each point's noise covariance F F^T with F = (replicate - mean) / sqrt(R (R - 1)) (banks) or "
         "/ sqrt(R - 1) (bootstrap); taken as independent of the design's noise and of the other points'",
     }
