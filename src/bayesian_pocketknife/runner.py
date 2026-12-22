@@ -52,6 +52,7 @@ from .inference import (
     run_emcee,
     truth_credible_level,
 )
+from .jsonio import json_text
 from .likelihood import Problem
 from .priors import Prior
 from .predictive import PosteriorPredictive, posterior_predictive
@@ -414,7 +415,7 @@ def _sha256(path: Path) -> str:
 def _write_json(path: Path, data: Any) -> None:
     """Write ``data`` as JSON; atomically, so a killed process never leaves a truncated file."""
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(json.dumps(data, indent=2, default=str) + "\n")
+    partial.write_text(json_text(data, default=str))
     os.replace(partial, path)
 
 
@@ -559,12 +560,9 @@ def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
         record.error_type = type(error).__name__
         record.error = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
         if interrupted:
-            logger.error("run interrupted in stage %s (%s); resume it with: bpk resume %s",
-                         record.failed_stage, record.error, record.run_dir)
-            raise RunInterrupted(
-                f"run interrupted in stage {record.failed_stage} ({record.error}); resume it with "
-                f"`bpk resume {record.run_dir}`"
-            ) from error
+            message = f"run interrupted in stage {record.failed_stage} ({record.error}); {continue_hint(record.run_dir)}"
+            logger.error("%s", message)
+            raise RunInterrupted(message) from error
         logger.error("run failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
         raise
     finally:
@@ -821,6 +819,17 @@ def _read_run(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         raise ConfigError(f"{run_dir} stopped before its emulator was saved (status {status.get('status')!r}, stage "
                           f"{status.get('failed_stage')!r}); there is nothing to resume: {rerun}")
     return status, provenance
+
+
+def continue_hint(run_dir: Path) -> str:
+    """How to go on after an interruption: `bpk resume` if the run got far enough for it, else run it again."""
+    try:
+        _read_run(run_dir)
+    except (ConfigError, OSError, ValueError):
+        resolved = run_dir / "config" / "resolved.yaml"
+        return ("it stopped before its emulator was saved, so there is nothing to resume: start it again"
+                + (f" with `bpk run {resolved}`" if resolved.is_file() else ""))
+    return f"resume it with `bpk resume {run_dir}`"
 
 
 def _check_archived_inputs(run_dir: Path, provenance: dict[str, Any]) -> None:

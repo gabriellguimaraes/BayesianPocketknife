@@ -25,6 +25,8 @@ from bayesian_pocketknife.multifidelity import (
     level_kernel,
     load_emulator,
     make_emulator,
+    nested_fraction,
+    source_output_rescale,
 )
 from bayesian_pocketknife.runner import run_analysis
 from bayesian_pocketknife.sensitivity import sobol_bounds
@@ -541,9 +543,12 @@ def test_cross_validation_compares_with_the_target_runs_alone(mf):
 
 
 def test_a_misleading_source_is_negative_transfer(mf):
-    """A source unrelated to the target (its parameters swapped and its sign flipped) makes the emulator worse."""
+    """A source of the target's scale that oscillates in directions of its own makes the emulator worse."""
     target, source = mf.designs(n_target=16)
-    misleading = -mf.target_model(source[:, ::-1] * [2.0, 0.5]) ** 2
+    Y = mf.target_model(target)
+    rng = np.random.default_rng(3)
+    waves = np.sin(6 * source @ rng.normal(size=(2, 9))) @ rng.normal(size=(9, Y.shape[1])) / 2
+    misleading = Y.mean(axis=0) + Y.std(axis=0) * waves
     training = _runs(target, mf.target_model(target), "t", _runs(source, misleading, "s"))
     settings = PCAGPSettings(pca_components=3, optimizer_restarts=1, multifidelity={"model": "linear"})
     C = np.diag((0.03 * np.abs(training.outputs.mean(axis=0)) + 0.01) ** 2)
@@ -551,8 +556,8 @@ def test_a_misleading_source_is_negative_transfer(mf):
         warnings.simplefilter("always")
         metrics, _ = cross_validate(training, settings, 4, 1, 2, C)
     comparison = metrics["multifidelity"]
-    # Measured: typical error ratio 145, no point better with the source runs, log-ratio z = +16.7.
-    assert comparison["verdict"] == "negative transfer" and comparison["typical_error_ratio"] > 10
+    # Measured: typical error ratio 3.5, 1 of 16 points better with the source runs, log-ratio z = +5.8.
+    assert comparison["verdict"] == "negative transfer" and comparison["typical_error_ratio"] > 1.5
     assert any("negative transfer" in str(w.message) for w in caught)
 
 
@@ -588,6 +593,7 @@ def test_a_multifidelity_run(mf_run):
     summary = (run_dir / "summary.md").read_text()
     assert "Multifidelity PCA-GP (builtin, linear model) fitted on 12 target runs" in summary
     assert "Multifidelity against the target runs alone" in summary
+    assert "(section _section" not in summary and "were multiplied by the target's spread" not in summary
 
 
 def test_closure_is_refused_with_multifidelity(mf_run):
@@ -660,9 +666,152 @@ def test_emukit_emulators_fit_and_cross_check(mf, model, tmp_path):
         np.testing.assert_allclose(meta["multifidelity"]["rho"], builtin.metadata()["multifidelity"]["rho"], rtol=0.05)
         assert any("upper bound" in hit for gp in meta["gaussian_processes"] for hit in gp["bound_hits"])
     else:
+        # Smooth data: the source variance ends at its upper bound, which the metadata must say.
+        for gp in meta["gaussian_processes"]:
+            assert gp["signal_variance_normalized"] > 0 and set(gp["length_scales_unit_inputs"]) == {"theta_1", "theta_2"}
+            assert gp["scaling_kernel"]["variance"] > 0 and gp["source_output_kernel"]["length_scale_source_output"]
+            at_bound = np.isclose(gp["signal_variance_normalized"], 100.0, rtol=1e-3)
+            assert at_bound == ("source variance at upper bound 100.0" in gp["bound_hits"])
+        assert any(gp["bound_hits"] for gp in meta["gaussian_processes"])
         with pytest.raises(PocketknifeError, match="joint"):
             emulator.joint_covariance(test[:2])
     emulator.save(tmp_path / "emukit")
     loaded = load_emulator(tmp_path / "emukit")
     np.testing.assert_allclose(loaded.predict_marginal(test[:5])[0], emulator.predict_marginal(test[:5])[0],
                                rtol=1e-6)
+
+
+# --------------------------------------------------------------------------- scales, constants, matching, noise share
+
+
+def _fitted(training, k=3, noise="deterministic", scaling="standard", output_scale=None):
+    settings = PCAGPSettings(pca_components=k, optimizer_restarts=0, training_noise=noise, output_scaling=scaling,
+                             multifidelity=MultiFidelitySettings())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        emulator = make_emulator(settings, seed=1).fit(training, output_scale)
+    return emulator, [str(w.message) for w in caught]
+
+
+@pytest.mark.parametrize("scaling", ["standard", "measurement_sd"])
+def test_source_outputs_in_other_units_do_not_matter(mf, scaling):
+    """Source outputs (and their noise) times 200, or in other units per observable, give the same emulator;
+    before, times 200 pushed rho to its lower bound and 'the source runs do not inform this component'."""
+    target, source = mf.designs()
+    Y, YS = mf.target_model(target), mf.source_model(source)
+    m = Y.shape[1]
+    scale = None if scaling == "standard" else 0.02 * np.abs(Y).mean(axis=0)
+    X = mf.latin_hypercube(20, 4)
+    means = []
+    for units in (np.full(m, 200.0), np.full(m, 5e4), 10.0 ** np.linspace(-3, 3, m)):
+        runs = _runs(source, YS * units, "s", se=np.full(YS.shape, 1e-3) * units)
+        training = _runs(target, Y, "t", runs, se=np.full(Y.shape, 1e-3))
+        emulator, messages = _fitted(training, noise="independent_standard_errors", scaling=scaling, output_scale=scale)
+        assert not any("do not inform" in message for message in messages)
+        info = emulator.metadata()["multifidelity"]
+        assert min(info["rho"]) > 0.3
+        np.testing.assert_allclose(info["source_output_rescale"], Y.std(axis=0) / (YS * units).std(axis=0))
+        np.testing.assert_allclose(info["source_output_mean"], (YS * units).mean(axis=0))
+        means.append(emulator.predict(X).mean)
+    np.testing.assert_allclose(means[1], means[0], rtol=1e-4)
+    np.testing.assert_allclose(means[2], means[0], rtol=1e-4)
+    assert np.sqrt(np.mean(((means[0] - mf.target_model(X)) / Y.std(axis=0)) ** 2)) < 0.1
+
+
+def test_source_outputs_of_a_similar_spread_are_left_alone():
+    target = np.random.default_rng(0).normal(size=(12, 3))
+    assert source_output_rescale(target, 2.5 * target) is None and source_output_rescale(target, 0.4 * target) is None
+    # One observable beyond a factor 3: all are rescaled, a constant one keeps 1.
+    source = target * [1.0, 4.0, 1.0]
+    source[:, 2] = 0.1
+    np.testing.assert_allclose(source_output_rescale(target, source), [1.0, 0.25, 1.0])
+
+
+def test_constant_observables_are_refused_whatever_their_value(mf):
+    """The computed variance of a constant 0.1 is a rounding error, not 0."""
+    target, source = mf.designs()
+    Y, YS = mf.target_model(target).copy(), mf.source_model(source).copy()
+    Y[:, 1] = YS[:, 1] = 0.1
+    assert np.var(np.full(12, 0.1)) != 0.0
+    with pytest.raises(PocketknifeError, match=r"constant over the training runs: \['o1'\]"):
+        _fitted(_runs(target, Y, "t", _runs(source, YS, "s")))
+    with pytest.raises(PocketknifeError, match=r"constant over the training points: \['o1'\]"):
+        PCAGPEmulator(PCAGPSettings(pca_components=2, optimizer_restarts=0), seed=1).fit(_runs(target, Y, "t"))
+    YS[:, 1] = mf.source_model(source)[:, 1]  # varies in the source: emulated
+    _fitted(_runs(target, Y, "t", _runs(source, YS, "s")))
+
+
+def test_counterparts_are_found_in_rounded_designs(mf):
+    target, source = mf.designs(nested=True)
+    assert nested_fraction(target.round(5), source) == (12, 12)
+    training = _runs(target.round(5), mf.target_model(target), "t", _runs(source, mf.source_model(source), "s"))
+    kept = training.subset(training.design_ids[:8]).source
+    assert kept.n_design == len(source) - 4
+    assert nested_fraction(*mf.designs())[0] == 0
+
+
+def test_a_coarsely_rounded_nested_design_warns(mf, tmp_path):
+    example = tmp_path / "example"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    mf.write_example(example, nested=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        load_dataset(load_config(example / "config.yaml"))
+    assert not any("have a source run within" in str(w.message) for w in caught)
+    lines = (example / "design.csv").read_text().splitlines()
+    rounded = [lines[0]] + [",".join([row.split(",")[0]] + [f"{float(v):.2f}" for v in row.split(",")[1:]])
+                            for row in lines[1:]]
+    (example / "design.csv").write_text("\n".join(rounded) + "\n")
+    with pytest.warns(PocketknifeWarning, match="of 12 target runs have a source run within"):
+        load_dataset(load_config(example / "config.yaml"))
+    edit_yaml(example / "config.yaml", lambda c: c["validation"].update(source_counterparts="keep"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        load_dataset(load_config(example / "config.yaml"))
+    assert not any("have a source run within" in str(w.message) for w in caught)
+
+
+def test_a_failed_target_only_fit_skips_the_comparison():
+    """Only two target runs vary theta_2: a fold that holds out both leaves it constant in the target runs, though
+    not with the source runs.  The comparison is skipped; the cross-validation of the emulator itself is kept."""
+    rng = np.random.default_rng(0)
+    W = rng.normal(size=(2, 4))
+    target = np.array([[v, 0.5] for v in np.linspace(0.1, 0.9, 6)] + [[0.5, 0.1], [0.5, 0.9]])
+    source = rng.uniform(size=(20, 2))
+    training = _runs(target, 3 + np.tanh(target @ W), "t", _runs(source, 2.8 + 0.9 * np.tanh(source @ W), "s"))
+    settings = PCAGPSettings(pca_components=2, optimizer_restarts=0, multifidelity=MultiFidelitySettings())
+    skipped = 0
+    for seed in range(4):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            metrics, table = cross_validate(training, settings, 3, seed, 1, 1e-3 * np.eye(4))
+        assert len(table) == 8 and np.isfinite(metrics["likelihood_chi2_per_observable"])
+        told = any("was skipped" in str(w.message) and "column is constant" in str(w.message) for w in caught)
+        assert told == ("multifidelity" not in metrics)
+        skipped += told
+    assert 0 < skipped < 4
+
+
+def test_noise_common_to_all_runs_is_no_part_of_the_score_variance(mf):
+    """A shared-noise factor that is the same at every run shifts the outputs together: it must not make a
+    component 'noise dominated', though it still caps the learned independent noise."""
+    target, source = mf.designs()
+    Y, YS = mf.target_model(target), mf.source_model(source)
+    noise = "design_correlated_standard_errors"
+    common = 2.0 * Y.std(axis=0)
+
+    def with_noise(X, outputs, prefix, source=None):
+        F = np.repeat(common[None, :, None], len(X), axis=0)
+        return dataclasses.replace(_runs(X, outputs, prefix, source, se=np.abs(F[:, :, 0])), output_noise_factor=F)
+
+    emulators = [
+        _fitted(with_noise(target, Y, "t", with_noise(source, YS, "s")), noise=noise)[0],
+        PCAGPEmulator(PCAGPSettings(pca_components=3, optimizer_restarts=0, training_noise=noise),
+                      seed=1).fit(with_noise(target, Y, "t")),
+    ]
+    for emulator in emulators:
+        for info in emulator.metadata()["gaussian_processes"]:
+            assert info["training_noise_fraction_of_score_variance"] < 1e-20
+            assert not any("noise dominated" in note for note in info["notes"])
+        cap = emulator.metadata()["gaussian_processes"][0]["independent_noise_cap_normalized"]
+        assert (cap["target"] if isinstance(cap, dict) else cap) > 0.1

@@ -52,6 +52,7 @@ import pandas as pd
 from .config import Config, SensitivityConfig, load_config
 from .data import Dataset, load_dataset
 from .errors import ConfigError, PocketknifeWarning
+from .jsonio import json_text
 
 logger = logging.getLogger("bayesian_pocketknife")
 
@@ -190,8 +191,10 @@ class SobolResult:
     settings: dict[str, Any] = field(default_factory=dict)
 
 
-def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed: int) -> SobolResult:
-    """Sobol indices of the observables, principal components and observable groups."""
+def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed: int,
+                   emulator_inflation: float = 1.0) -> SobolResult:
+    """Sobol indices of the observables, principal components and observable groups.  The emulator-variance share
+    and the emulator-draw bands use the emulator covariance times ``emulator_inflation``."""
     from SALib.sample import sobol as sobol_sample
 
     bounds = sobol_bounds(dataset, emulator)
@@ -201,6 +204,7 @@ def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed
     X = _from_unit(dataset, sobol_sample.sample(problem, settings.samples, calc_second_order=settings.second_order,
                                                 seed=int(seeds[0])))
     mean, var = _model_mean(dataset, emulator, X)
+    var = emulator_inflation * var
     components, _ = emulator.predict_components(X[:, dataset.emulated_index])
     sigma = np.sqrt(np.diag(dataset.measurement_cov))
     resample_seed = int(seeds[1]) or 1  # SALib treats seed 0 as unseeded
@@ -228,7 +232,8 @@ def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed
     table = pd.DataFrame(rows)
 
     if settings.emulator_draws > 0:
-        table = _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds[2:])
+        table = _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds[2:],
+                                emulator_inflation)
 
     second = None
     if settings.second_order:
@@ -246,7 +251,8 @@ def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed
                     second_rows.append({"kind": "observable", "output": oid, "parameter_1": names[a],
                                         "parameter_2": names[b], "S2": obs["S2"][i, a, b],
                                         "S2_conf": obs["S2_conf"][i, a, b]})
-        second = pd.DataFrame(second_rows)
+        columns = ["kind", "output", "parameter_1", "parameter_2", "S2", "S2_conf"]
+        second = pd.DataFrame(second_rows, columns=columns)  # no pairs with one parameter: the header alone
 
     outputs = pd.DataFrame({
         "observable_id": dataset.observable_ids,
@@ -260,14 +266,19 @@ def sobol_analysis(dataset: Dataset, emulator, settings: SensitivityConfig, seed
     return SobolResult(bounds=bounds, indices=table, outputs=outputs, second_order=second, settings=info)
 
 
-def _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds) -> pd.DataFrame:
-    """Recompute the indices on joint GP function draws; 2.5-97.5% bands over the draws."""
+def _add_draw_bands(table, dataset, emulator, settings, problem, members, sigma, seeds,
+                    emulator_inflation: float = 1.0) -> pd.DataFrame:
+    """Recompute the indices on joint GP function draws; 2.5-97.5% bands over the draws.  With an inflation factor
+    the draws are spread about their mean by its square root."""
     from SALib.sample import sobol as sobol_sample
 
     X = _from_unit(dataset, sobol_sample.sample(problem, settings.draw_samples, calc_second_order=False,
                                                 seed=int(seeds[0])))
     rng = np.random.default_rng(int(seeds[1]))
     draws = emulator.sample_component_functions(X[:, dataset.emulated_index], settings.emulator_draws, rng)
+    if emulator_inflation != 1.0:
+        mean, _ = emulator.predict_components(X[:, dataset.emulated_index])
+        draws = mean + np.sqrt(emulator_inflation) * (draws - mean)
     factors = scale_factors(dataset, X)
     collected: dict[tuple[str, str], list[np.ndarray]] = {}
     for d in range(settings.emulator_draws):
@@ -527,8 +538,6 @@ class SensitivityResult:
     figures: list[str] = field(default_factory=list)
 
     def save(self, directory: Path) -> None:
-        import json
-
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         self.sobol.indices.to_csv(directory / "sobol_indices.csv", index=False)
@@ -539,7 +548,7 @@ class SensitivityResult:
         self.constraints.to_csv(directory / "constraints.csv", index=False)
         if self.responses is not None:
             self.responses.to_csv(directory / "derivatives.csv", index=False)
-        (directory / "info.json").write_text(json.dumps(self.info, indent=2, default=float) + "\n")
+        (directory / "info.json").write_text(json_text(self.info, default=float))
 
 
 def analyse(
@@ -569,7 +578,7 @@ def analyse(
     fast = exact is False or settings.constraints in ("fast", "both")
     seeds = np.random.SeedSequence(seed).generate_state(3)
     logger.info("sensitivity: Sobol indices (%d base samples)", settings.samples)
-    sobol = sobol_analysis(dataset, emulator, settings, int(seeds[0]))
+    sobol = sobol_analysis(dataset, emulator, settings, int(seeds[0]), emulator_inflation)
     rng = np.random.default_rng(int(seeds[1]))
     mode = "posterior" if samples is not None else "prior"
     if samples is not None:
@@ -890,7 +899,10 @@ def summary_lines(result: SensitivityResult, figure_dir: str = "figures") -> lis
     lines.append(
         f"Emulator-variance share (emulator variance / total, over the prior): median "
         f"{outputs['emulator_variance_share'].median():.3f}, largest {worst['emulator_variance_share']:.3f} "
-        f"({worst['observable_id']}). Small values mean the indices describe the simulator, not emulator noise."
+        f"({worst['observable_id']})"
+        + ("" if info["emulator_inflation"] == 1.0 else
+           f", with the emulator variance times the likelihood's inflation factor {info['emulator_inflation']:.3g}")
+        + ". Small values mean the indices describe the simulator, not emulator noise."
     )
     c = result.constraints
     method = "linearized" if "linearized" in set(c["method"]) else "mcmc"
@@ -937,7 +949,7 @@ def _check_source_run(run_dir: Path) -> None:
 
     status_path = run_dir / "status.json"
     status = json.loads(status_path.read_text()) if status_path.is_file() else {}
-    from .runner import run_in_use
+    from .runner import continue_hint, run_in_use
 
     owner = run_in_use(run_dir)
     if owner is not None:
@@ -945,7 +957,7 @@ def _check_source_run(run_dir: Path) -> None:
     state, stage = status.get("status"), status.get("failed_stage")
     if state in ("failed", "interrupted") and stage not in _POST_INFERENCE_STAGES:
         what = "was interrupted" if state == "interrupted" else "failed"
-        hint = f"; finish it first with `bpk resume {run_dir}`" if state == "interrupted" else ""
+        hint = f"; {continue_hint(run_dir)}" if state == "interrupted" else ""
         raise ConfigError(
             f"{run_dir} {what} in its {stage!r} stage ({status.get('error') or 'see its status.json'}); "
             f"its posterior samples are not valid for a sensitivity analysis{hint}"
@@ -1034,6 +1046,9 @@ def run_sensitivity(
             dataset = load_dataset(config)
         summary = preflight(config, dataset, cross_validation=False)
         inflation = _sensitivity_inflation(config, run_dir)
+        if exact and config.sensitivity.constraints == "fast":  # the archived configuration records --exact
+            config = config.model_copy(update={"sensitivity": config.sensitivity.model_copy(
+                update={"constraints": "both"})})
     out_dir = create_run_directory(config.output_root / f"{config.run.name}-sensitivity")
     handler = logging.FileHandler(out_dir / "run.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))

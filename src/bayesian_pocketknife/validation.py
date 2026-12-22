@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy import optimize, stats
-from scipy.linalg import block_diag, solve_triangular
+from scipy.linalg import block_diag, solve_triangular, svd
 from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
@@ -32,7 +32,8 @@ from .emulator import (
     ignored_noise_message,
     output_scale_for,
 )
-from .errors import ConfigError, PocketknifeWarning
+from .errors import ConfigError, PocketknifeError, PocketknifeWarning
+from .jsonio import json_text
 from .multifidelity import make_emulator, target_only_settings
 
 #: Heuristic thresholds (recorded in outputs).
@@ -193,7 +194,7 @@ class ValidationResult:
         )
         self.by_observable.to_csv(directory / "metrics_by_observable.csv", index=False)
         self.by_point.to_csv(directory / "metrics_by_point.csv", index=False)
-        (directory / "metrics.json").write_text(json.dumps(self.metrics, indent=2) + "\n")
+        (directory / "metrics.json").write_text(json_text(self.metrics))
         if self.cross_validation is not None:
             self.cross_validation.to_csv(directory / "cross_validation.csv", index=False)
 
@@ -304,14 +305,16 @@ class DirectionTerms:
     residual: np.ndarray  # (m,) simulated value - prediction
     emulator_cov: np.ndarray  # (m, m) the covariance an inflation factor multiplies
     other_cov: np.ndarray | None  # (m, m) the point's own noise, not inflated (None: zero, or inside the above)
-    jacobian: np.ndarray  # (m, p) d prediction / d parameter (d / d log value for scale parameters)
+    #: (m, p) d prediction / d parameter, per training range (d / d log value for scale parameters): columns
+    #: free of the parameters' units, which the rank cutoff of direction_chi2 compares.
+    jacobian: np.ndarray
 
 
 def _prediction_jacobian(emulator: PCAGPEmulator, X: np.ndarray, noise_factor: np.ndarray | None,
                          mean: np.ndarray, scale_powers: Mapping[str, np.ndarray]) -> np.ndarray:
-    """(n, m, p): central differences of the emulator mean in the emulated parameters (steps of
-    JACOBIAN_STEP times the input range, the noise factor held fixed), then one column per scale
-    parameter, power * mean (the derivative in its log at 1)."""
+    """(n, m, p): central differences of the emulator mean in the emulated parameters scaled to the training
+    range (steps of JACOBIAN_STEP, the noise factor held fixed), then one column per scale parameter,
+    power * mean (the derivative in its log at 1)."""
     lower, upper = emulator.input_bounds
     h = JACOBIAN_STEP * (upper - lower)
     n, d = X.shape
@@ -319,9 +322,20 @@ def _prediction_jacobian(emulator: PCAGPEmulator, X: np.ndarray, noise_factor: n
     factor = None if noise_factor is None else np.concatenate([noise_factor] * (2 * d))
     u, _ = emulator.predict_components(shifted, factor)
     out = emulator.outputs_from_components(u).reshape(d, 2, n, -1)
-    J = np.moveaxis((out[:, 0] - out[:, 1]) / (2 * h)[:, None, None], 0, -1)
+    J = np.moveaxis((out[:, 0] - out[:, 1]) / (2 * JACOBIAN_STEP), 0, -1)
     columns = [J] + [(np.asarray(power, dtype=float) * mean)[..., None] for power in scale_powers.values()]
     return np.concatenate(columns, axis=-1)
+
+
+def whitened_svd(L: np.ndarray, jacobian: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Thin SVD (U, s, V^T) of L^-1 J, the directions with singular values above DIRECTION_RANK_TOL times the
+    largest only.  The columns of J must share a scale free of the parameters' units.
+
+    LAPACK's gesvd, not NumPy's faster gesdd: gesdd can fail to converge on rank-deficient matrices with
+    more than about 50 columns (fewer PCA components than parameters, all validation points at once)."""
+    U, s, Vt = svd(solve_triangular(L, jacobian, lower=True), full_matrices=False, lapack_driver="gesvd")
+    keep = s > DIRECTION_RANK_TOL * s.max() if s.size and s.max() > 0 else np.zeros(len(s), dtype=bool)
+    return U[:, keep], s[keep], Vt[keep]
 
 
 def direction_chi2(terms: DirectionTerms, measurement_cov: np.ndarray, factor: float) -> dict[str, float]:
@@ -333,9 +347,8 @@ def direction_chi2(terms: DirectionTerms, measurement_cov: np.ndarray, factor: f
     other = 0.0 if terms.other_cov is None else terms.other_cov
     model = factor * terms.emulator_cov + other
     L = np.linalg.cholesky(measurement_cov + model)
-    U, s, _ = np.linalg.svd(solve_triangular(L, terms.jacobian, lower=True), full_matrices=False)
-    Q = U[:, s > DIRECTION_RANK_TOL * s.max()] if s.size and s.max() > 0 else U[:, :0]
-    G = solve_triangular(L.T, Q, lower=False)  # L^-T Q: projections cost O(N^2 rank), not O(N^3)
+    U, s, _ = whitened_svd(L, terms.jacobian)
+    G = solve_triangular(L.T, U, lower=False)  # L^-T U: projections cost O(N^2 rank), not O(N^3)
     r = G.T @ terms.residual
 
     def projected(cov) -> np.ndarray:
@@ -343,12 +356,13 @@ def direction_chi2(terms: DirectionTerms, measurement_cov: np.ndarray, factor: f
 
     M = projected(model)
     return {"observed": float(r @ r), "expected": float(np.trace(M)), "variance": float(2.0 * np.sum(M * M)),
-            "expected_emulator": float(np.trace(projected(factor * terms.emulator_cov))), "rank": int(Q.shape[1])}
+            "expected_emulator": float(np.trace(projected(factor * terms.emulator_cov))), "rank": int(U.shape[1])}
 
 
 def solve_inflation(terms: Sequence[DirectionTerms], measurement_cov: np.ndarray) -> float | None:
     """The factor a at which sum e^T Pi(a) e = sum tr(Pi(a) (a S + N)) over ``terms``; None without
-    terms or without emulator covariance along the parameter directions.  Searched in INFLATION_BRACKET."""
+    terms or without emulator covariance along the parameter directions.  Searched in INFLATION_BRACKET;
+    an end of it means that the factor lies there or beyond (:func:`inflation_limit`)."""
     if not terms:
         return None
     C = np.asarray(measurement_cov)
@@ -367,10 +381,31 @@ def solve_inflation(terms: Sequence[DirectionTerms], measurement_cov: np.ndarray
     return float(np.exp(optimize.brentq(excess, lo, hi, xtol=1e-4)))
 
 
+def inflation_limit(factor: float | None) -> str | None:
+    """'lower' or 'upper' if ``factor`` is that end of INFLATION_BRACKET: the search stopped there, and the
+    factor needed lies there or beyond.  None for a solved factor (or none)."""
+    return {INFLATION_BRACKET[0]: "lower", INFLATION_BRACKET[1]: "upper"}.get(factor)
+
+
+def inflation_text(factor: float | None, spec: str = ".3g") -> str:
+    """A factor from :func:`solve_inflation` for a report: a search limit is 'at least 100' or 'at most 0.01'."""
+    if factor is None:
+        return "none"
+    prefix = {"lower": "at most ", "upper": "at least "}.get(inflation_limit(factor))
+    return f"{factor:{spec}}" if prefix is None else f"{prefix}{factor:g}"
+
+
+def interval_text(interval: Mapping[str, Any]) -> tuple[str, str]:
+    """The ends of :func:`factor_interval` for a report; an end at a search limit is '<0.01' or '>100'."""
+    return tuple(f"{interval[end]:.2f}" if not interval[f"{end}_at_bracket_edge"] else
+                 ("<" if inflation_limit(interval[end]) == "lower" else ">") + f"{interval[end]:g}"
+                 for end in ("lower", "upper"))
+
+
 def inflation_estimate(terms: Sequence[DirectionTerms], term_folds: np.ndarray, measurement_cov: np.ndarray,
                        folds: int, spread: bool = True) -> dict[str, Any]:
     """The cross-validated inflation factor, its chi2 at factor 1, and (``spread``) per-fold values and a
-    leave-one-fold-out (jackknife) standard error."""
+    leave-one-fold-out (jackknife) standard error, left out when any of these factors is a search limit."""
     C = np.asarray(measurement_cov)
     at_one = [direction_chi2(t, C, 1.0) for t in terms]
     observed = sum(p["observed"] for p in at_one)
@@ -384,14 +419,17 @@ def inflation_estimate(terms: Sequence[DirectionTerms], term_folds: np.ndarray, 
         "directions_per_point": int(np.median([p["rank"] for p in at_one])) if at_one else 0,
         "n_points": len(terms),
     }
+    if inflation_limit(result["factor"]):
+        result["factor_at_limit"] = inflation_limit(result["factor"])
     if spread and result["factor"] is not None:
         term_folds = np.asarray(term_folds)
         result["per_fold"] = [solve_inflation([t for t, k in zip(terms, term_folds) if k == f], C)
                               for f in range(folds)]
         left_out = [solve_inflation([t for t, k in zip(terms, term_folds) if k != f], C) for f in range(folds)]
+        limited = any(inflation_limit(v) for v in [result["factor"], *left_out])
         left_out = np.array([np.nan if v is None else v for v in left_out])
         result["factor_se"] = (float(np.sqrt((folds - 1) / folds * np.nansum((left_out - np.nanmean(left_out)) ** 2)))
-                               if np.isfinite(left_out).sum() >= 2 else None)
+                               if np.isfinite(left_out).sum() >= 2 and not limited else None)
     return result
 
 
@@ -672,8 +710,12 @@ def cross_validate(
     if split is not None:
         metrics["emulator_inflation"]["shared_noise"] = _noise_model_split(split, term_folds, C, folds)
     if training.source is not None:
-        metrics["multifidelity"] = _target_only_comparison(training, settings, folds, split_seed, fit_seed,
-                                                           measurement_cov, emulator_uncertainty, table)
+        try:
+            metrics["multifidelity"] = _target_only_comparison(training, settings, folds, split_seed, fit_seed,
+                                                               measurement_cov, emulator_uncertainty, table)
+        except PocketknifeError as error:  # an extra emulator's failure must not end a run that does not use it
+            _warn("the comparison of the multifidelity emulator with the target runs alone was skipped: a fold's "
+                  f"target-only emulator could not be fitted ({error})")
     if "warning" in metrics["emulator_inflation"]:
         _warn(metrics["emulator_inflation"]["warning"])
     if ignored:
@@ -705,9 +747,17 @@ def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflat
         se = result.get("factor_se")
         result["warning"] = (
             f"cross-validated emulator errors along the directions the parameters move the prediction in are "
-            f"{factor:.2f}" + ("" if se is None else f" +- {se:.2f}") + f" times the emulator covariance (excess "
+            f"{inflation_text(factor, '.2f')}" + ("" if se is None else f" +- {se:.2f}")
+            + f" times the emulator covariance (excess "
             f"z = {z:.1f} at 1); posteriors are likely overconfident. likelihood.emulator_inflation: "
             "cross_validated multiplies the emulator covariance by this factor"
+        )
+    elif inflation == "cross_validated" and inflation_limit(factor) == "upper":
+        result["warning"] = (
+            f"the cross-validated emulator errors along the directions the parameters move the prediction in need a "
+            f"factor of {inflation_text(factor)} on the emulator covariance, the largest searched; the {factor:g} "
+            "applied may be too small, and the posteriors overconfident. A few wrong or badly emulated design runs "
+            "can cause this: look for large values in validation/cross_validation.csv"
         )
     elif factor is None:
         result["note"] += ". No estimate: the emulator covariance is zero along the parameter directions"
@@ -809,13 +859,18 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
             else interval["lower"]
         highest = np.inf if interval["upper_at_bracket_edge"] and interval["upper"] == INFLATION_BRACKET[1] \
             else interval["upper"]
-    if interval is not None and not lowest <= applied_factor <= highest:
-        below = applied_factor < lowest
+        # A lower end at the upper limit: the points need more than the largest factor searched.  An applied
+        # factor that large is judged by its own excess.
+        beyond = inflation_limit(interval["lower"]) == "upper" and applied_factor >= INFLATION_BRACKET[1]
+        too_small = applied_factor < lowest or (beyond and (_excess_z(at_applied) or 0.0) > interval["z"])
+        too_large = not beyond and applied_factor > highest
+    if interval is not None and (too_small or too_large):
         flags.append(
-            f"validation points: the emulator's errors along the parameter directions need a factor of {factor:.2f} "
-            f"(95 % interval {interval['lower']:.2f}-{interval['upper']:.2f}) on its covariance, but the likelihood "
+            f"validation points: the emulator's errors along the parameter directions need a factor of "
+            f"{inflation_text(factor, '.2f')} (95 % interval {' to '.join(interval_text(interval))}) on its "
+            f"covariance, but the likelihood "
             f"applies {applied_factor:.3g}: posteriors are likely "
-            + ("overconfident (see likelihood.emulator_inflation)" if below else "wider than needed")
+            + ("overconfident (see likelihood.emulator_inflation)" if too_small else "wider than needed")
         )
     return {
         "n_points": n,
@@ -828,6 +883,7 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
             "at_applied_factor": {"chi2_observed": at_applied["observed"], "chi2_expected": at_applied["expected"],
                                   "excess_z": _excess_z(at_applied)},
             "factor": factor,
+            **({"factor_at_limit": inflation_limit(factor)} if inflation_limit(factor) else {}),
             "factor_interval": interval,
         },
         "as_independent_points": {
@@ -915,12 +971,13 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
     outside = float(1.0 - (projected**2).sum() / energy.sum()) if energy.sum() > 0 else 0.0
     expected_by_obs = np.diag(S) + target_residual_var.mean(axis=0)
     per_obs_ratio = (residual_truth**2).mean(axis=0) / np.where(expected_by_obs > 0, expected_by_obs, np.nan)
-    by_observable["truncation_heldout_over_predicted"] = per_obs_ratio
+    truncated = k < m  # with every component kept nothing is truncated: both sides are rounding errors
+    by_observable["truncation_heldout_over_predicted"] = per_obs_ratio if truncated else np.nan
     truncation = {
         "predicted_trace_standardized": trace,
         "heldout_mean_energy_standardized": float(energy.mean()),
-        "energy_ratio": float(energy.mean() / expected_energy) if expected_energy > 0 else None,
-        "heldout_energy_fraction_outside_covariance_range": outside,
+        "energy_ratio": float(energy.mean() / expected_energy) if truncated and expected_energy > 0 else None,
+        "heldout_energy_fraction_outside_covariance_range": outside if truncated else None,
         "rank": int(keep.sum()),
     }
     if noisy:

@@ -63,7 +63,7 @@ Rules for every file:
 ```yaml
 schema_version: 1
 parameters:
-  - name: R_n                  # letters, digits, _ . -; not a reserved column name (step, walker, log_prob ...)
+  - name: R_n                  # letters, digits, _ . -; not a reserved name (step, walker, log_prob, joint ...)
     label: Neutron radius      # optional, default: name
     unit: fm                   # optional, default: ""
     prior: {distribution: uniform, minimum: 6.4, maximum: 7.2}
@@ -336,7 +336,8 @@ print(cal["flags"], cal["mocks_with_sampler_flags"], cal["effective_mocks"], cal
 Verdicts: `consistent with calibration`, `overconfident (truth too often in the tails)`,
 `underconfident (truth too often near the centre)`. `closure/mocks.csv` has one row per mock:
 truth, posterior mean, sd and quantile per parameter, `hpd_level`, sampler `flags`, `prior_weight`,
-`emulator_inflation`, and the linear check's `linear_*` columns.
+`emulator_inflation`, and the linear check's `linear_*` columns (`linear_model_z_<name>` is the
+model part's z).
 
 **Separate luck from the emulator.** Every closure of one `run.seed` draws the same measurement
 errors and scale-parameter truths, so two closures that differ only in the emulator agree on the
@@ -392,7 +393,8 @@ points = pd.read_csv(study / "closure/validation_points.csv")  # per point: chi2
 The factor is the one the emulator covariance needs along the parameter directions at these
 points; compare it with the cross-validated one (`closure/emulator_inflation.json`). An applied
 factor outside the 95 % interval is a calibration flag. One draw of the factor is noisy and
-skewed: read the interval.
+skewed: read the interval. The search spans 0.01–100: with `factor_at_limit` set (`"lower"` or
+`"upper"`), read the factor as at most 0.01 or at least 100.
 
 The mocks' verdicts come from shared-error tests, not from coverage or uniformity:
 
@@ -408,14 +410,16 @@ for name, q in cal["quantities"].items():
 ### 5.7 Resume, extend or repeat a run
 
 ```bash
-bpk resume RUN_DIR                    # interrupted (exit 4) or killed run: finished in place
+bpk resume RUN_DIR                    # interrupted (exit 4) or killed run with a saved emulator: finished in place
 bpk resume RUN_DIR --nsteps 20000     # longer chain: new run directory next to RUN_DIR
 bpk resume RUN_DIR --discard 2000     # new burn-in only, no sampling
 bpk run RUN_DIR/config/resolved.yaml --output-root rerun   # bit-for-bit repeat from archived inputs
 ```
 
 `--nsteps` is the new total. Extending also works for completed runs and for runs that failed
-the sampler checks; plain `resume` refuses both.
+the sampler checks; plain `resume` refuses both. A run stopped before its emulator was saved
+cannot be resumed: start it again with `bpk run RUN_DIR/config/resolved.yaml`. The message of an
+interrupted run gives the command that applies.
 
 ### 5.8 Python API
 
@@ -465,13 +469,17 @@ emulator:
 
 Then check the run:
 1. **Validate.** `bpk validate` prints the number of source runs and how many design points
-   also have a source run.
+   also have a source run. Write points common to both designs with the same digits: they match
+   within 1e-4 of each parameter's range, and `bpk validate` warns about many near matches.
 2. **The gain.** Read the `summary.md` line `Multifidelity against the target runs alone`. It
    holds the cross-validated error ratio with and without the source runs (below 1: they help)
    and the verdict. `negative transfer` means the source runs make the emulator worse: check
-   the source model, or drop it.
+   the source model, or drop it. The line is missing, with a warning, if the target runs alone
+   cannot be fitted in some fold.
 3. **Per component.** In the emulator table, `rho` is the source's coefficient. One at its lower
-   bound 0.01 means the source does not inform that component, and the fit warns.
+   bound 0.01 means the source does not inform that component, and the fit warns. The summary
+   also says if the source outputs were rescaled to the target runs' spread (when some
+   observable's spreads differ by more than a factor 3; `source_output_rescale` in the metadata).
 4. **Cross-check.** Optionally, refit with `implementation: emukit`, which needs the extra. Its
    linear model is the same model in another library.
 
@@ -500,7 +508,7 @@ Limits (decision 43, phases 1 and 2):
 | `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
 | `inference/diagnostics.json` | `flags` (list of strings), `autocorrelation_time`, `effective_sample_size`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
 | `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` (multifidelity: of the target runs) |
-| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor`, `factor_se`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
+| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor`, `factor_se`, `factor_at_limit`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
 | `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |
 | `coverage.json` | Prior support against design coverage (`prior_fraction_far_from_design`) |
 | `predictions/posterior_predictive.csv` | Per observable and `level` (`emulator_mean`, `latent`, `replicate`): mean, sd, quantiles, `measured`, `measurement_sd` |
@@ -523,7 +531,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 | 1 | Unexpected Python exception (traceback) |
 | 2 | Invalid configuration or inputs, or another BPK error such as a failed GP fit; the message says what |
 | 3 | Sampler flags with `inference.settings.on_diagnostic_flags: fail` (`bpk run`, `bpk resume`), or calibration flags with `closure.on_diagnostic_flags: fail` |
-| 4 | `bpk run` or `bpk resume` interrupted by Ctrl-C or SIGTERM; continue with `bpk resume` |
+| 4 | `bpk run` or `bpk resume` interrupted by Ctrl-C or SIGTERM; the message gives the command that continues it (`bpk resume`, or `bpk run` if no emulator was saved) |
 
 ## 7. Pitfalls
 

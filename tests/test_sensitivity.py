@@ -194,6 +194,20 @@ def test_gp_draw_bands(dataset, fitted):
     assert ((group["ST"] > group["ST_draws_low"] - 0.15) & (group["ST"] < group["ST_draws_high"] + 0.15)).all()
 
 
+def test_emulator_variance_share_and_bands_use_the_inflation(dataset, fitted):
+    _, emulator = fitted
+    settings = _settings(samples=256, emulator_draws=8, draw_samples=64)
+    plain, inflated = (sobol_analysis(dataset, emulator, settings, seed=3, emulator_inflation=a) for a in (1.0, 9.0))
+    share = plain.outputs["emulator_variance_share"]
+    np.testing.assert_allclose(inflated.outputs["emulator_variance_share"], 9 * share / (1 + 8 * share), rtol=1e-10)
+    np.testing.assert_array_equal(inflated.indices["ST"], plain.indices["ST"])  # indices of the emulator mean
+
+    def width(result):
+        return (result.indices["ST_draws_high"] - result.indices["ST_draws_low"]).mean()
+
+    assert 2 < width(inflated) / width(plain) < 4.5  # about sqrt(9)
+
+
 @pytest.mark.slow
 def test_exact_constraints_agree_with_the_linearization(dataset, fitted):
     config, emulator = fitted

@@ -19,7 +19,9 @@ import pytest
 
 import bayesian_pocketknife.inference as inference
 import bayesian_pocketknife.runner as runner
+import bayesian_pocketknife.sensitivity as sensitivity
 from bayesian_pocketknife.cli import main
+from bayesian_pocketknife.config import load_config
 from bayesian_pocketknife.errors import ConfigError, PocketknifeError, RunInterrupted
 from bayesian_pocketknife.inference import check_continuation, read_chain_file, run_emcee
 from bayesian_pocketknife.likelihood import Problem, UniformPrior
@@ -142,6 +144,33 @@ def test_sigterm_stops_after_the_step_and_resume_reproduces_the_run(setup, signa
     assert "- Status: completed" in summary and "Resumed" in summary
     assert "continued from step 50 to 120" in summary
     with pytest.raises(ConfigError, match="has completed"):
+        resume_run(run_dir)
+
+
+def test_a_run_stopped_in_its_cross_validation_says_to_run_it_again(setup, tmp_path, monkeypatch, capsys):
+    """Nothing can be resumed before the emulator is saved, so the advice is `bpk run`, not `bpk resume`; the
+    summary is written, without the inflation factor that the cross-validation did not get to."""
+    config = setup.config.with_name("config_stopped.yaml")
+    shutil.copy(setup.config, config)
+
+    def change(data):
+        data["likelihood"]["emulator_inflation"] = "cross_validated"
+        data["run"]["output_root"] = str(tmp_path / "results")
+
+    edit_yaml(config, change)
+
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(runner, "cross_validate", stop)
+    assert _quiet(main, ["run", str(config)]) == 4
+    (run_dir,) = (tmp_path / "results" / "synthetic_example").iterdir()
+    again = f"bpk run {run_dir / 'config' / 'resolved.yaml'}"
+    summary = (run_dir / "summary.md").read_text()
+    for text in (capsys.readouterr().err, summary, (run_dir / "run.log").read_text()):
+        assert "bpk resume" not in text and again in text
+    assert "## Emulator validation (holdout)" in summary and "a factor that this run did not get to" in summary
+    with pytest.raises(ConfigError, match="nothing to resume"):
         resume_run(run_dir)
 
 
@@ -369,6 +398,17 @@ def test_a_read_only_run_can_be_extended_elsewhere(setup, tmp_path):
     assert f"output_root: {tmp_path / 'elsewhere'}" in resolved
     fresh = _quiet(run_analysis, setup.long)
     _assert_same_results(fresh.run_dir, record.run_dir)
+
+
+def test_exact_constraints_asked_for_on_the_command_line_are_archived(setup, tmp_path, monkeypatch):
+    def stop(*args, **kwargs):
+        raise RuntimeError("not needed here")
+
+    monkeypatch.setattr(sensitivity, "analyse", stop)
+    with pytest.raises(RuntimeError, match="not needed here"):
+        _quiet(sensitivity.run_sensitivity, run_dir=setup.reference.run_dir, output_root=tmp_path, exact=True)
+    (run_dir,) = (tmp_path / "synthetic_example-sensitivity").iterdir()
+    assert load_config(run_dir / "config" / "resolved.yaml").sensitivity.constraints == "both"
 
 
 def test_sensitivity_refuses_a_run_interrupted_before_its_posterior(setup, tmp_path):

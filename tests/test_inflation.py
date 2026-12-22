@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import warnings
 from types import SimpleNamespace
@@ -25,7 +26,10 @@ from bayesian_pocketknife.validation import (
     applied_emulator_inflation,
     cross_validate,
     direction_chi2,
+    inflation_limit,
+    inflation_text,
     solve_inflation,
+    whitened_svd,
 )
 
 from .conftest import EXAMPLE, edit_yaml
@@ -156,7 +160,7 @@ def test_the_jacobian_is_the_derivative_of_the_emulator_mean(dataset):
     for j in range(2):
         h = np.zeros(2)
         h[j] = 1e-3 * (upper[j] - lower[j])
-        slope = (emulator.predict(X + h).mean - emulator.predict(X - h).mean) / (2 * h[j])
+        slope = (emulator.predict(X + h).mean - emulator.predict(X - h).mean) / 2e-3  # per training range
         np.testing.assert_allclose(J[:, :, j], slope, rtol=1e-4, atol=1e-6 * np.abs(slope).max())
     np.testing.assert_allclose(J[:, :, 2], powers * mean)
 
@@ -339,9 +343,9 @@ def test_linear_check_steps_a_scale_parameter_inside_its_support():
 
     problem, dataset, truth, _, _, _, J = _linear_setup(COV, np.zeros(3), truth=(0.02, 0.4, 0.9))
     dataset.parameters[0] = SimpleNamespace(prior=stats.lognorm(s=3.0))
-    _, _, sigma, F, _, A = _linearized(problem, dataset, truth)
-    assert np.all(np.isfinite(F)) and np.all(np.isfinite(A))
-    np.testing.assert_allclose(F, J.T @ np.linalg.inv(sigma) @ J, rtol=1e-6)
+    lin = _linearized(problem, dataset, truth)
+    assert np.all(np.isfinite(lin.fisher)) and np.all(np.isfinite(lin.estimator))
+    np.testing.assert_allclose(lin.fisher, J.T @ np.linalg.inv(lin.sigma) @ J, rtol=1e-6)
 
 
 def test_linear_check_algebra():
@@ -356,7 +360,7 @@ def test_linear_check_algebra():
     v_model = np.diag(A @ S @ A.T)
     for j, name in enumerate(("lam", "a", "mu")):
         assert out[f"linear_z_{name}"] == pytest.approx((d_model[j] + d_meas[j]) / np.sqrt(P[j, j]), rel=1e-5)
-        assert out[f"linear_z_model_{name}"] == pytest.approx(d_model[j] / np.sqrt(v_model[j]), rel=1e-5)
+        assert out[f"linear_model_z_{name}"] == pytest.approx(d_model[j] / np.sqrt(v_model[j]), rel=1e-5)
         assert out[f"linear_model_share_{name}"] == pytest.approx(v_model[j] / P[j, j], rel=1e-5)
         assert out[f"linear_z2_averaged_{name}"] == pytest.approx(1 - v_model[j] / P[j, j] + d_model[j] ** 2 / P[j, j],
                                                                  rel=1e-5)
@@ -371,6 +375,89 @@ def test_with_an_exact_emulator_only_the_measurement_draw_is_left():
     for name in ("lam", "a", "mu"):
         assert out[f"linear_model_share_{name}"] == pytest.approx(0.0, abs=1e-12)
         assert out[f"linear_z2_averaged_{name}"] == pytest.approx(1.0)
-        assert np.isnan(out[f"linear_z_model_{name}"])
+        assert np.isnan(out[f"linear_model_z_{name}"])
     for level in LEVELS:
         assert out[f"linear_joint_coverage_{level}"] == pytest.approx(level, abs=0.035)
+
+
+# ----------------------------------------------------------------------------- limits, units, names
+
+
+def test_a_factor_beyond_the_search_is_reported_as_a_limit():
+    C = 0.01 * np.eye(3)
+    big = [DirectionTerms(np.full(3, 5.0), 1e-3 * np.eye(3), None, np.eye(3)) for _ in range(10)]
+    small = [DirectionTerms(np.zeros(3), np.eye(3), None, np.eye(3)) for _ in range(10)]
+    folds = np.arange(10) % 5
+    assert inflation_limit(solve_inflation(big, C)) == "upper" and inflation_limit(solve_inflation(small, C)) == "lower"
+    assert inflation_text(100.0) == "at least 100" and inflation_text(0.01, ".2f") == "at most 0.01"
+    assert inflation_text(1.234, ".2f") == "1.23" and inflation_text(None) == "none"
+    for setting in ("none", "cross_validated"):
+        result = _inflation_metrics(big, folds, C, 5, True, setting)
+        assert result["factor_at_limit"] == "upper" and result["factor_se"] is None
+        assert "at least 100" in result["warning"]
+    result = _inflation_metrics(small, folds, C, 5, True, "cross_validated")
+    assert result["factor_at_limit"] == "lower" and result["applied"] == 1.0 and "warning" not in result
+    ordinary, C = _terms(np.random.default_rng(3), 100, 3.0)
+    assert "factor_at_limit" not in _inflation_metrics(ordinary, np.arange(100) % 5, C, 5, True, "none")
+
+
+def test_the_factor_does_not_depend_on_the_parameters_units(dataset):
+    training = dataset.training_data().subset(list(dataset.design_ids)[:15])
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0)
+    results = []
+    for unit in (1.0, 1e9):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            metrics, _ = cross_validate(dataclasses.replace(training, design=training.design * [unit, 1.0]), settings,
+                                        folds=3, split_seed=1, fit_seed=2, measurement_cov=dataset.measurement_cov)
+        results.append(metrics["emulator_inflation"])
+    assert results[0]["directions_per_point"] == results[1]["directions_per_point"] == 2
+    assert results[1]["factor"] == pytest.approx(results[0]["factor"], rel=1e-3)
+
+
+def test_whitened_svd_of_many_rank_deficient_blocks():
+    """Fewer components than parameters at many points at once: NumPy's SVD (gesdd) can fail to converge here."""
+    from scipy.linalg import block_diag
+
+    rng = np.random.default_rng(0)
+    J = block_diag(*[rng.normal(size=(12, 3)) @ rng.normal(size=(3, 4)) for _ in range(20)])
+    L = np.diag(rng.uniform(0.5, 2.0, 240))
+    U, s, Vt = whitened_svd(L, J)
+    assert len(s) == 60
+    np.testing.assert_allclose((U * s) @ Vt, np.linalg.solve(L, J), atol=1e-10)
+    assert whitened_svd(L, np.zeros_like(J))[0].shape == (240, 0)
+
+
+class _LinearProblem:
+    """A linear prediction in parameters of any units, with a constant emulator covariance."""
+
+    def __init__(self, J, units, S, C, data):
+        self.J, self.S, self.measurement_cov, self.data = J / units, S, C, data
+        self.scale_index = np.array([], dtype=int)
+
+    def predict(self, theta):
+        mean = np.atleast_2d(theta) @ self.J.T
+        return SimpleNamespace(mean=mean, cov=np.repeat(self.S[None], len(mean), axis=0))
+
+    def scale_factors(self, theta):
+        return np.ones((len(theta), len(self.data)))
+
+
+def test_the_linear_check_does_not_depend_on_units_and_keeps_similar_names_apart():
+    """Parameters `x` and `model_x` once shared the column linear_z_model_x; two units 1e9 apart once left one
+    direction of two."""
+    rng = np.random.default_rng(1)
+    J, truth, C = rng.normal(size=(5, 2)), np.array([0.3, 0.6]), 0.01 * np.eye(5)
+    names, simulated = ("x", "model_x"), J @ truth + 0.05 * rng.normal(size=5)
+    results = []
+    for units in (np.ones(2), np.array([1e9, 1.0])):
+        problem = _LinearProblem(J, units, 0.002 * np.eye(5), C, simulated + 0.05)
+        parameters = [SimpleNamespace(prior=SimpleNamespace(ppf=lambda q, u=u: q * u)) for u in units]
+        data = SimpleNamespace(parameters=parameters, parameter_names=names, measurement_cov=C)
+        results.append(linear_check(problem, data, truth * units, simulated, np.random.default_rng(0)))
+    assert results[0]["linear_rank"] == results[1]["linear_rank"] == 2
+    columns = {f"linear_{kind}_{name}" for kind in ("z", "model_z", "model_share", "z2_averaged") for name in names}
+    assert len(columns) == 8 and columns <= set(results[0])
+    for key in columns:
+        assert results[1][key] == pytest.approx(results[0][key], rel=1e-6)
+    assert results[0]["linear_model_z_x"] != pytest.approx(results[0]["linear_z_model_x"], rel=1e-3)

@@ -85,8 +85,8 @@ its `summary.md` and `figures/`. To repeat the run from the archived copies of i
 bpk run examples/synthetic/results/synthetic_example/<timestamp>/config/resolved.yaml
 ```
 
-A run stopped with Ctrl-C or by a batch time limit continues with `bpk resume <run directory>`
-(see [Interrupting, resuming and extending runs](#interrupting-resuming-and-extending-runs)).
+A run stopped with Ctrl-C or by a batch time limit continues with `bpk resume <run directory>`,
+once its emulator has been saved (see [Interrupting, resuming and extending runs](#interrupting-resuming-and-extending-runs)).
 
 Exit status:
 
@@ -95,7 +95,7 @@ Exit status:
 | 0 | The run completed |
 | 2 | Invalid configuration or inputs; the message names the file, key or identifier at fault |
 | 3 | The sampler checks failed, with `on_diagnostic_flags: fail` (see [Sampler start and checks](#sampler-start-and-checks)); for `bpk closure`, calibration flags with `closure.on_diagnostic_flags: fail` |
-| 4 | `bpk run` or `bpk resume` was interrupted (Ctrl-C or SIGTERM); `bpk resume` continues it |
+| 4 | `bpk run` or `bpk resume` was interrupted (Ctrl-C or SIGTERM); the message gives the command that continues it |
 
 **Performance tip.** For small problems, multithreaded BLAS wastes CPU on tiny matrices.
 `OPENBLAS_NUM_THREADS=1 bpk run ...` takes about the same wall time and uses roughly 10×
@@ -652,7 +652,8 @@ to an uninterrupted one.
   results, so nothing is refitted. It continues the chain from its last saved step, then runs
   the stages after inference. The outputs are those of an uninterrupted run. This works for
   runs that stopped in the inference stage or later; a run that stopped before its emulator
-  was saved is rerun from its `config/resolved.yaml`.
+  was saved is rerun from its `config/resolved.yaml`. The message and the summary of an
+  interrupted run give the command that applies.
 - **Extending** a run, completed or not, writes a new run directory next to it, or under
   `--output-root` (for example when the run sits in a read-only archive):
 
@@ -747,11 +748,15 @@ the errors, projected on those directions, match their expected χ²:
 - The summary and `validation/metrics.json` (`cross_validation.emulator_inflation`) give *a*,
   its value per fold, a leave-one-fold-out standard error, and the χ² at a = 1 with its
   excess z. The z assumes independent points; one fold's errors are correlated, so the
-  standard error is the better guide.
+  standard error is the better guide. The search spans 0.01–100. A factor at an end is reported
+  as "at most 0.01" or "at least 100" (`factor_at_limit`), without a standard error; at least
+  100 with `cross_validated` raises a warning, because the likelihood then uses 100, which may
+  be too small.
 - **The run warns** when *a* ≥ 1.2 with excess z ≥ 3 and nothing is inflated.
 - **`likelihood.emulator_inflation`** sets the factor the likelihood multiplies the emulator
   covariance by: `none` (default), a number ≥ 1, or `cross_validated` (*a*, at least 1). The
-  sensitivity analysis uses the same factor; `bpk closure` estimates each mock emulator's own
+  sensitivity analysis uses the same factor (the constraints, and the emulator-variance shares
+  and uncertainty bands of the Sobol' indices); `bpk closure` estimates each mock emulator's own
   factor by cross-validating its training points (folds × `cross_validation_folds` extra fits),
   so no mock helps set its own factor.
 - **Example.** In a 50-point application with five emulated and two scale parameters (57
@@ -824,6 +829,13 @@ Consequences:
 - the basis is the leading eigenvectors of the average of the two fidelities' covariances, so
   each fidelity weighs equally, however many runs it has.
 
+A source in other units, or of another normalization, would take over this basis. If the spread
+(standard deviation over the runs) of any observable differs between the fidelities by more than
+a factor 3, every source observable is first rescaled to the target runs' spread, noise included.
+The summary says so, and `emulator/metadata.json` gives the factors (`source_output_rescale`).
+Below that the outputs are left as they are: the ratio of spreads, estimated from few target runs,
+would only add noise.
+
 Predictions use the target runs' mean. The truncation covariance comes from the target runs'
 residuals outside the basis. `pca_components` is checked against the number of target runs.
 
@@ -834,10 +846,14 @@ and held-out points outside the training bounds, and the Sobol ranges, use the t
 **Validation.** The holdout and the cross-validation hold out target points:
 - **Counterparts.** By default (`validation.source_counterparts: drop`), the source run at a
   held-out point's parameters is held out too. The point is then predicted as a new parameter
-  point, which is the task inference faces. `keep` keeps that source run.
+  point, which is the task inference faces. `keep` keeps that source run. Two runs are at the
+  same parameters if every coordinate agrees within 1e-4 of its range. If many target runs have a
+  source run within 5e-3 but not 1e-4, a warning asks whether the files round the same points
+  differently.
 - **Comparison.** The cross-validation also fits the same folds with the target runs alone. For
   each point it takes the squared error over the training variance, and tests the mean log ratio
-  of the two against its standard error (|z| ≥ 2).
+  of the two against its standard error (|z| ≥ 2). If the target runs alone cannot be fitted in
+  some fold, the comparison is skipped with a warning.
 - **Warnings.** A source that makes the emulator worse is reported as negative transfer, with a
   warning. A fitted ρ at its lower bound (0.01) means the source does not inform that component;
   the fit warns about that too.
@@ -1107,8 +1123,8 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   - the same treating the points as independent, which overstates the evidence;
   - per point, χ² over its expectation and the distance to the nearest design point.
 
-  An applied factor outside the interval is a calibration flag. The search spans 0.01–100; an
-  end there is open (below 0.01, the interval reaches 0, so an emulator accurate enough to need no
+  An applied factor outside the interval is a calibration flag, and so is a needed factor beyond
+  100, unless the factor applied removes the excess. The search spans 0.01–100; an end there is open (below 0.01, the interval reaches 0, so an emulator accurate enough to need no
   inflation is not flagged when its uncertainty is left out).
 - Each validation point also becomes a mock, as with design points: its parameters are the
   truth, scale parameters get prior draws, the data are its simulated values plus a
@@ -1119,12 +1135,15 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   verdicts come from shared-error tests instead. Each mock's analysis is linearized at its truth;
   with the emulator's covariance between the points (times the applied factor) and independent
   measurement and simulation noise, this gives the correlation of z = (posterior mean − truth) / sd
-  between mocks and parameters. Per parameter, the mean of z (bias) is compared with its standard
+  between mocks and parameters. The prior is part of the linearized analysis: in a direction the
+  data hardly constrain, the posterior mean stays near the prior's, and the error is the truth's
+  scatter about it. Per parameter, the mean of z (bias) is compared with its standard
   error under that correlation, and the mean of z² (spread) with 1 (scaled χ²); jointly, the mean
   z vector with its covariance (χ²). All are two-sided and Bonferroni-corrected (family-wise 0.01).
   The report gives the effective number of mocks per parameter: what the mocks are worth for the
   bias. The coverages and the uniformity p-values are still shown, without verdicts
-  (`calibration.json` keeps theirs as `uniformity_verdict`).
+  (`calibration.json` keeps theirs as `uniformity_verdict`). A mock whose linearization fails is
+  left out of these tests; the summary and the flags say how many (`mocks_left_out`).
 
 On the synthetic CRN example (10 points; the emulator's errors in one observable correlate 0.66
 between points on average), residuals drawn from the emulator's own joint error model give a

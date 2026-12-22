@@ -70,9 +70,15 @@ REPLICATE_VALUE_Z_MAX = 4.0
 VALIDATION_NOISE_CORRELATION_MAX = 0.1
 #: Largest accepted |R_ii - 1|, |R_ij - R_ji| and negative eigenvalue of a supplied correlation matrix.
 CORRELATION_TOLERANCE = 1e-8
+#: Two runs are at the same parameters if every coordinate agrees within this fraction of the parameter's range:
+#: loose enough for a design file written with about five significant digits.
+SAME_POINT_TOLERANCE = 1e-4
+#: Points that agree within this fraction only are reported when many target runs have such a source run (designs
+#: rounded further, which the pairing above misses).
+NEAR_POINT_TOLERANCE = 5e-3
 PARAMETER_NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_.\-]*$"
 RESERVED_NAMES = frozenset(
-    {"design_id", "observable_id", "walker", "step", "log_prob", "log_prior", "log_likelihood"}
+    {"design_id", "observable_id", "walker", "step", "log_prob", "log_prior", "log_likelihood", "joint"}
 )
 #: Largest accepted |C_ij - C_ji| / sqrt(C_ii C_jj) in a supplied covariance.
 COVARIANCE_SYMMETRY_TOLERANCE = 1e-8
@@ -235,7 +241,7 @@ class TrainingData:
                             output_noise_factor=self.output_noise_factor)
 
 
-def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = 1e-9) -> np.ndarray:
+def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = SAME_POINT_TOLERANCE) -> np.ndarray:
     """(len(a), len(b)) mask of rows of ``a`` and ``b`` at the same parameters: every coordinate equal within
     ``tolerance`` times that parameter's range over both."""
     a, b = np.atleast_2d(a), np.atleast_2d(b)
@@ -243,6 +249,23 @@ def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = 1e-9) -> np
     span = np.ptp(both, axis=0)
     span = np.where(span > 0, span, 1.0)
     return np.all(np.abs(a[:, None, :] - b[None, :, :]) <= tolerance * span, axis=2)
+
+
+def _warn_almost_matching(path: Path, design: np.ndarray, source_design: np.ndarray) -> None:
+    """Warn when many target runs have a source run close to them but not at the same parameters: the same design
+    rounded differently, whose source counterparts validation then keeps in training."""
+    same = matching_points(design, source_design).any(axis=1)
+    near = matching_points(design, source_design, NEAR_POINT_TOLERANCE).any(axis=1) & ~same
+    n, p = design.shape
+    # Expected number of such pairs for unrelated designs (uniform points).
+    chance = n * min(1.0, len(source_design) * (2 * NEAR_POINT_TOLERANCE) ** p)
+    if near.sum() >= max(2, 0.2 * n, 3 * chance):
+        _warn(
+            f"{path}: {int(near.sum())} of {n} target runs have a source run within {NEAR_POINT_TOLERANCE:g} of the "
+            f"parameter ranges but not at the same parameters (within {SAME_POINT_TOLERANCE:g}). If these are the same "
+            "points written with different numbers of digits, use the same values in both files: otherwise the source "
+            "runs at held-out target points stay in the training data, and validation errors come out too small"
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -1511,6 +1534,8 @@ def load_dataset(config: Config) -> Dataset:
     if "source_design" in paths:
         source_ids, source_design = load_design(paths["source_design"], [p for p in parameters if not p.is_scale],
                                                 role="source design")
+        if config.validation.source_counterparts == "drop":
+            _warn_almost_matching(paths["source_design"], design, source_design)
         source_from_replicates = "source_simulation_replicates" in paths
         source_simulations, source_se = load_simulations(paths["source_simulations"], source_ids, observable_ids,
                                                          training_noise, replicates=source_from_replicates,

@@ -37,7 +37,6 @@ where u, v are the GP predictive means and variances of the scores and
 
 from __future__ import annotations
 
-import json
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,6 +55,7 @@ from sklearn.gaussian_process.kernels import ConstantKernel, Matern, Sum, WhiteK
 from .config import PCAGPSettings
 from .data import TrainingData
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning
+from .jsonio import json_text
 
 FORMAT_VERSION = 1
 #: Smallest accepted ratio of the last retained to the first PCA eigenvalue.
@@ -301,8 +301,9 @@ class PCAGPEmulator:
 
         y_mean = Y.mean(axis=0)
         spread = Y.std(axis=0, ddof=0)
-        if np.any(spread == 0.0):
-            constant = [training.observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
+        flat = np.ptp(Y, axis=0) == 0.0  # not spread == 0: the computed spread of a constant 0.1 is about 1e-17
+        if flat.any():
+            constant = [training.observable_ids[j] for j in np.flatnonzero(flat)]
             raise PocketknifeError(f"observable(s) constant over the training points: {constant}")
         if settings.output_scaling == "measurement_sd":
             if output_scale is None:
@@ -336,6 +337,7 @@ class PCAGPEmulator:
         W = pca.components_
         noise_info: dict[str, Any] | None = None
         score_noise = np.zeros((n, k))
+        varying_noise = score_noise  # the part that varies between design points, for the noise fractions
         noise_corr = np.array(training.output_corr, dtype=float) if correlated else None
         if noisy:
             A = np.asarray(training.output_se, dtype=float) / y_scale  # (n, m) standardized standard errors
@@ -347,11 +349,13 @@ class PCAGPEmulator:
                 # independent-noise term (the part of the noise not shared between runs).
                 F = np.asarray(training.output_noise_factor, dtype=float) / y_scale[None, :, None]  # (n, m, r)
                 score_noise = (np.einsum("jl,ilr->ijr", W, F) ** 2).sum(axis=2)  # (n, k)
+                varying_noise = _varying_noise_variance(F, W)
                 noise_info = {"truncation_trace": float(np.trace(truncation_cov)),
                               "truncation_note": "training residual covariance of the realized outputs, "
                               "nothing subtracted (the shared noise is part of the emulated function)"}
             else:
                 score_noise = _projected_noise_variance(A, W, noise_corr)  # (n, k): diag(W N_i W^T)
+                varying_noise = score_noise
                 mean_noise = _mean_noise_covariance(A, noise_corr)  # mean_i N_i
                 truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (A**2).mean(axis=0).tolist()
@@ -418,7 +422,7 @@ class PCAGPEmulator:
                 independent.append(level * score_var)  # score units
                 _describe_independent_noise(info, j, level, cap)
             if noisy:
-                fraction = float(score_noise[:, j].mean() / score_var)
+                fraction = float(varying_noise[:, j].mean() / score_var)
                 info["training_noise_fraction_of_score_variance"] = fraction
                 info["training_noise_sd_range_score_units"] = [
                     float(np.sqrt(score_noise[:, j].min())),
@@ -977,7 +981,7 @@ class PCAGPEmulator:
             "versions": self._versions(),
         }
         joblib.dump(payload, model_path)
-        (directory / "metadata.json").write_text(json.dumps(self.metadata(), indent=2) + "\n")
+        (directory / "metadata.json").write_text(json_text(self.metadata()))
         return directory
 
     @classmethod
@@ -1112,6 +1116,13 @@ def _remove_truncation_noise(raw: np.ndarray, mean_noise: np.ndarray, W: np.ndar
         "truncation_trace_corrected": float(np.trace(corrected)),
     }
     return corrected, info
+
+
+def _varying_noise_variance(F: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """(n, k): variance of each retained score's noise after removing its mean over the runs, for a standardized
+    noise factor F (n, m, r).  The part common to all runs shifts every output together: the output means absorb
+    it, and it is no part of the scores' variance."""
+    return (np.einsum("jl,ilr->ijr", W, F - F.mean(axis=0)) ** 2).sum(axis=2)
 
 
 def _with_independent_noise(kernel, cap: float):

@@ -15,6 +15,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from scipy import stats  # noqa: E402
 
+from .validation import inflation_text  # noqa: E402
+
 if TYPE_CHECKING:
     from .runner import RunRecord
 
@@ -53,6 +55,15 @@ NOISY_ASSUMPTIONS = {
         "their supplied noise)."
     ),
 }
+LIKELIHOOD_ASSUMPTION = (
+    "Gaussian likelihood with C_total(theta) = C_measurement + C_emulator(theta): measurement and "
+    "emulator errors are assumed independent; no model discrepancy term."
+)
+EXACT_EMULATOR_ASSUMPTION = (
+    "Gaussian likelihood with C_total = C_measurement: likelihood.emulator_uncertainty is false, so the emulator "
+    "covariance is left out (it is used in the validation only) and the emulator mean is taken as exact; no model "
+    "discrepancy term."
+)
 ASSUMPTIONS = [
     "Independent uniform priors on finite intervals.",  # replaced per run by _prior_assumption
     DETERMINISTIC_ASSUMPTION,
@@ -61,8 +72,7 @@ ASSUMPTIONS = [
     "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters.",
     "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
     "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample).",
-    "Gaussian likelihood with C_total(theta) = C_measurement + C_emulator(theta): measurement and "
-    "emulator errors are assumed independent; no model discrepancy term.",
+    LIKELIHOOD_ASSUMPTION,
     "Inference uses the emulator refit on all design points unless validation.refit_on_all_data is false; "
     "the holdout validation describes the emulator fitted on the training subset.",
     "emcee walkers of one ensemble are not independent chains; convergence is judged from integrated "
@@ -89,6 +99,8 @@ def assumptions(record: RunRecord) -> list[str]:
     noisy = NOISY_ASSUMPTIONS.get(mode)
     result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
     result[0] = _prior_assumption(record.dataset.parameters)
+    if not record.config.likelihood.emulator_uncertainty:
+        result[result.index(LIKELIHOOD_ASSUMPTION)] = EXACT_EMULATOR_ASSUMPTION
     inflation = _inflation_assumption(record)
     if inflation:
         result.insert(4, inflation)
@@ -98,14 +110,18 @@ def assumptions(record: RunRecord) -> list[str]:
 
 
 def _inflation_assumption(record: RunRecord) -> str | None:
-    setting = record.config.likelihood.emulator_inflation
-    if setting == "none" or record.validation is None:
+    likelihood = record.config.likelihood
+    setting = likelihood.emulator_inflation
+    if setting == "none" or record.validation is None or not likelihood.emulator_uncertainty:
         return None
     from .runner import emulator_inflation
 
+    # A run stopped inside its cross-validation has no factor yet.
+    known = setting != "cross_validated" or "cross_validation" in record.validation.metrics
+    factor = f"{emulator_inflation(record):.3g}" if known else "a factor that this run did not get to"
     how = ("estimated by cross-validation along the directions the parameters move the prediction in, at least 1"
            if setting == "cross_validated" else "given in the configuration")
-    return (f"The likelihood multiplies the emulator covariance by {emulator_inflation(record):.3g} "
+    return (f"The likelihood multiplies the emulator covariance by {factor} "
             f"(likelihood.emulator_inflation, {how}): the GP variances and the truncation covariance (and, with "
             "noise shared between design points, the terms driven by the noise model) are taken to understate "
             "the emulator error by one common factor.")
@@ -244,12 +260,15 @@ def plot_corner(record: RunRecord, path: Path) -> str:
         label_kwargs={"fontsize": 9},
         labels=[_label(p) for p in dataset.parameters],
         titles=list(dataset.parameter_names),  # short names: long labels overlap neighbouring panels
-        truths=dataset.truth_vector(),
+        # corner cannot draw truth lines on a single panel: with one parameter the line is added below.
+        truths=dataset.truth_vector() if dataset.n_parameter > 1 else None,
         truth_color="C3",
         quantiles=[0.16, 0.5, 0.84],
         show_titles=True,
         title_fmt=".3g",
     )
+    if dataset.truth is not None and dataset.n_parameter == 1:
+        fig.axes[0].axvline(dataset.truth_vector()[0], color="C3")
     fig.suptitle("Posterior" + (" (red: truth)" if dataset.truth else ""), y=1.04)
     return _save(fig, path)
 
@@ -307,13 +326,15 @@ def make_figures(record: RunRecord) -> list[str]:
 
 
 def _fmt(value: Any, digits: int = 4) -> str:
+    if value is None:
+        return "n/a"
     if isinstance(value, (bool, np.bool_)):
         return "yes" if value else "no"
     if isinstance(value, (int, np.integer)):
         return str(value)
     if isinstance(value, (float, np.floating)):
         if not np.isfinite(value):
-            return str(value)
+            return "n/a" if np.isnan(value) else str(value)
         return f"{value:.{digits}g}"
     return str(value)
 
@@ -410,6 +431,14 @@ def _section_emulator(record: RunRecord) -> list[str]:
                   + ", ".join(_fmt(r, 3) for r in mf["source_share_of_target_variance"])) + "."
                if None not in mf["rho"] else "")
         )
+        rescale = mf.get("source_output_rescale")
+        if rescale:
+            lines.append("")
+            lines.append(
+                "The spread of the source outputs over their runs differs from the target's by more than a factor 3 for "
+                "at least one observable (other units or normalization?): before the fit, each observable's source "
+                f"outputs were multiplied by the target's spread over the source's ({_fmt(min(rescale), 3)} to "
+                f"{_fmt(max(rescale), 3)}).")
         lines.append("")
     lines.append(
         (f"Output scaling: `{record.config.emulator.settings.output_scaling}`. " if mf else
@@ -423,14 +452,15 @@ def _section_emulator(record: RunRecord) -> list[str]:
     if noise["mode"] != "deterministic":
         lines.append("")
         shared = noise["mode"] == "design_correlated_standard_errors"
-        source = (record.dataset.simulation_corr_info or {}) if record.dataset is not None else {}
-        estimated = source.get("source") == "replicates"
-        origin = (("Training noise: standard errors and noise correlation between design points estimated from "
-                   f"{source.get('n_replicates')} {'banks' if source.get('kind') == 'banks' else 'bootstrap replicates'}")
-                  if estimated else
-                  "Training noise: supplied standard errors, correlated between design points (factor of rank "
-                  f"{noise['noise_correlation']['rank']})")
         if shared:
+            source = (record.dataset.simulation_corr_info or {}) if record.dataset is not None else {}
+            estimated = source.get("source") == "replicates"
+            origin = (("Training noise: standard errors and noise correlation between design points estimated from "
+                       f"{source.get('n_replicates')} "
+                       f"{'banks' if source.get('kind') == 'banks' else 'bootstrap replicates'}")
+                      if estimated else
+                      "Training noise: supplied standard errors, correlated between design points (factor of rank "
+                      f"{noise['noise_correlation']['rank']})")
             interpolation = noise["factor_interpolation"]
             lines.append(
                 origin + "; the emulator models the realized output (the simulator plus this realization of the "
@@ -527,7 +557,9 @@ def _section_validation(record: RunRecord) -> list[str]:
         f"- Retained components: chi2/dof = {_fmt(retained['ratio'], 3)} (dof {retained['dof']}, 95% band "
         f"{_fmt(retained['band_95'][0], 3)}-{_fmt(retained['band_95'][1], 3)}): {retained['verdict']}."
     )
-    if trunc["energy_ratio"] is not None:
+    if v["pca_components"] >= v["n_observable"]:
+        lines.append("- PCA truncation: n/a (every component is kept).")
+    elif trunc["energy_ratio"] is not None:
         lines.append(
             f"- PCA truncation: held-out / predicted residual energy = {_fmt(trunc['energy_ratio'], 3)}; "
             f"held-out residual outside the covariance range: {_fmt(trunc['heldout_energy_fraction_outside_covariance_range'], 3)}."
@@ -561,16 +593,18 @@ def _section_validation(record: RunRecord) -> list[str]:
         inflation = cv.get("emulator_inflation") or {}
         if inflation.get("factor") is not None:
             se = inflation.get("factor_se")
-            per_fold = ", ".join(_fmt(f, 2) for f in inflation.get("per_fold", []))
+            per_fold = ", ".join(inflation_text(f, ".2g") for f in inflation.get("per_fold", []))
             lines.append(
                 f"- Cross-validated emulator error along the directions the parameters move the prediction in: "
-                f"{_fmt(inflation['factor'], 3)}" + ("" if se is None else f" ± {_fmt(se, 2)}")
+                f"{inflation_text(inflation['factor'])}" + ("" if se is None else f" ± {_fmt(se, 2)}")
                 + f" x the emulator covariance (per fold {per_fold}; chi2 {_fmt(inflation['chi2_observed'], 4)} "
                 f"against {_fmt(inflation['chi2_expected'], 4)} at 1, excess z = {_fmt(inflation['excess_z'], 2)}). "
                 f"Applied in the likelihood: {_fmt(inflation['applied'], 3)} "
                 f"(`likelihood.emulator_inflation: {inflation['setting']}`)"
-                + (". **Posteriors are likely overconfident; consider `cross_validated`.**"
-                   if "warning" in inflation else ".")
+                + ("." if "warning" not in inflation else
+                   ". **Posteriors are likely overconfident; consider `cross_validated`.**"
+                   if inflation["setting"] == "none" else
+                   ". **The factor stopped at the largest one searched: posteriors may be overconfident.**")
             )
             split = inflation.get("shared_noise")
             if split and split.get("factor_if_noise_model_exact") is not None:
@@ -578,7 +612,7 @@ def _section_validation(record: RunRecord) -> list[str]:
                 lines.append(
                     "  With noise shared between design points, the factor assumes the noise-model terms of the "
                     "emulator covariance are understated like the GP and truncation terms. If the noise model "
-                    f"were exact: {_fmt(split['factor_if_noise_model_exact'], 3)}"
+                    f"were exact: {inflation_text(split['factor_if_noise_model_exact'])}"
                     + ("" if exact_se is None else f" ± {_fmt(exact_se, 2)}")
                     + " on the GP and truncation terms, about "
                     f"{_fmt(split['effective_latent_factor_if_noise_model_exact'], 3)} on the likelihood's emulator "
@@ -707,8 +741,12 @@ def _section_predictive(record: RunRecord) -> list[str]:
     )
     lines = ["## Posterior predictive", ""]
     lines.append(
-        f"{len(record.predictive.parameters)} posterior draws. 'Simulator output' includes parameter and emulator "
-        "uncertainty (latent simulator output); 'new measurement' adds the measurement covariance."
+        f"{len(record.predictive.parameters)} posterior draws. 'Simulator output' includes "
+        + ("parameter and emulator uncertainty (latent simulator output)"
+           if record.config.likelihood.emulator_uncertainty else
+           "the parameter uncertainty only: likelihood.emulator_uncertainty is false, so the emulator mean is taken as "
+           "the simulator output")
+        + "; 'new measurement' adds the measurement covariance."
     )
     lines += ["", markdown_table(rows, 4), ""]
     return lines
@@ -723,14 +761,16 @@ def _section_sensitivity(record: RunRecord) -> list[str]:
 
 
 def write_summary(record: RunRecord) -> Path:
+    from .runner import continue_hint
+
     lines = [f"# Run summary: {record.config.run.name}", ""]
     status = record.status if record.status in ("completed", "running") else f"**{record.status}**"
     lines.append(f"- Status: {status}")
     lines.append(f"- Run directory: `{record.run_dir}`")
     lines.append(f"- Started: {record.started}; finished: {record.finished or 'n/a'}")
     if record.status == "interrupted":
-        lines.append(f"- Stopped in stage `{record.failed_stage}` ({record.error}); resume with "
-                     f"`bpk resume {record.run_dir}`")
+        lines.append(f"- Stopped in stage `{record.failed_stage}` ({record.error}); "
+                     + continue_hint(record.run_dir))
     elif record.error:
         lines.append(f"- Failed stage: `{record.failed_stage}`; error: `{record.error}` (see `run.log`)")
     for entry in record.resumed:

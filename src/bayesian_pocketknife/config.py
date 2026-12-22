@@ -252,8 +252,10 @@ class ClosureConfig(_Section):
     on_diagnostic_flags: Literal["warn", "fail"] = "warn"
     #: With per-bank values (noise correlated between design points): banks held out of each mock's
     #: emulator, whose mean is the mock's simulated data, so its noise is independent of the training
-    #: noise.  Default: 1 when per-bank values are given, otherwise 0 (mocks from the design points'
-    #: values, whose noise the emulator has partly learned).
+    #: noise.  Default: with per-bank values, about 1 / r groups of banks and at least 5 (r: the simulation
+    #: noise variance over the measurement variance), which gives the mocks about the measurement variance as
+    #: simulation noise (resolve_held_out_banks); otherwise 0 (mocks from the design points' values, whose noise the
+    #: emulator has partly learned).
     held_out_banks: NonNegInt | None = None
 
 

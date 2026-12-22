@@ -4,8 +4,10 @@ the target model, at which the analysis is made.
 Both fidelities share one PCA basis.  Outputs are scaled with the target's mean and a common scale (the
 square root of the mean of the two fidelities' variances, or the measurement standard errors); each
 fidelity is centred on its own mean, and the basis is the leading eigenvectors of the average of the two
-fidelities' covariances, so both weigh equally however many runs each has.  The truncation error is the
-target runs' residual covariance outside the basis.
+fidelities' covariances, so both weigh equally however many runs each has.  Source outputs whose spread
+is very different from the target's (other units, another normalization) are first rescaled to it
+(:func:`source_output_rescale`).  The truncation error is the target runs' residual covariance outside
+the basis.
 
 Each retained score follows the autoregressive model of Kennedy and O'Hagan (2000),
 
@@ -66,6 +68,7 @@ from .emulator import (
     _realized_noise_info,
     _realized_noise_state,
     _remove_truncation_noise,
+    _varying_noise_variance,
     check_pca_components,
     uncertainty_semantics,
 )
@@ -73,6 +76,11 @@ from .errors import ConfigError, PocketknifeError, PocketknifeWarning
 
 #: Bounds of rho, in normalized score units.  At the lower bound the source does not inform the component.
 RHO_BOUNDS = (1e-2, 1e2)
+#: Spreads (standard deviations over the runs) of an observable that differ by more than this factor between the
+#: fidelities make every source output be rescaled to the target's spread (source_output_rescale).  On biased toy
+#: sources (12-24 target runs), rescaling lowers the cross-validated error from a ratio of 3 on, and costs up to 10 %
+#: at equal spreads and few target runs.
+SOURCE_SPREAD_RATIO_MAX = 3.0
 INITIAL_RHO = 1.0
 #: Prior variance of each level's mean (normalized score units, where the scores have variance 1): the
 #: scores are centred on each fidelity's sample mean, so this carries the uncertainty of that estimate.
@@ -302,6 +310,21 @@ def _level_parts(kernel) -> tuple[float, np.ndarray]:
     return float(product.k1.constant_value), np.atleast_1d(product.k2.length_scale).astype(float)
 
 
+def source_output_rescale(target_outputs: np.ndarray, source_outputs: np.ndarray) -> np.ndarray | None:
+    """Per observable, the factor that gives the source outputs the target's standard deviation over the runs, if
+    any observable's differ by more than SOURCE_SPREAD_RATIO_MAX; None if all are alike.
+
+    The two fidelities share the output scale, the PCA basis and the score scale, so source outputs in other units
+    or of another normalization would take over the basis and push rho to its bounds.  All observables are rescaled
+    or none: rescaling some would distort the source's pattern across observables.  Alike spreads are left alone:
+    their ratio, estimated from few target runs, would only add noise.  Observables constant at a fidelity keep 1.
+    """
+    constant = (np.ptp(target_outputs, axis=0) == 0) | (np.ptp(source_outputs, axis=0) == 0)
+    target, source = target_outputs.std(axis=0), source_outputs.std(axis=0)
+    ratio = np.divide(target, source, out=np.ones_like(target), where=~constant)
+    return ratio if np.any(np.abs(np.log(ratio)) > np.log(SOURCE_SPREAD_RATIO_MAX)) else None
+
+
 def nested_fraction(target_design: np.ndarray, source_design: np.ndarray) -> tuple[int, int]:
     """(target points with a source run at the same parameters, target points)."""
     return int(matching_points(target_design, source_design).any(axis=1).sum()), len(target_design)
@@ -377,9 +400,12 @@ class MultiFidelityEmulator(PCAGPEmulator):
         if np.any(upper <= lower):
             raise PocketknifeError("a training parameter column is constant; cannot scale inputs")
         mean_T, mean_S = YT.mean(axis=0), YS.mean(axis=0)
-        spread = np.sqrt(0.5 * (YT.var(axis=0) + YS.var(axis=0)))
-        if np.any(spread == 0.0):
-            constant = [training.observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
+        rescale = source_output_rescale(YT, YS)
+        source_factor = np.ones(m) if rescale is None else rescale
+        spread = np.sqrt(0.5 * (YT.var(axis=0) + source_factor**2 * YS.var(axis=0)))
+        flat = (np.ptp(YT, axis=0) == 0.0) & (np.ptp(YS, axis=0) == 0.0)  # not spread == 0: rounding errors
+        if flat.any():
+            constant = [training.observable_ids[j] for j in np.flatnonzero(flat)]
             raise PocketknifeError(f"observable(s) constant over the training runs: {constant}")
         if settings.output_scaling == "measurement_sd":
             if output_scale is None:
@@ -394,7 +420,8 @@ class MultiFidelityEmulator(PCAGPEmulator):
                                        "it must not be ignored")
             y_scale = spread
         ZT = (YT - mean_T) / y_scale  # the target, centred on its mean: the prediction's reference
-        ZS = (YS - mean_S) / y_scale  # the source, centred on its own mean
+        source_scale = y_scale / source_factor  # the source's outputs and noise, on the target's scale
+        ZS = (YS - mean_S) / source_scale  # the source, centred on its own mean
         W, eigenvalues, total = _principal_basis(ZT, ZS, k)
         if eigenvalues[k - 1] <= MIN_EIGENVALUE_RATIO * eigenvalues[0]:
             raise ConfigError(f"emulator.settings.pca_components = {k}: component {k} carries no variance "
@@ -405,16 +432,18 @@ class MultiFidelityEmulator(PCAGPEmulator):
         truncation_cov = 0.5 * (truncation_cov + truncation_cov.T)
         target_total = float(np.trace(ZT.T @ ZT))
         noise_T, noise_S = np.zeros((nT, k)), np.zeros((nS, k))
+        varying_noise_T = noise_T  # the part that varies between target runs, for the noise fractions
         noise_info, factor = None, None
         if noisy:
-            AT, AS = np.asarray(training.output_se) / y_scale, np.asarray(source.output_se) / y_scale
+            AT, AS = np.asarray(training.output_se) / y_scale, np.asarray(source.output_se) / source_scale
             if shared:
                 # Realized-output model (decision 44): each fidelity's shared noise is part of its emulated
                 # function; the projected run noise only caps each fidelity's learned independent noise.
                 FT = np.asarray(training.output_noise_factor, dtype=float) / y_scale[None, :, None]
-                FS = np.asarray(source.output_noise_factor, dtype=float) / y_scale[None, :, None]
+                FS = np.asarray(source.output_noise_factor, dtype=float) / source_scale[None, :, None]
                 noise_T = (np.einsum("jl,ilr->ijr", W, FT) ** 2).sum(axis=2)
                 noise_S = (np.einsum("jl,ilr->ijr", W, FS) ** 2).sum(axis=2)
+                varying_noise_T = _varying_noise_variance(FT, W)
                 factor = {"target": FT, "source_rank": FS.shape[2]}
                 noise_info = {"truncation_trace": float(np.trace(truncation_cov)),
                               "truncation_note": "the target runs' residual covariance of the realized outputs, "
@@ -423,6 +452,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 RT = None if training.output_corr is None else np.asarray(training.output_corr, dtype=float)
                 RS = None if source.output_corr is None else np.asarray(source.output_corr, dtype=float)
                 noise_T, noise_S = _projected_noise_variance(AT, W, RT), _projected_noise_variance(AS, W, RS)
+                varying_noise_T = noise_T
                 mean_noise = _mean_noise_covariance(AT, RT)
                 truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (AT**2).mean(axis=0).tolist()
@@ -446,7 +476,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "W": W, "eigenvalues": eigenvalues, "total": total, "target_total": target_total, "tT": tT, "tS": tS,
             "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
             "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
-            "y_scale": y_scale, "nT": nT, "nS": nS, "noisy": noisy, "factor": factor, "unit_XT": unit(XT),
+            "y_scale": y_scale, "rescale": rescale, "varying_noise_T": varying_noise_T, "nT": nT, "nS": nS, "noisy": noisy, "factor": factor, "unit_XT": unit(XT),
         }
 
     def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> MultiFidelityEmulator:
@@ -476,7 +506,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 independent.append([level * score_var for level in levels])  # score units
                 _describe_fidelity_noise(info, j, levels, caps)
             if prep["noisy"]:
-                fraction = float(prep["noise"][prep["nS"]:, j].mean() / score_var)
+                fraction = float(prep["varying_noise_T"][:, j].mean() / score_var)
                 info["training_noise_fraction_of_score_variance"] = fraction
                 if fraction > NOISE_DOMINATED_FRACTION:
                     info["notes"].append(f"PCA component {j + 1}: the target runs' training noise is {fraction:.0%} "
@@ -499,6 +529,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "target_upper": np.max(training.design, axis=0),
             "output_mean": prep["mean_T"],
             "source_output_mean": prep["mean_S"],
+            "source_output_rescale": prep["rescale"],
             "output_scale": prep["y_scale"],
             "pca": None,
             "components": W,
@@ -613,9 +644,14 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "source_share_of_target_variance": [gp.get("source_share_of_target_variance")
                                                     for gp in state["gp_info"]],
                 "source_output_mean": state["source_output_mean"].tolist(),
+                "source_output_rescale": None if state.get("source_output_rescale") is None
+                else state["source_output_rescale"].tolist(),
                 "note": "the analysis is at the target fidelity (design.csv); the source runs only train the "
                 "emulator. rho: the source's coefficient per component (normalized score units); source share: "
-                "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes",
+                "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes. "
+                "source_output_rescale: factor per observable on the source outputs before the fit (the target's spread "
+                f"over the source's), applied when one differs from 1 by more than a factor {SOURCE_SPREAD_RATIO_MAX:g}; "
+                "null: none",
             },
             "input_scaling": {
                 "method": "training_bounds",
@@ -631,7 +667,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "mean": state["output_mean"].tolist(),
                 "scale": state["output_scale"].tolist(),
                 "note": "mean: the target runs'; scale: "
-                + ("sqrt of the mean of the two fidelities' variances (ddof 0)"
+                + ("sqrt of the mean of the two fidelities' variances (ddof 0), the source's after its rescaling"
                    if self.settings.output_scaling == "standard" else
                    "measurement standard errors (sqrt of the measurement covariance diagonal)"),
             },
@@ -821,6 +857,47 @@ def _emukit_hyperparameters(model, parameter_names) -> dict[str, Any]:
     return out
 
 
+def _emukit_nonlinear_hyperparameters(model, parameter_names) -> dict[str, Any]:
+    """The fitted hyperparameters of Emukit's nonlinear model: the source GP and, for the target, a kernel in
+    (parameters) x (source output) plus a discrepancy kernel in the parameters."""
+
+    def matern(kernel, names):
+        return (float(np.asarray(kernel.variance).ravel()[0]),
+                dict(zip(names, np.asarray(kernel.lengthscale).ravel().astype(float).tolist())))
+
+    interaction, discrepancy = model.models[1].kern.parts
+    scaling, previous = interaction.parts
+    source, delta = matern(model.models[0].kern, parameter_names), matern(discrepancy, parameter_names)
+    return {
+        "signal_variance_normalized": source[0], "length_scales_unit_inputs": source[1],
+        "discrepancy_variance_normalized": delta[0], "discrepancy_length_scales_unit_inputs": delta[1],
+        "scaling_kernel": dict(zip(("variance", "length_scales_unit_inputs"), matern(scaling, parameter_names))),
+        "source_output_kernel": dict(zip(("variance", "length_scale_source_output"),
+                                         matern(previous, ("source output",)))),
+    }
+
+
+def nonlinear_bound_checks(c: int, fitted: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Bound hits, warnings and notes of component ``c``'s nonlinear model (no rho: the source's output is an
+    input of the target's kernel)."""
+    hits, messages = [], []
+    parts = (("source", fitted["signal_variance_normalized"], fitted["length_scales_unit_inputs"]),
+             ("discrepancy", fitted["discrepancy_variance_normalized"], fitted["discrepancy_length_scales_unit_inputs"]),
+             ("scaling", *fitted["scaling_kernel"].values()), ("source-output", *fitted["source_output_kernel"].values()))
+    for level, variance, ells in parts:
+        for bound, side in zip(CONSTANT_BOUNDS, ("lower", "upper")):
+            if np.isclose(variance, bound, rtol=1e-3):
+                hits.append(f"{level} variance at {side} bound {bound}")
+        for name, ell in ells.items():
+            if np.isclose(ell, LENGTH_SCALE_BOUNDS[0], rtol=1e-3):
+                hits.append(f"{level} length scale of {name} at lower bound {LENGTH_SCALE_BOUNDS[0]}")
+                messages.append(f"PCA component {c}: the {level} kernel's length scale for {name} is at its lower bound "
+                                f"({LENGTH_SCALE_BOUNDS[0]}); outputs may be rough or noisy in this direction")
+            elif np.isclose(ell, LENGTH_SCALE_BOUNDS[1], rtol=1e-3):
+                hits.append(f"{level} length scale of {name} at upper bound {LENGTH_SCALE_BOUNDS[1]} (insensitive)")
+    return hits, messages, []
+
+
 class EmukitComponent:
     """One retained score's Emukit model, on normalized scores (y / sd); predicts the target fidelity."""
 
@@ -894,10 +971,11 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                 for level in model.models:
                     level.Gaussian_noise.variance.fix(noise)
                 model.optimize()
-                fitted = {}
+                fitted = _emukit_nonlinear_hyperparameters(model, parameter_names)
         component = EmukitComponent(model, mf.model == "nonlinear", sd)
-        hits, messages, notes = [], [], []
-        if fitted:
+        if mf.model == "nonlinear":
+            hits, messages, notes = nonlinear_bound_checks(j + 1, fitted)
+        else:
             hits, messages, notes = autoregressive_bound_checks(
                 j + 1, fitted["rho"], fitted["signal_variance_normalized"],
                 list(fitted["length_scales_unit_inputs"].values()), fitted["discrepancy_variance_normalized"],
@@ -905,8 +983,6 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
         info = {
             "component": j + 1,
             "kernel": f"Emukit {mf.model} multifidelity model (GPy)",
-            "signal_variance_normalized": None,
-            "length_scales_unit_inputs": {},
             "rho": None,
             "source_share_of_target_variance": None,
             **fitted,

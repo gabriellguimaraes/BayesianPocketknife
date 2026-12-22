@@ -35,6 +35,7 @@ from scipy import stats
 from scipy.optimize import minimize
 
 from .errors import PocketknifeError, RunInterrupted
+from .jsonio import json_text
 from .likelihood import Problem
 
 #: Heuristic thresholds for flagging insufficient runs (recorded in outputs).
@@ -142,8 +143,8 @@ class EmceeResult:
     def save(self, directory: Path) -> None:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "settings.json").write_text(json.dumps(self.settings, indent=2) + "\n")
-        (directory / "diagnostics.json").write_text(json.dumps(self.diagnostics, indent=2) + "\n")
+        (directory / "settings.json").write_text(json_text(self.settings))
+        (directory / "diagnostics.json").write_text(json_text(self.diagnostics))
         self.samples_table().to_csv(directory / "posterior_samples.csv", index=False)
 
 

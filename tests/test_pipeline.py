@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import shutil
 import warnings
+from pathlib import Path
 
 import yaml
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import bayesian_pocketknife.runner as runner
@@ -15,7 +19,9 @@ from bayesian_pocketknife.cli import main
 from bayesian_pocketknife.config import load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator
+from bayesian_pocketknife.jsonio import json_text
 from bayesian_pocketknife.likelihood import Problem, UniformPrior, gaussian_loglike
+from bayesian_pocketknife.report import write_summary
 from bayesian_pocketknife.runner import run_analysis
 
 from .conftest import EXAMPLE, edit_yaml
@@ -55,8 +61,6 @@ def _small_budget(config_path, output_root):
 def first_run(tmp_path_factory):
     work = tmp_path_factory.mktemp("pipeline")
     example = work / "example"
-    import shutil
-
     shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
     config = _small_budget(example / "config.yaml", work / "results")
     with warnings.catch_warnings():
@@ -82,6 +86,13 @@ def test_run_writes_all_outputs(first_run):
     assert provenance["packages"]["emcee"]
     ordering = json.loads((record.run_dir / "data" / "ordering.json").read_text())
     assert ordering["parameters"] == ["theta_1", "theta_2"]
+    assert "(section _section" not in summary
+
+    def refuse(name):
+        raise AssertionError(f"{name} is not valid JSON")
+
+    for path in record.run_dir.rglob("*.json"):
+        json.loads(path.read_text(), parse_constant=refuse)
     # Short budget: the sampler diagnostics must flag it.
     assert any("sampler diagnostic" in w["message"] for w in record.warnings)
 
@@ -226,3 +237,83 @@ def test_optimized_initialization_in_a_run(first_run):
         warnings.simplefilter("ignore")
         again = run_analysis(run.run_dir / "config" / "resolved.yaml")
     np.testing.assert_array_equal(again.inference.chain, run.inference.chain)
+
+
+# --------------------------------------------------------------------------- reports
+
+
+def test_json_text_writes_no_number_that_json_lacks():
+    data = {"a": float("nan"), "b": [np.inf, -np.inf, 1.5], "c": np.array([1.0, np.nan]), "d": np.float64("inf"),
+            "e": (np.int64(3), np.bool_(True)), "f": Path("x"), "g": None}
+    text = json_text(data, default=str)
+    assert text.endswith("}\n")
+    assert json.loads(text) == {"a": None, "b": [None, None, 1.5], "c": [1.0, None], "d": None, "e": [3, True],
+                                "f": "x", "g": None}
+    assert json.loads(json_text({"a": object()}, default=lambda value: float("nan"))) == {"a": None}
+
+
+def test_the_summary_says_when_the_emulator_covariance_is_left_out(first_run, tmp_path):
+    record, _, _ = first_run
+    texts = {}
+    for uncertainty in (True, False):
+        changed = copy.copy(record)
+        changed.run_dir = tmp_path
+        likelihood = record.config.likelihood.model_copy(update={"emulator_uncertainty": uncertainty,
+                                                                 "emulator_inflation": 1.0})
+        changed.config = record.config.model_copy(update={"likelihood": likelihood})
+        texts[uncertainty] = write_summary(changed).read_text()
+    assert "C_measurement + C_emulator(theta)" in texts[True] and "parameter and emulator uncertainty" in texts[True]
+    assert "multiplies the emulator covariance" in texts[True]
+    for claim in ("C_measurement + C_emulator(theta)", "parameter and emulator uncertainty",
+                  "multiplies the emulator covariance"):
+        assert claim not in texts[False]
+    assert "the emulator mean is taken as exact" in texts[False] and "the parameter uncertainty only" in texts[False]
+
+
+@pytest.fixture(scope="module")
+def one_parameter_run(tmp_path_factory):
+    """One parameter with a truth, two observables and both components kept, second-order indices asked for."""
+    work = tmp_path_factory.mktemp("one_parameter")
+    x = (np.arange(16) + 0.5) / 16
+    values = {"flow": 1 + np.sin(2 * x), "size": 3 - x**2}
+    files = {
+        "parameters.yaml": yaml.safe_dump({"schema_version": 1, "parameters": [
+            {"name": "eta", "label": "eta", "unit": "none",
+             "prior": {"distribution": "uniform", "minimum": 0.0, "maximum": 1.0}}]}),
+        "truth.yaml": yaml.safe_dump({"schema_version": 1, "parameters": {"eta": 0.4}}),
+        "design.csv": "design_id,eta\n" + "".join(f"d{i:02d},{v}\n" for i, v in enumerate(x)),
+        "observables.csv": "observable_id,label,unit,group,x\n" + "".join(f"{o},{o},none,g,0\n" for o in values),
+        "simulations.csv": "design_id,observable_id,value\n" + "".join(
+            f"d{i:02d},{o},{v[i]!r}\n" for i in range(len(x)) for o, v in
+            ((o, [float(a) for a in v]) for o, v in values.items())),
+        "measurements.csv": "observable_id,value,standard_error\n"
+        f"flow,{1 + np.sin(0.8)},0.03\nsize,{3 - 0.16},0.03\n",
+    }
+    for name, text in files.items():
+        (work / name).write_text(text)
+    config = _small_budget(shutil.copy(EXAMPLE / "config.yaml", work / "config.yaml"), work / "results")
+
+    def change(config):
+        config["emulator"]["settings"]["pca_components"] = 2
+        config["sensitivity"] = {"samples": 64, "bootstrap": 10, "second_order": True}
+
+    edit_yaml(config, change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return run_analysis(config)
+
+
+def test_a_run_with_one_parameter_and_a_truth(one_parameter_run):
+    record = one_parameter_run
+    assert record.status == "completed"
+    assert (record.run_dir / "figures" / "corner.png").is_file()
+    table = pd.read_csv(record.run_dir / "sensitivity" / "sobol_second_order.csv")
+    assert len(table) == 0 and {"parameter_1", "parameter_2", "S2"} <= set(table.columns)
+
+
+def test_no_truncation_ratio_when_every_component_is_kept(one_parameter_run):
+    metrics = one_parameter_run.validation.metrics
+    assert metrics["truncation"]["energy_ratio"] is None
+    assert not any("truncation" in message for message in metrics["warnings"])
+    summary = (one_parameter_run.run_dir / "summary.md").read_text()
+    assert "PCA truncation: n/a (every component is kept)" in summary and "nan" not in summary

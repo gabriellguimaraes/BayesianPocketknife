@@ -266,6 +266,7 @@ def test_noisy_pipeline_runs(example_dir, toy, tmp_path, mode):
     assert record.status == "completed"
     summary = (record.run_dir / "summary.md").read_text()
     assert f"Training noise: `{mode}`" in summary
+    assert "(section _section" not in summary and "fixed per-point GP observation noise" in summary
     if correlated:
         assert "supplied correlation between observables" in summary
         assert (record.run_dir / "inputs" / "simulation_correlation.csv").is_file()

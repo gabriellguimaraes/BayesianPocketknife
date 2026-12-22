@@ -48,7 +48,8 @@ def _print_check(result) -> None:
 
 
 EXIT_STATUS = ("Exit status: 0 completed, 2 invalid configuration or inputs, 3 sampler checks failed (with "
-               "inference.settings.on_diagnostic_flags: fail), 4 interrupted (resumable with `bpk resume`).")
+               "inference.settings.on_diagnostic_flags: fail), 4 interrupted (resumable with `bpk resume` once the "
+               "emulator is saved).")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         "run",
         help="run the full analysis into a new run directory",
         description="Ctrl-C or SIGTERM stops the run (during sampling, after the current step) and marks it "
-        "interrupted; `bpk resume` continues it. " + EXIT_STATUS,
+        "interrupted; `bpk resume` continues it if the emulator was already saved. " + EXIT_STATUS,
     )
     run.add_argument("config", help="path to config.yaml")
     run.add_argument("--output-root", help="override run.output_root (relative to the current directory)")

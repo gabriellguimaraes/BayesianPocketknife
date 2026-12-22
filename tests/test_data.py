@@ -147,6 +147,7 @@ REJECTIONS = [
     ("parameter unknown key", _yaml("parameters.yaml", lambda p: p["parameters"][0].update(scale="log")), "unknown key"),
     ("parameter duplicate", _yaml("parameters.yaml", lambda p: p["parameters"][1].update(name="theta_1")), "duplicate parameter"),
     ("parameter reserved", _yaml("parameters.yaml", lambda p: p["parameters"][1].update(name="log_prob")), "reserved"),
+    ("parameter named joint", _yaml("parameters.yaml", lambda p: p["parameters"][1].update(name="joint")), "reserved"),
     # measurements.csv
     ("meas missing", _drop_line("measurements.csv", 3), "no measurement for observable"),
     ("meas unknown", _append("measurements.csv", "curve_99,1.0,0.1"), "unknown observable_id"),

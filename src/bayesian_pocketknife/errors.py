@@ -30,7 +30,8 @@ class CalibrationCheckError(PocketknifeError):
 
 
 class RunInterrupted(KeyboardInterrupt):
-    """A run stopped on SIGINT (Ctrl-C) or SIGTERM; ``bpk resume <run directory>`` continues it.
+    """A run stopped on SIGINT (Ctrl-C) or SIGTERM; ``bpk resume <run directory>`` continues it
+    if its emulator was already saved.
 
     It derives from KeyboardInterrupt, not Exception, so that best-effort ``except Exception``
     handlers never swallow an interruption.

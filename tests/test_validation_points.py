@@ -4,6 +4,7 @@ emulator at all of them (``closure.truths: validation_points``)."""
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import warnings
@@ -18,6 +19,7 @@ from scipy.linalg import block_diag
 
 from bayesian_pocketknife.cli import main
 from bayesian_pocketknife.closure import (
+    _linearized,
     _mock_seeds,
     calibration_summary,
     linear_check,
@@ -520,3 +522,101 @@ def test_bpk_validate_reads_the_validation_points(val_dir, capsys):
     assert main(["validate", str(val_dir / "config.yaml")]) == 0
     _shift_point_outside(val_dir)
     assert main(["validate", str(val_dir / "config.yaml")]) == 2
+
+
+# --------------------------------------------------------------------------- the prior, limits, untested parameters
+
+
+def test_a_direction_left_to_the_prior_is_no_bias(val_dir):
+    """One PCA component for two parameters: a direction is left to the prior, where the posterior mean errs by
+    the prior's width.  Without the prior the assumed errors of the two parameters are +-1 correlated within a
+    mock, which the posterior means are not.  Posterior means of the exact linear-Gaussian analysis, with errors
+    drawn from the likelihood's model, must pass the tests."""
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset, k=1)
+    points, names = dataset.validation_points, dataset.parameter_names
+    n, m, D = points.n_point, dataset.n_observable, dataset.n_parameter
+    seeds = _mock_seeds(11, n)
+    correlation = shared_error_correlation(dataset, emulator, 1.0, True, [(i, seeds[i]) for i in range(n)])
+    np.testing.assert_allclose(correlation.reshape(n * D, n * D).diagonal(), 1.0)
+    precision = np.diag([1 / p.prior.sd**2 for p in dataset.parameters])
+    lins = []
+    for i in range(n):
+        problem, truth = mock_problem(dataset, emulator, i, np.random.default_rng(int(seeds[i][0])), True,
+                                      (points.simulations[i], points.noise_cov[i]), 1.0, points.design[i])
+        lins.append(_linearized(problem, dataset, truth))
+    assert all(lin.rank == 1 for lin in lins)
+    covariances = [np.linalg.inv(lin.fisher + precision) for lin in lins]
+    cov = emulator.joint_covariance(points.design)
+    cov[np.arange(n), :, np.arange(n), :] += points.noise_cov + np.asarray(dataset.measurement_cov)
+    L = np.linalg.cholesky(cov.reshape(n * m, n * m) + 1e-12 * np.eye(n * m))
+    rng = np.random.default_rng(4)
+    for i, (lin, P) in enumerate(zip(lins, covariances)):
+        free = lin.covariance[0, 1] / np.sqrt(lin.covariance[0, 0] * lin.covariance[1, 1])
+        assert abs(free) == pytest.approx(1.0) and abs(correlation[i, 0, i, 1]) < 0.999
+        # The factor applied is 1, so the errors have the posterior covariance (F + L)^-1.
+        assert correlation[i, 0, i, 1] == pytest.approx(P[0, 1] / np.sqrt(P[0, 0] * P[1, 1]), rel=1e-6)
+    flagged, spread_p, draws = 0, [], 200
+    for _ in range(draws):
+        e = (L @ rng.standard_normal(n * m)).reshape(n, m)
+        # Truths drawn from the prior: the prior mean minus the truth has the prior's covariance.
+        offset = rng.standard_normal((n, D)) / np.sqrt(np.diag(precision))
+        z = np.array([(P @ (lin.weighted @ e_i + precision @ o)) / np.sqrt(np.diag(P))
+                      for lin, P, e_i, o in zip(lins, covariances, e, offset)])
+        tests = shared_error_tests(z, correlation, None, names, 0.01)
+        flagged += tests["joint"]["verdict"].startswith("biased")
+        spread_p.append([tests["parameters"][name]["spread"]["p_value"] for name in names])
+    # Measured with four draw seeds: joint test at 1 %: 0.5-1.5 %; spread p < 0.1 in 8.5-12.5 % of draws.
+    low = np.mean(np.array(spread_p) < 0.1, axis=0)
+    assert flagged / draws < 0.05 and np.all((0.03 < low) & (low < 0.18))
+
+
+def test_a_factor_beyond_the_search_is_flagged_however_much_is_applied(val_dir):
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    points = dataset.validation_points
+    wrong = dataclasses.replace(dataset, validation_points=dataclasses.replace(points,
+                                                                               simulations=1.5 * points.simulations))
+    for applied in (99.0, 100.0, 120.0):
+        check = validation_point_check(emulator, wrong, applied)
+        assert check["joint"]["factor_interval"]["lower"] == 100.0 and check["joint"]["factor_at_limit"] == "upper"
+        assert check["joint"]["at_applied_factor"]["excess_z"] > 1.96
+        assert len(check["flags"]) == 1 and "overconfident" in check["flags"][0]
+        assert "a factor of at least 100 (95 % interval >100 to >100)" in check["flags"][0]
+    assert validation_point_check(emulator, wrong, 1e9)["flags"] == []
+
+
+def test_mocks_without_a_defined_error_are_left_out_and_said_so():
+    n = 20
+    mocks = _shifted_mocks(np.random.default_rng(2).standard_normal(n) + 2.0)
+    mocks.loc[3, "sd_a"] = 0.0
+    identity = np.eye(n)[:, None, :, None]
+    with np.errstate(divide="ignore"):
+        result = calibration_summary(mocks, ("a",), shared_correlation=identity)
+    test = result["quantities"]["a"]["shared_error"]
+    assert test["mocks_left_out"] == 1 and test["bias"]["effective_mocks"] == pytest.approx(n - 1)
+    kept = mocks.drop(index=3)["mean_a"].mean()
+    assert test["bias"]["mean"] == pytest.approx(kept)
+    assert any("1 of 20 mocks left out" in flag for flag in result["flags"])
+    assert any("biased (posterior means above" in flag for flag in result["flags"])
+    result = calibration_summary(_shifted_mocks(np.zeros(n)), ("a",), shared_correlation=np.full_like(identity, np.nan))
+    assert result["quantities"]["a"]["verdict"].startswith("not tested")
+    assert [flag.split(":")[0] for flag in result["flags"]] == ["a", "joint"]
+
+
+def test_uneven_validation_points_are_named_as_such(val_dir):
+    mocks = _shifted_mocks(np.random.default_rng(2).standard_normal(20)).assign(prior_weight=np.linspace(0.5, 1.5, 20))
+    for truths in ("design points", "validation points"):
+        result = calibration_summary(mocks, ("a",), {"a": 1e-6}, truths=truths)
+        (flag,) = [flag for flag in result["flags"] if "not spread evenly" in flag]
+        assert f"the {truths} of a are not spread evenly" in flag and truths in result["weighting"]["assumption"]
+
+    edit_yaml(val_dir / "parameters.yaml", lambda c: c["parameters"][0].update(prior={
+        "distribution": "normal", "mean": 0.5, "sd": 0.3, "minimum": 0.0, "maximum": 1.0}))
+    edit_yaml(val_dir / "config.yaml", lambda c: c["closure"].update(mocks=2))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_closure(val_dir / "config.yaml", mocks=3)
+    assert "This assumes the validation points are spread evenly" in (record.run_dir / "summary.md").read_text()
+    archived = load_config(record.run_dir / "config" / "resolved.yaml")
+    assert len(record.mocks) == 3 and archived.closure.mocks == 3  # --mocks is part of the archived study
