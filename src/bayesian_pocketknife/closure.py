@@ -85,6 +85,8 @@ from .validation import (
 
 #: Credible levels at which coverage is reported.
 LEVELS = (0.5, 0.68, 0.9, 0.95)
+#: Peak memory of the joint check at the validation points, per (points x observables)^2 (measured).
+JOINT_CHECK_BYTES = 56
 #: Family-wise significance of the uniformity tests (Bonferroni over parameters + joint).
 UNIFORMITY_ALPHA = 0.01
 #: KS p-value below which the design is taken to be unevenly spread (the prior weights assume it is even).
@@ -323,7 +325,24 @@ def _validation_preflight(config: Config, dataset: Dataset, mocks: int | None,
             f"the mock analyses use nwalkers = {settings.nwalkers} (inference.settings with closure.inference); "
             f"at least {needed} are needed"
         )
+    needed_bytes = JOINT_CHECK_BYTES * (available * dataset.n_observable) ** 2
+    free = _available_memory()
+    if free is not None and needed_bytes > 0.8 * free:
+        warnings.warn(
+            f"closure: the joint check at {available} validation points x {dataset.n_observable} observables needs about "
+            f"{needed_bytes / 1e9:.1f} GB of memory, and about {free / 1e9:.1f} GB are available: the system may stop the "
+            "study without a message. Use fewer validation points, or a computer with more memory",
+            PocketknifeWarning, stacklevel=2)
     return n_mocks, settings
+
+
+def _available_memory() -> int | None:
+    """Bytes of memory available to new processes (Linux); None where that is not known."""
+    try:
+        text = Path("/proc/meminfo").read_text()
+    except OSError:
+        return None
+    return next((1024 * int(line.split()[1]) for line in text.splitlines() if line.startswith("MemAvailable:")), None)
 
 
 # --------------------------------------------------------------------------- one mock
@@ -493,7 +512,8 @@ def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, auto
 def _ignored_message(record: ClosureRecord) -> str:
     mock_noise = (None if record.bank_info is None
                   else record.bank_info["mock_noise_variance_over_measurement"]["median"])
-    return ignored_noise_message(record.ignored_noise, mock_noise)
+    return ignored_noise_message(record.ignored_noise, mock_noise,
+                                 validation_points=record.config.closure.truths == "validation_points")
 
 
 def _mock_seeds(seed: int, n_mocks: int) -> list[np.ndarray]:
@@ -538,10 +558,10 @@ def _run_mock(dataset, emulators, inflations, settings, emulator_uncertainty, ho
         )
         samples = result.flat_samples()
         hpd = truth_credible_level(problem, result, truth)["hpd_level_of_truth"]
+        simulated = dataset.simulations[row] if target is None else target[0]
+        linear = linear_check(problem, dataset, truth, simulated, np.random.default_rng([int(seeds[0]), 11]))
     mean, sd = samples.mean(axis=0), samples.std(axis=0)
     diag = result.diagnostics
-    simulated = dataset.simulations[row] if target is None else target[0]
-    linear = linear_check(problem, dataset, truth, simulated, np.random.default_rng([int(seeds[0]), 11]))
     out: dict[str, Any] = {"mock": index, "design_id": dataset.design_ids[row] if validation is None
                            else validation.ids[row], "fold": fold}
     if group >= 0:
@@ -1203,7 +1223,7 @@ def _validation_emulator(record: ClosureRecord) -> tuple[dict, dict]:
                     {k: v for k, v in record.point_check.items() if k != "points"})
         joint = record.point_check["joint"]
         logger.info("validation points: joint chi2 %.1f vs %.1f expected; factor needed %s",
-                    joint["chi2_observed"], joint["chi2_expected"], joint["factor"])
+                    joint["chi2_observed"], joint["chi2_expected"], inflation_text(joint["factor"], ".2f"))
     return {(-1, -1): emulator}, {(-1, -1): applied}
 
 
@@ -1288,7 +1308,7 @@ def _execute(record: ClosureRecord) -> None:
 # --------------------------------------------------------------------------- report
 
 
-def _linear_lines(linear: dict[str, Any] | None) -> list[str]:
+def _linear_lines(linear: dict[str, Any] | None, emulator_uncertainty: bool) -> list[str]:
     from .report import _fmt, markdown_table
 
     if not linear:
@@ -1311,7 +1331,9 @@ def _linear_lines(linear: dict[str, Any] | None) -> list[str]:
             "(emulator, and the mock's own simulation noise) and the measurement draw's. Closures of one "
             "`run.seed` draw the same measurement errors, so their sampled coverages are not independent: compare "
             "them by the measurement-averaged numbers. A model-part RMS z above 1 means the emulator covariance "
-            "understates the error along that parameter's direction (see `likelihood.emulator_inflation`).", "",
+            "understates the error along that parameter's direction ("
+            + ("see `likelihood.emulator_inflation`" if emulator_uncertainty else
+               "expected here: `likelihood.emulator_uncertainty` is false, so the likelihood leaves it out") + ").", "",
             markdown_table(pd.DataFrame(rows)), "",
             f"Joint coverage {levels} %: linear "
             + " / ".join(f"{v:.2f}" for v in joint["coverage_linear"].values())
@@ -1564,7 +1586,7 @@ def write_closure_summary(record: ClosureRecord) -> Path:
     else:
         lines += ["No calibration flags.", ""]
     lines.append(f"Note: {cal['note']}.")
-    lines += _linear_lines(cal.get("linear"))
+    lines += _linear_lines(cal.get("linear"), record.config.likelihood.emulator_uncertainty)
     timing = record.mocks["seconds"]
     lines += ["", "## Mock analyses", "",
               f"Median autocorrelation time (max over parameters) {_fmt(record.mocks['tau_max'].median(), 3)}; "

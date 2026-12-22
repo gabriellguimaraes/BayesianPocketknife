@@ -123,6 +123,12 @@ UNCERTAINTY_OFF_WITH_SHARED_NOISE = (
     "latent emulator mean (about as large as the shared noise), which the likelihood then ignores. "
     "Their calibration is optimistic; prefer keeping the emulator uncertainty on"
 )
+UNCERTAINTY_OFF_AT_VALIDATION_POINTS = (
+    "the training noise is correlated between design points and likelihood.emulator_uncertainty is off: the "
+    "likelihood ignores the error that the shared noise leaves in the latent emulator mean (about as large as the "
+    "shared noise). The validation points have random numbers of their own, so their mocks contain this error and "
+    "can come out overconfident; prefer keeping the emulator uncertainty on"
+)
 NOISY_VALUE_SEMANTICS = (
     "Mean and covariance of the simulated (noisy) values at each point, for simulations that share the "
     "training simulations' random numbers, with the supplied noise factor F: the mean is the emulated realized "
@@ -321,6 +327,7 @@ class PCAGPEmulator:
                 )
             y_scale = spread
         Z = (Y - y_mean) / y_scale
+        output_variance = float(Z.var(axis=0).sum())  # m with 'standard' scaling
 
         pca = PCA(n_components=k, svd_solver="full").fit(Z)
         eigenvalues = pca.explained_variance_
@@ -359,7 +366,8 @@ class PCAGPEmulator:
                 mean_noise = _mean_noise_covariance(A, noise_corr)  # mean_i N_i
                 truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (A**2).mean(axis=0).tolist()
-            noise_info["mean_noise_variance_over_output_variance"] = float((A**2).mean())
+            noise_info["mean_noise_variance_over_output_variance"] = float(
+                (A**2).mean(axis=0).sum() / output_variance)
             if correlated:
                 off = ~np.eye(m, dtype=bool)
                 batch = noise_corr if noise_corr.ndim == 3 else noise_corr[None]
@@ -454,6 +462,7 @@ class PCAGPEmulator:
             "input_upper": upper,
             "output_mean": y_mean,
             "output_scale": y_scale,
+            "standardized_variance": output_variance,
             "pca": pca,
             "components": pca.components_.copy(),
             "pca_mean": pca.mean_.copy(),
@@ -611,7 +620,8 @@ class PCAGPEmulator:
         r = state["noise_rank"]
         shapes = {"cov": (n, m, m), "var": (n, m), "coefficients": (n, k, r)}
         noise = np.empty(shapes[output])
-        chunk = max(1, SHARED_CHUNK_ELEMENTS // (m * r))
+        # Per point: Phi (m x r), and the distances to the training points (n_train x n_parameter).
+        chunk = max(1, SHARED_CHUNK_ELEMENTS // max(m * r, state["noise_train_inputs"].size))
         for start in range(0, n, chunk):
             rows = slice(start, start + chunk)
             Phi = self._local_factor(unit_X[rows])
@@ -950,7 +960,7 @@ class PCAGPEmulator:
                     else ""
                 ),
                 "trace_standardized": float(np.trace(trunc)),
-                "fraction_of_standardized_variance": float(np.trace(trunc) / trunc.shape[0]),
+                "fraction_of_standardized_variance": _variance_fraction(trunc, state),
                 "rank": rank,
                 "sd_original_units": np.sqrt(np.clip(np.diag(self.truncation_cov), 0, None)).tolist(),
             },
@@ -1025,6 +1035,12 @@ class PCAGPEmulator:
         return emulator
 
 
+def _variance_fraction(cov: np.ndarray, state: dict[str, Any]) -> float:
+    """The trace of a standardized covariance over the (target) training outputs' standardized variance."""
+    # Emulators saved before this was stored: the number of observables (right for one fidelity, scaled by its spread).
+    return float(np.trace(cov) / state.get("standardized_variance", len(cov)))
+
+
 def ignored_noise_error(noise_covs: np.ndarray, measurement_cov: np.ndarray, observable_ids) -> dict[str, Any]:
     """Size of the error the shared training noise leaves in the latent emulator mean, which a likelihood
     without emulator uncertainty ignores.
@@ -1052,8 +1068,8 @@ def ignored_noise_error(noise_covs: np.ndarray, measurement_cov: np.ndarray, obs
             for l, o in enumerate(observable_ids)
         },
         "note": "error the shared training noise leaves in the latent emulator mean (noise_covariance of the "
-        "latent prediction), relative to the measurement variance, at held-out design points; ignored by "
-        "a likelihood without emulator uncertainty, and invisible to closure and cross-validation",
+        "latent prediction), relative to the measurement variance, at the held-out points; ignored by a likelihood "
+        "without emulator uncertainty, and invisible to cross-validation and to closure at design points",
     }
 
 
@@ -1066,13 +1082,17 @@ UNCERTAINTY_OFF_WITH_HELD_OUT_BANKS = (
 )
 
 
-def ignored_noise_message(summary: dict[str, Any], mock_noise: float | None = None) -> str:
+def ignored_noise_message(summary: dict[str, Any], mock_noise: float | None = None,
+                          validation_points: bool = False) -> str:
     """The shared-noise caveat, with the measured size of the ignored error.  ``mock_noise``: the
-    held-out-bank mocks' simulation noise over the measurement variance (median), if they are used."""
-    lead = (UNCERTAINTY_OFF_WITH_SHARED_NOISE if mock_noise is None
+    held-out-bank mocks' simulation noise over the measurement variance (median), if they are used;
+    ``validation_points``: the mocks are validation points."""
+    lead = (UNCERTAINTY_OFF_AT_VALIDATION_POINTS if validation_points
+            else UNCERTAINTY_OFF_WITH_SHARED_NOISE if mock_noise is None
             else UNCERTAINTY_OFF_WITH_HELD_OUT_BANKS.format(mock_noise=mock_noise))
+    where = "validation" if validation_points else "held-out design"
     return (
-        f"{lead}. Measured at {summary['n_points']} held-out design points: the "
+        f"{lead}. Measured at {summary['n_points']} {where} points: the "
         f"ignored error has a variance of {summary['variance_over_measurement_median']:.2g}x the measurement "
         f"variance (median; up to {summary['variance_over_measurement_max']:.2g}x, "
         f"{summary['largest_observable']}), which would add about "

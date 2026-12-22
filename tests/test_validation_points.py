@@ -29,6 +29,7 @@ from bayesian_pocketknife.closure import (
     shared_error_correlation,
     shared_error_tests,
 )
+import bayesian_pocketknife.closure as closure_module
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator, output_scale_for
@@ -472,6 +473,8 @@ def test_closure_at_validation_points_end_to_end(val_dir, tmp_path, capsys):
     assert inflation["emulators"][0]["estimate"] == pytest.approx(expected)
     assert check["applied_factor"] == pytest.approx(max(1.0, expected))
     assert (run / "closure" / "folds.csv").exists() is False
+    noise = json.loads((run / "data" / "validation_replicates_info.json").read_text())
+    assert noise["n_replicates"] == N_REPLICATES and "noise_correlation_between_points" in noise
     summary = (run / "summary.md").read_text()
     assert "## Emulator check at the validation points" in summary and "mocks from validation points" in summary
     assert summary.index("## Emulator check") < summary.index("## Calibration")
@@ -514,8 +517,14 @@ def test_without_emulator_uncertainty_the_check_is_judged_at_factor_zero(val_dir
     check = record.point_check
     assert check["applied_factor"] == 0.0
     assert check["joint"]["at_applied_factor"]["chi2_expected"] < check["joint"]["chi2_expected"]
-    assert len(check["flags"]) == 1 and "overconfident" in check["flags"][0]
-    assert "leaves out the emulator uncertainty" in (record.run_dir / "summary.md").read_text()
+    # `emulator_inflation` is refused without the emulator uncertainty: no text may point to it.
+    assert len(check["flags"]) == 1 and "set likelihood.emulator_uncertainty: true" in check["flags"][0]
+    summary = (record.run_dir / "summary.md").read_text()
+    assert "leaves out the emulator uncertainty" in summary and "see `likelihood.emulator_inflation`" not in summary
+    # These mocks carry random numbers of their own: they do show the error of the shared noise.
+    caveat = next(line for line in summary.splitlines() if line.startswith("**Caveat:**"))
+    assert "random numbers of their own" in caveat and "validation points: the ignored error" in caveat
+    assert "held-out design points" not in caveat and "optimistic" not in caveat
 
 
 def test_bpk_validate_reads_the_validation_points(val_dir, capsys):
@@ -602,6 +611,19 @@ def test_mocks_without_a_defined_error_are_left_out_and_said_so():
     result = calibration_summary(_shifted_mocks(np.zeros(n)), ("a",), shared_correlation=np.full_like(identity, np.nan))
     assert result["quantities"]["a"]["verdict"].startswith("not tested")
     assert [flag.split(":")[0] for flag in result["flags"]] == ["a", "joint"]
+
+
+def test_a_joint_check_beyond_the_memory_warns(val_dir, monkeypatch):
+    dataset, config = _dataset(val_dir), load_config(val_dir / "config.yaml")
+    needed = closure_module.JOINT_CHECK_BYTES * (N_POINTS * dataset.n_observable) ** 2
+    for free, warns in ((needed, True), (2 * needed, False), (None, False)):
+        monkeypatch.setattr(closure_module, "_available_memory", lambda: free)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            closure_module.closure_preflight(config, dataset, None)
+        assert any("GB of memory" in str(w.message) for w in caught) == warns
+    monkeypatch.undo()
+    assert closure_module._available_memory() is None or closure_module._available_memory() > 0
 
 
 def test_uneven_validation_points_are_named_as_such(val_dir):

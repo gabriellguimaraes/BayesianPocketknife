@@ -120,6 +120,24 @@ def check_cross_validation_feasible(n_design: int, n_observable: int, folds: int
 # --------------------------------------------------------------------------- holdout
 
 
+def check_source_runs_left(training: TrainingData, fraction: float, folds: int | None, split_seed: int) -> None:
+    """Multifidelity: reject a holdout (``folds`` None) or cross-validation that leaves a fit fewer than two
+    source runs, once those at the held-out target points are dropped."""
+    ids = np.array(training.design_ids)
+    if folds is None:
+        kept = [("the holdout", list(holdout_split(training.design_ids, fraction, split_seed)[0]))]
+    else:
+        fold = _fold_assignment(len(ids), folds, split_seed)
+        kept = [(f"fold {k + 1} of validation.cross_validation_folds = {folds}", ids[fold != k].tolist())
+                for k in range(folds)]
+    for name, train_ids in kept:
+        left = training.subset(train_ids).source.n_design
+        if left < 2:
+            raise ConfigError(f"{name} leaves {left} source run(s) to fit with, and multifidelity emulation needs at "
+                              "least 2: those at held-out target points are dropped (validation.source_counterparts: "
+                              "drop). Add source runs, or set it to 'keep'")
+
+
 @dataclass(eq=False)
 class ValidationResult:
     emulator: PCAGPEmulator
@@ -467,6 +485,19 @@ def _likelihood_chi2_excess(table: pd.DataFrame, m: int) -> tuple[float, float |
     return 1.0 + excess / (len(table) * m), (excess / sd if sd > 0 else None)
 
 
+def _remedy(multifidelity: bool, emulator_uncertainty: bool, needed: float | None, applied: float) -> str:
+    """What to do about emulator errors larger than the likelihood assumes.  Closure studies and
+    'cross_validated' are not available with source runs."""
+    if not multifidelity:
+        return "check with `bpk closure`" + ("" if emulator_uncertainty else
+                                             ", or include the emulator uncertainty in the likelihood")
+    if not emulator_uncertainty:
+        return "add target runs, or include the emulator uncertainty in the likelihood"
+    if needed is not None and needed > applied and inflation_limit(needed) is None:
+        return f"add target runs, or set likelihood.emulator_inflation: {needed:.2f} (the factor cross-validated here)"
+    return "add target runs"
+
+
 def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
                            scale_powers, noise_split: bool = False):
     """Fit one emulator per fold and predict its points; returns the per-point table rows, the
@@ -542,8 +573,12 @@ def _target_only_comparison(training, settings, folds, split_seed, fit_seed, mea
     log keeps a few large errors from swamping the comparison.  A significant excess is negative
     transfer, and warned about.  Adds the target-only errors to ``table`` (as a column).  chi2/m is without
     inflation on both sides: the factor applied belongs to the multifidelity emulator."""
-    rows = _cross_validation_pass(training.without_source(), target_only_settings(settings), folds, split_seed,
-                                  fit_seed, measurement_cov, emulator_uncertainty, {})[0]
+    with warnings.catch_warnings(record=True) as caught:  # of emulators the run does not use: say so
+        warnings.simplefilter("always")
+        rows = _cross_validation_pass(training.without_source(), target_only_settings(settings), folds, split_seed,
+                                      fit_seed, measurement_cov, emulator_uncertainty, {})[0]
+    for message, category in dict.fromkeys((str(w.message), w.category) for w in caught):
+        warnings.warn(f"comparison with the target runs alone: {message}", category, stacklevel=3)
     alone = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
     key = "squared_error_over_training_variance"
     table[f"target_only_{key}"] = alone[key].to_numpy()
@@ -663,7 +698,8 @@ def cross_validate(
     rows, terms, term_folds, ignored, split = _cross_validation_pass(
         training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
         dict(scale_powers or {}), noise_split=True)
-    inflation_metrics = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation)
+    inflation_metrics = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation,
+                                           multifidelity=training.source is not None)
     applied = inflation_metrics["applied"]
     table = pd.DataFrame(rows)
     without_inflation = None
@@ -702,8 +738,9 @@ def cross_validate(
             + ("" if applied == 1.0 else f", even with the emulator covariance multiplied by {applied:.3g}")
             + f": expected likelihood "
             f"chi2/m at the true parameters is {chi2:.2f} instead of 1{z_text}; posteriors are "
-            "likely overconfident. Common with few design points per parameter; check with `bpk closure`"
-            + ("" if emulator_uncertainty else ", or include the emulator uncertainty in the likelihood")
+            "likely overconfident. Common with few "
+            + ("design points" if training.source is None else "target runs") + " per parameter; "
+            + _remedy(training.source is not None, emulator_uncertainty, inflation_metrics["factor"], applied)
         )
         _warn(metrics["warning"])
     metrics["emulator_inflation"] = inflation_metrics
@@ -727,7 +764,8 @@ def cross_validate(
     return metrics, table
 
 
-def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation) -> dict[str, Any]:
+def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation,
+                       multifidelity: bool = False) -> dict[str, Any]:
     if not emulator_uncertainty:
         return {"factor": None, "setting": inflation, "applied": 1.0,
                 "note": "not estimated: the likelihood leaves out the emulator covariance"}
@@ -749,8 +787,9 @@ def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflat
             f"cross-validated emulator errors along the directions the parameters move the prediction in are "
             f"{inflation_text(factor, '.2f')}" + ("" if se is None else f" +- {se:.2f}")
             + f" times the emulator covariance (excess "
-            f"z = {z:.1f} at 1); posteriors are likely overconfident. likelihood.emulator_inflation: "
-            "cross_validated multiplies the emulator covariance by this factor"
+            f"z = {z:.1f} at 1); posteriors are likely overconfident"
+            + (". likelihood.emulator_inflation: cross_validated multiplies the emulator covariance by this factor"
+               if not multifidelity else "; " + _remedy(True, True, factor, 1.0))
         )
     elif inflation == "cross_validated" and inflation_limit(factor) == "upper":
         result["warning"] = (
@@ -870,7 +909,8 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
             f"{inflation_text(factor, '.2f')} (95 % interval {' to '.join(interval_text(interval))}) on its "
             f"covariance, but the likelihood "
             f"applies {applied_factor:.3g}: posteriors are likely "
-            + ("overconfident (see likelihood.emulator_inflation)" if too_small else "wider than needed")
+            + ("wider than needed" if not too_small else "overconfident (see likelihood.emulator_inflation)"
+               if applied_factor > 0 else "overconfident (set likelihood.emulator_uncertainty: true)")
         )
     return {
         "n_points": n,
@@ -929,7 +969,8 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
     error = test.outputs - prediction.mean
     sd = prediction.sd
     z = error / (sd if included else np.sqrt(sd**2 + target_se**2))
-    train_sd = train.outputs.std(axis=0, ddof=1)
+    # NaN for an observable constant over the training points (possible with source runs that vary it).
+    train_sd = np.where(np.ptp(train.outputs, axis=0) > 0, train.outputs.std(axis=0, ddof=1), np.nan)
     baseline = test.outputs - train.outputs.mean(axis=0)
 
     by_observable = pd.DataFrame(

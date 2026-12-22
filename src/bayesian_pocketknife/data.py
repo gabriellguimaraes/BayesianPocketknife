@@ -773,7 +773,7 @@ def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design
     outside = (design < lower) | (design > upper)
     if outside.any():
         counts_outside = {names[j]: int(outside[:, j].sum()) for j in range(len(names)) if outside[:, j].any()}
-        _warn(f"design points outside the prior support (count per parameter): {counts_outside}")
+        _warn(f"{path}: design points outside the prior support (count per parameter): {counts_outside}")
     return tuple(ids), _readonly(design)
 
 
@@ -877,7 +877,7 @@ def load_simulations(
     scale = np.max(np.abs(outputs), axis=0)
     tiny = [observable_ids[j] for j in np.flatnonzero((spread > 0.0) & (spread <= 1e-10 * scale))]
     if tiny:
-        _warn(f"observable(s) {_preview(tiny)} vary by less than 1e-10 relative to their magnitude")
+        _warn(f"{path}: observable(s) {_preview(tiny)} vary by less than 1e-10 relative to their magnitude")
     return _readonly(outputs), (None if output_se is None else _readonly(output_se))
 
 
@@ -1263,7 +1263,8 @@ def _replicate_noise(path: Path, replicates: np.ndarray, attrs: dict[str, Any], 
     R = replicates.shape[2]
     if R < 2:
         raise InputError(f"{path}: dataset 'replicates' needs at least 2 replicates per value; got {R}")
-    mean = replicates.mean(axis=2)
+    # The mean of identical replicates (a deterministic simulator) must be exact: rounding errors would pass for noise.
+    mean = np.where(np.ptp(replicates, axis=2) == 0, replicates[:, :, 0], replicates.mean(axis=2))
     deviations = replicates - mean[:, :, None]
     factor = deviations / np.sqrt(R * (R - 1) if kind == "banks" else R - 1)
     se = np.sqrt((factor**2).sum(axis=2))

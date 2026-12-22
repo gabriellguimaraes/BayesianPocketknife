@@ -51,8 +51,8 @@ NOISY_ASSUMPTIONS = {
         "noise at each point, Phi(x) Phi(x)^T, with Phi the supplied factor averaged over nearby design points "
         "(Gaussian kernel weights, length scales chosen by leave-one-out). Validation, cross-validation and "
         "closure mocks compare held-out simulations that share the training random numbers with the emulated "
-        "realized output, plus their own noise not shared between runs (the share of "
-        "their supplied noise)."
+        "realized output, plus their own noise not shared between runs (the share of their supplied noise "
+        "covariance that the other runs' noise does not predict: the leave-one-out error fraction)."
     ),
 }
 LIKELIHOOD_ASSUMPTION = (
@@ -64,14 +64,39 @@ EXACT_EMULATOR_ASSUMPTION = (
     "covariance is left out (it is used in the validation only) and the emulator mean is taken as exact; no model "
     "discrepancy term."
 )
+EMULATOR_ASSUMPTION = (
+    "Emulator: per-observable output scaling (training spread, or the measurement standard errors with "
+    "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
+    "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters."
+)
+COVARIANCE_ASSUMPTION = (
+    "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
+    "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample)."
+)
+_MULTIFIDELITY_BASIS = (
+    "Emulator: two fidelities, trained on the target runs (the design) and the runs of a source model, predicting the "
+    "target. Per-observable output scaling common to both (their mean variance, or the measurement standard errors "
+    "with output_scaling: measurement_sd), each centred on its own mean, and one PCA basis common to both (each "
+    "fidelity weighing equally), truncated to k components. "
+)
+#: By emulator.settings.multifidelity.model; each replaces EMULATOR_ASSUMPTION.
+MULTIFIDELITY_ASSUMPTIONS = {
+    "linear": _MULTIFIDELITY_BASIS + (
+        "Per retained component, independently: target = rho x source + discrepancy (autoregressive model; Kennedy and "
+        "O'Hagan 2000), with rho constant in the parameters, and the source and the discrepancy independent GPs (ARD "
+        "Matern-5/2), fitted jointly; plug-in (maximum marginal likelihood) hyperparameters."),
+    "nonlinear": _MULTIFIDELITY_BASIS + (
+        "Per retained component, independently: target(x) = g(x, source(x)) (nonlinear autoregressive model; Perdikaris "
+        "et al. 2017), with the source and g GPs (ARD Matern-5/2), fitted one after the other, and the source's "
+        "uncertainty propagated by Monte Carlo; plug-in (maximum marginal likelihood) hyperparameters."),
+}
+MULTIFIDELITY_COVARIANCE_ASSUMPTION = COVARIANCE_ASSUMPTION.replace(
+    "training residuals (in-sample)", "the target runs' residuals (in-sample)")
 ASSUMPTIONS = [
     "Independent uniform priors on finite intervals.",  # replaced per run by _prior_assumption
     DETERMINISTIC_ASSUMPTION,
-    "Emulator: per-observable output scaling (training spread, or the measurement standard errors with "
-    "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
-    "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters.",
-    "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
-    "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample).",
+    EMULATOR_ASSUMPTION,
+    COVARIANCE_ASSUMPTION,
     LIKELIHOOD_ASSUMPTION,
     "Inference uses the emulator refit on all design points unless validation.refit_on_all_data is false; "
     "the holdout validation describes the emulator fitted on the training subset.",
@@ -99,6 +124,10 @@ def assumptions(record: RunRecord) -> list[str]:
     noisy = NOISY_ASSUMPTIONS.get(mode)
     result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
     result[0] = _prior_assumption(record.dataset.parameters)
+    mf = record.config.emulator.settings.multifidelity
+    if mf is not None:
+        result[result.index(EMULATOR_ASSUMPTION)] = MULTIFIDELITY_ASSUMPTIONS[mf.model]
+        result[result.index(COVARIANCE_ASSUMPTION)] = MULTIFIDELITY_COVARIANCE_ASSUMPTION
     if not record.config.likelihood.emulator_uncertainty:
         result[result.index(LIKELIHOOD_ASSUMPTION)] = EXACT_EMULATOR_ASSUMPTION
     inflation = _inflation_assumption(record)
@@ -405,9 +434,13 @@ def _section_coverage(record: RunRecord) -> list[str]:
     )
     if record.posterior_coverage is not None:
         pc = record.posterior_coverage
+        whose = ""
+        if record.dataset.source_design is not None:
+            target_only = record.emulator.metadata()["input_scaling"].get("target_lower")
+            whose = (" (the target runs')" if target_only else
+                     " (of the target and source runs together: this emulator was saved without the target runs' own)")
         lines.append(
-            f"Posterior samples outside the emulator training bounds"
-            + (" (the target runs')" if record.dataset.source_design is not None else "") + ": "
+            f"Posterior samples outside the emulator training bounds" + whose + ": "
             f"{_fmt(pc['fraction_outside_training_bounds'], 3)}."
         )
     return lines + [""]
@@ -421,9 +454,10 @@ def _section_emulator(record: RunRecord) -> list[str]:
     lines = ["## Emulator", ""]
     mf = meta.get("multifidelity")
     if mf:
+        refit = record.config.validation.refit_on_all_data
         lines.append(
             f"Multifidelity PCA-GP ({mf['implementation']}, {mf['model']} model) fitted on {mf['n_target']} target "
-            f"runs (the design) and {mf['n_source']} source runs ({mf['nested_target_points']} of the target points "
+            f"runs ({'the design' if refit else 'the training part of the holdout split'}) and {mf['n_source']} source runs ({mf['nested_target_points']} of the target points "
             f"also have a source run); one PCA basis for both fidelities, whose {pca['n_components']} components "
             f"retain {_fmt(pca['target_retained_variance_fraction'], 6)} of the target runs' scaled variance. "
             + ("Per component, rho (source coefficient) " + ", ".join(_fmt(r, 3) for r in mf["rho"])
@@ -583,12 +617,16 @@ def _section_validation(record: RunRecord) -> list[str]:
         inflated = "" if plain is None else (
             f", with the emulator covariance multiplied by {_fmt(cv['emulator_inflation']['applied'], 3)} as in the "
             f"likelihood; without it {_fmt(plain['likelihood_chi2_per_observable'], 3)}, excess z = "
-            f"{_fmt(plain['excess_z'], 2)}")
+            f"{_fmt(plain['excess_z'], 2)}"
+            + ("" if cv["likelihood_chi2_per_observable"] is not None else
+               "; n/a: the version that wrote this run computed it without the factor only"))
+        multifidelity = record.config.emulator.settings.multifidelity is not None
         lines.append(
             f"- Cross-validation ({cv['folds']} folds, all {cv['n_points']} points): expected likelihood "
             f"chi2/m at the true parameters = {_fmt(cv['likelihood_chi2_per_observable'], 3)} (1 if the "
             f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)}{inflated})"
-            + (". **Posteriors are likely overconfident; check with `bpk closure`.**" if "warning" in cv else ".")
+            + ("." if "warning" not in cv else ". **Posteriors are likely overconfident; "
+               + ("see the warning for what to do.**" if multifidelity else "check with `bpk closure`.**"))
         )
         inflation = cv.get("emulator_inflation") or {}
         if inflation.get("factor") is not None:
@@ -602,7 +640,8 @@ def _section_validation(record: RunRecord) -> list[str]:
                 f"Applied in the likelihood: {_fmt(inflation['applied'], 3)} "
                 f"(`likelihood.emulator_inflation: {inflation['setting']}`)"
                 + ("." if "warning" not in inflation else
-                   ". **Posteriors are likely overconfident; consider `cross_validated`.**"
+                   ". **Posteriors are likely overconfident; "
+                   + ("see the warning for what to do.**" if multifidelity else "consider `cross_validated`.**")
                    if inflation["setting"] == "none" else
                    ". **The factor stopped at the largest one searched: posteriors may be overconfident.**")
             )

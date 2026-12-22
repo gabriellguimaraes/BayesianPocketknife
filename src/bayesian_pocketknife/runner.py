@@ -42,7 +42,7 @@ from .config import Config, load_config
 from .data import Dataset, load_dataset
 from .emulator import PCAGPEmulator, output_scale_for
 from .multifidelity import load_emulator, make_emulator
-from .errors import ConfigError, PocketknifeWarning, RunInterrupted, SamplerCheckError
+from .errors import ConfigError, PocketknifeError, PocketknifeWarning, RunInterrupted, SamplerCheckError
 from .inference import (
     EmceeResult,
     OptimizedStart,
@@ -61,6 +61,7 @@ from .validation import (
     applied_emulator_inflation,
     check_cross_validation_feasible,
     check_holdout_feasible,
+    check_source_runs_left,
     cross_validate,
     design_coverage,
     holdout_size,
@@ -90,6 +91,8 @@ LOCK_FILE = ".bpk.lock"
 _PREPARATION_STAGES = ("inputs", "archive", "coverage", "validation", "emulator")
 PACKAGES = ["numpy", "scipy", "pandas", "scikit-learn", "emcee", "h5py", "PyYAML", "pydantic",
             "matplotlib", "corner", "joblib", "SALib"]
+#: Also recorded when the run uses them.
+EMUKIT_PACKAGES = ["emukit", "GPy"]
 _IGNORED_WARNINGS = (DeprecationWarning, PendingDeprecationWarning)
 
 
@@ -108,12 +111,22 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
     not cross-validate, such as ``bpk sensitivity --run``).
     """
     settings = config.emulator.settings
+    mf = settings.multifidelity
+    if mf is not None and mf.implementation == "emukit":
+        from .multifidelity import _require_emukit
+
+        _require_emukit()
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
                            settings.pca_components)
+    split = (config.validation.fraction, None, config.validation.seed)
+    if mf is not None:
+        check_source_runs_left(dataset.training_data(), *split)
     cv_folds = config.validation.cross_validation_folds if cross_validation else None
     cv_infeasible = False
     try:
         check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.pca_components)
+        if mf is not None and cv_folds is not None:
+            check_source_runs_left(dataset.training_data(), split[0], cv_folds, split[2])
     except ConfigError as error:
         if "cross_validation_folds" in config.validation.model_fields_set:
             raise
@@ -243,6 +256,8 @@ class RunRecord:
     resumed: list[dict[str, Any]] = field(default_factory=list)
     #: Set when this run extends the chain of another run (`bpk resume --nsteps/--discard`).
     extended_from: dict[str, Any] | None = None
+    #: The run resumed was written by a version whose chi2/m ignored the inflation factor (_mark_uninflated).
+    uninflated_metrics: bool = False
 
     def add_warnings(self, stage: str, caught) -> None:
         seen = {(w["stage"], w["message"]) for w in self.warnings}
@@ -443,9 +458,11 @@ def code_revision() -> dict[str, Any]:
         return {"available": False, "reason": f"git unavailable: {error}"}
 
 
-def package_versions() -> dict[str, str | None]:
+def package_versions(config: Config | None = None) -> dict[str, str | None]:
+    """Installed versions of the packages a run depends on (with Emukit's, if ``config`` uses it)."""
     versions: dict[str, str | None] = {"bayesian-pocketknife": __version__}
-    for name in PACKAGES:
+    mf = None if config is None else config.emulator.settings.multifidelity
+    for name in PACKAGES + (EMUKIT_PACKAGES if mf is not None and mf.implementation == "emukit" else []):
         try:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -510,7 +527,7 @@ def _archive_inputs(record: RunRecord) -> None:
             "derivation": "numpy.random.SeedSequence(run_seed, spawn_key=(index,)).generate_state(1)[0]",
             "stream_indices": SEED_STREAMS,
         },
-        "packages": package_versions(),
+        "packages": package_versions(config),
         "python": sys.version,
         "platform": platform.platform(),
         "code_revision": code_revision(),
@@ -524,6 +541,8 @@ def _archive_inputs(record: RunRecord) -> None:
     if record.dataset.source_simulation_corr_info is not None:
         _write_json(run_dir / "data" / "source_simulation_correlation_info.json",
                     record.dataset.source_simulation_corr_info)
+    if record.dataset.validation_points is not None:
+        _write_json(run_dir / "data" / "validation_replicates_info.json", record.dataset.validation_points.info)
     record.dataset.observables.to_csv(run_dir / "data" / "observables.csv", index=False)
 
 
@@ -662,10 +681,11 @@ def _prepare(record: RunRecord) -> None:
             )
             record.validation.metrics["cross_validation"] = metrics
             record.validation.cross_validation = table
-            if "warning" in metrics:
-                record.validation.metrics["warnings"].append(metrics["warning"])
-            if "warning" in metrics["emulator_inflation"]:
-                record.validation.metrics["warnings"].append(metrics["emulator_inflation"]["warning"])
+            for part in (metrics, metrics["emulator_inflation"], metrics.get("multifidelity", {})):
+                if "warning" in part:
+                    record.validation.metrics["warnings"].append(part["warning"])
+            if "caveat" in metrics:
+                record.validation.metrics["warnings"].append(metrics["caveat"])
         record.validation.emulator.save(run_dir / "emulator_validation")
         record.validation.save(run_dir / "validation")
 
@@ -853,8 +873,8 @@ def _restore(run_dir: Path, provenance: dict[str, Any], started: str) -> RunReco
     emulator = load_emulator(run_dir / "emulator")
     coverage = json.loads((run_dir / "coverage.json").read_text())
     previous = provenance.get("packages", {})
-    changed = {name: [previous.get(name), version] for name, version in package_versions().items()
-               if previous.get(name) != version}
+    changed = {name: [previous[name], version] for name, version in package_versions(config).items()
+               if name in previous and previous[name] != version}  # an older run may not list a package
     if changed:
         warnings.warn(
             "package versions differ from those the run started with ("
@@ -864,10 +884,36 @@ def _restore(run_dir: Path, provenance: dict[str, Any], started: str) -> RunReco
     record = RunRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                        preflight=summary, started=started, provenance=provenance, coverage=coverage,
                        validation=validation, emulator=emulator)
+    record.uninflated_metrics = _mark_uninflated(validation.metrics)
     arguments = _sampler_arguments(record)
     if arguments["backend_path"].is_file():  # refuse now, before the run directory is touched
         check_continuation(_build_problem(record), **arguments)
     return record
+
+
+#: Start of the chi2/m warning, which versions 0.6.0 to 0.9.0 (before 6bb0731) raised whatever factor was applied.
+_UNINFLATED_WARNING = "cross-validated emulator errors are larger than the likelihood assumes: "
+
+
+def _mark_uninflated(metrics: dict[str, Any]) -> bool:
+    """Cross-validation metrics saved by a version that computed chi2/m without the inflation factor the
+    likelihood applies: file those values as such, without their warning.  Returns whether it was so."""
+    cv = metrics.get("cross_validation") or {}
+    applied = (cv.get("emulator_inflation") or {}).get("applied", 1.0)
+    if applied == 1.0 or "without_inflation" in cv:
+        return False
+    cv["without_inflation"] = {key: cv.get(key) for key in ("likelihood_chi2_per_observable", "excess_z")}
+    cv.update(likelihood_chi2_per_observable=None, excess_z=None)
+    warning = cv.pop("warning", None)
+    metrics["warnings"] = [w for w in metrics.get("warnings", []) if w != warning]
+    return True
+
+
+def _carried_warnings(record: RunRecord, stored: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The stored warnings that still hold for a resumed or extended run (see :func:`_mark_uninflated`)."""
+    if not record.uninflated_metrics:
+        return stored
+    return [w for w in stored if not w["message"].startswith(_UNINFLATED_WARNING)]
 
 
 def _add_new_warnings(record: RunRecord, stage: str, caught) -> None:
@@ -876,8 +922,8 @@ def _add_new_warnings(record: RunRecord, stage: str, caught) -> None:
     record.add_warnings(stage, [w for w in caught if str(w.message) not in known])
 
 
-def _resume_note(command: list[str]) -> dict[str, Any]:
-    return {"at": _now(), "command": command, "packages": package_versions(), "python": sys.version,
+def _resume_note(command: list[str], config: Config) -> dict[str, Any]:
+    return {"at": _now(), "command": command, "packages": package_versions(config), "python": sys.version,
             "code_revision": code_revision()}
 
 
@@ -926,10 +972,10 @@ def resume_run(
             record = _restore(source, provenance, started=status["started"])
         stack.enter_context(_logging_to(source))
         record.timings = dict(status.get("timings_seconds") or {})
-        record.warnings = list(status.get("warnings") or [])
+        record.warnings = _carried_warnings(record, list(status.get("warnings") or []))
         record.resumed = list(status.get("resumed") or [])
         record.extended_from = status.get("extended_from")
-        note = _resume_note(sys.argv)
+        note = _resume_note(sys.argv, record.config)
         record.resumed.append({"at": note["at"], "command": note["command"], "previous_status": state,
                                "previous_failed_stage": stage, "previous_error": status.get("error")})
         _add_new_warnings(record, "resume", caught)
@@ -972,6 +1018,12 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                     raise ConfigError(f"discard ({new['discard']}) must satisfy 0 <= discard < nsteps "
                                       f"({new['nsteps']})")
                 sampling.update(new)
+                for name in ("emulator_validation", "emulator"):  # refuse now, naming this run and not its copy
+                    try:
+                        load_emulator(source / name)
+                    except PocketknifeError as error:
+                        raise ConfigError(f"{error}. To sample longer, set nsteps and discard in a copy of "
+                                          f"{source / 'config' / 'resolved.yaml'} and run it with `bpk run`") from None
                 base = source.parent if output_root is None else Path(output_root).absolute() / resolved["run"]["name"]
                 resolved["run"]["output_root"] = str(base.parent)
                 try:
@@ -1000,8 +1052,9 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                     raise
         stack.enter_context(_logging_to(run_dir))
         record.timings = {k: v for k, v in (status.get("timings_seconds") or {}).items() if k in _PREPARATION_STAGES}
-        record.warnings = [w for w in status.get("warnings") or [] if w["stage"] in _PREPARATION_STAGES]
-        note = _resume_note(sys.argv)
+        record.warnings = _carried_warnings(
+            record, [w for w in status.get("warnings") or [] if w["stage"] in _PREPARATION_STAGES])
+        note = _resume_note(sys.argv, record.config)
         record.extended_from = {"run": str(source), "at": note["at"], "command": note["command"],
                                 "source_status": status.get("status"), "chain_steps_copied": steps,
                                 "nsteps": [old["nsteps"], new["nsteps"]], "discard": [old["discard"], new["discard"]]}

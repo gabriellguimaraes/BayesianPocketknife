@@ -65,7 +65,7 @@ def test_folds_cover_every_point_and_spread_the_mocks(example_dir, tmp_path):
     assert not plan.equals(plan_folds(data, 20, 5, seed=4))
 
 
-@pytest.mark.filterwarnings("ignore:design points outside the prior support")
+@pytest.mark.filterwarnings("ignore:.*design points outside the prior support")
 @pytest.mark.filterwarnings("ignore:truth value")
 def test_points_outside_the_prior_are_never_mocks(example_dir, tmp_path):
     path = _setup(example_dir, tmp_path)

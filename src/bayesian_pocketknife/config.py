@@ -142,7 +142,7 @@ class ValidationConfig(_Section):
     cross_validation_folds: Annotated[int, Field(ge=2)] | None = 5
     #: With multifidelity emulation: whether a held-out target point's source run at the same parameters is
     #: dropped from the training runs (drop: the point is predicted as at a new parameter point, the task
-    #: inference faces) or kept.  Applies to the holdout, the cross-validation and closure folds.
+    #: inference faces) or kept.  Applies to the holdout and the cross-validation.
     source_counterparts: Literal["drop", "keep"] = "drop"
 
 
@@ -234,16 +234,18 @@ class InferenceConfig(_Section):
 
 
 class ClosureConfig(_Section):
-    """Closure (calibration) study: held-out design points as mock truths (``bpk closure``)."""
+    """Closure (calibration) study (``bpk closure``): held-out design points or validation points as mock truths.
+    Not available with multifidelity emulation."""
 
     #: design_points: held-out design points, each emulated without its fold.  validation_points: the
     #: points of inputs.validation_*, simulated apart from the design, emulated by the full-design
     #: emulator, which is also checked jointly at all of them (decision 42).
     truths: Literal["design_points", "validation_points"] = "design_points"
-    #: Number of mock analyses; at most the number of design points inside the prior.
+    #: Number of mock analyses; at most the number of design points inside the prior, or of validation points.
     #: Default: min(100, that number).
     mocks: PosInt | None = None
-    #: Cross-validation folds: each mock is emulated by an emulator fitted without its fold.
+    #: Folds of the design points: each mock is emulated by an emulator fitted without its fold.  Not used with
+    #: validation points.
     folds: Annotated[int, Field(ge=2)] = 5
     #: Overrides of inference.settings for the mock analyses (e.g. shorter chains); the merged
     #: settings are validated like inference.settings.

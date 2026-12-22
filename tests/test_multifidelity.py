@@ -5,14 +5,19 @@ from __future__ import annotations
 import dataclasses
 import importlib.util
 import shutil
+import sys
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from sklearn.base import clone
 from sklearn.gaussian_process import GaussianProcessRegressor
 
+import bayesian_pocketknife.multifidelity as multifidelity
+import bayesian_pocketknife.runner as runner
+import bayesian_pocketknife.validation as validation
 from bayesian_pocketknife.closure import run_closure
 from bayesian_pocketknife.config import Config, MultiFidelitySettings, PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
@@ -28,7 +33,8 @@ from bayesian_pocketknife.multifidelity import (
     nested_fraction,
     source_output_rescale,
 )
-from bayesian_pocketknife.runner import run_analysis
+from bayesian_pocketknife.report import _section_coverage, _section_emulator, assumptions
+from bayesian_pocketknife.runner import check_inputs, package_versions, run_analysis
 from bayesian_pocketknife.sensitivity import sobol_bounds
 from bayesian_pocketknife.validation import cross_validate, posterior_coverage, validate_holdout
 
@@ -594,6 +600,35 @@ def test_a_multifidelity_run(mf_run):
     assert "Multifidelity PCA-GP (builtin, linear model) fitted on 12 target runs" in summary
     assert "Multifidelity against the target runs alone" in summary
     assert "(section _section" not in summary and "were multiplied by the target's spread" not in summary
+    # The method described is the one used, and no advice points to what source runs rule out.
+    assert "target = rho x source + discrepancy" in summary and "one independent GP per" not in summary
+    assert "estimated from the target runs' residuals" in summary
+    cv = record.validation.metrics["cross_validation"]
+    assert "warning" in cv  # 12 target runs: chi2/m 1.17 with an excess z above 3
+    texts = summary + (run_dir / "status.json").read_text() + (run_dir / "validation" / "metrics.json").read_text()
+    assert "check with `bpk closure`" not in texts and "consider `cross_validated`" not in texts
+    assert "cross_validated multiplies" not in texts and "add target runs" in cv["warning"]
+
+
+def test_the_summary_names_the_runs_it_is_about(mf_run):
+    record, _ = mf_run
+    assert "outside the emulator training bounds (the target runs')" in "\n".join(_section_coverage(record))
+    assert "target runs (the design)" in "\n".join(_section_emulator(record))
+    config = record.config.model_copy(update={"validation": record.config.validation.model_copy(
+        update={"refit_on_all_data": False})})
+    not_refit = dataclasses.replace(record, config=config, emulator=record.validation.emulator)
+    assert "target runs (the training part of the holdout split)" in "\n".join(_section_emulator(not_refit))
+    # An emulator saved before the target runs' range was stored: its bounds are those of all runs.
+    older = load_emulator(Path(record.run_dir) / "emulator")
+    del older._state["target_lower"], older._state["target_upper"]
+    text = "\n".join(_section_coverage(dataclasses.replace(record, emulator=older)))
+    assert "of the target and source runs together" in text and "(the target runs')" not in text
+    nonlinear = record.config.emulator.settings.model_copy(update={"multifidelity": MultiFidelitySettings(
+        model="nonlinear", implementation="emukit")})
+    config = record.config.model_copy(update={"emulator": record.config.emulator.model_copy(
+        update={"settings": nonlinear})})
+    texts = assumptions(dataclasses.replace(record, config=config))
+    assert any("target(x) = g(x, source(x))" in t for t in texts) and not any("rho x source" in t for t in texts)
 
 
 def test_closure_is_refused_with_multifidelity(mf_run):
@@ -602,7 +637,194 @@ def test_closure_is_refused_with_multifidelity(mf_run):
         run_closure(config, mocks=2)
 
 
+def test_every_validation_warning_is_in_the_metrics(mf_run, tmp_path, monkeypatch):
+    """metrics.json's own list had the chi2 and inflation warnings, not that of negative transfer."""
+    _, config = mf_run
+    original = runner.cross_validate
+
+    def negative(*args, **kwargs):
+        metrics, table = original(*args, **kwargs)
+        metrics["multifidelity"]["warning"] = "negative transfer (test)"
+        metrics["caveat"] = "a caveat (test)"
+        return metrics, table
+
+    monkeypatch.setattr(runner, "cross_validate", negative)
+    monkeypatch.setattr(runner, "_analyse", lambda *args, **kwargs: None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(config, output_root=tmp_path)
+    assert {"negative transfer (test)", "a caveat (test)"} <= set(record.validation.metrics["warnings"])
+
+
+@pytest.mark.parametrize("needed, uncertainty, applied, expected", [
+    (2.0, True, 1.0, "add target runs, or set likelihood.emulator_inflation: 2.00 (the factor cross-validated here)"),
+    (2.0, True, 3.0, "add target runs"),
+    (100.0, True, 1.0, "add target runs"),
+    (None, False, 1.0, "add target runs, or include the emulator uncertainty in the likelihood"),
+])
+def test_advice_with_source_runs(needed, uncertainty, applied, expected):
+    assert validation._remedy(True, uncertainty, needed, applied) == expected
+    assert "bpk closure" in validation._remedy(False, uncertainty, needed, applied)
+
+
+def test_warnings_of_the_comparison_fits_say_so(mf, monkeypatch):
+    original = validation._cross_validation_pass
+
+    def warning(training, *args, **kwargs):
+        warnings.warn("alone" if training.source is None else "together", PocketknifeWarning)
+        return original(training, *args, **kwargs)
+
+    monkeypatch.setattr(validation, "_cross_validation_pass", warning)
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity=MultiFidelitySettings())
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cross_validate(_example_training(mf), settings, 2, 1, 1, 1e-3 * np.eye(mf.target_model(np.zeros((1, 2))).size))
+    messages = [str(w.message) for w in caught]
+    assert "together" in messages and "comparison with the target runs alone: alone" in messages
+    assert "alone" not in messages
+
+
+def test_folds_that_leave_too_few_source_runs_are_found_before_the_run(mf, tmp_path):
+    """Source runs at held-out target points are dropped; `bpk validate` accepted what `bpk run` then refused."""
+    example = tmp_path / "example"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    config = example / "config.yaml"
+    dataset = load_dataset(load_config(config))
+    folds, seed = 4, load_config(config).validation.seed
+    fold = validation._fold_assignment(dataset.n_design, folds, seed)
+    kept_out = set(validation.holdout_split(dataset.design_ids, load_config(config).validation.fraction, seed)[1])
+
+    def write(rows):
+        """Three source runs, two of them at target points of one fold."""
+        X = np.vstack([dataset.design[rows], [[0.123, 0.456]]])
+        lines = ["design_id," + ",".join(dataset.parameter_names)]
+        lines += [f"s{i}," + ",".join(repr(float(v)) for v in x) for i, x in enumerate(X)]
+        (example / "source_design.csv").write_text("\n".join(lines) + "\n")
+        values = ["design_id,observable_id,value"]
+        values += [f"s{i},{o},{float(v)!r}" for i, y in enumerate(mf.source_model(X))
+                   for o, v in zip(dataset.observable_ids, y)]
+        (example / "source_simulations.csv").write_text("\n".join(values) + "\n")
+
+    def checked(**changes):
+        edit_yaml(config, lambda c: (c["validation"].pop("cross_validation_folds", None),
+                                     c["validation"].pop("source_counterparts", None), c["validation"].update(changes)))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return check_inputs(config)
+
+    same_fold = next([i, j] for i in range(12) for j in range(i) if fold[i] == fold[j]
+                     and not {dataset.design_ids[i], dataset.design_ids[j]} <= kept_out)
+    write(same_fold)
+    with pytest.raises(ConfigError, match="fold . of .*cross_validation_folds = 4 leaves 1 source run"):
+        checked(cross_validation_folds=folds)
+    assert checked(cross_validation_folds=folds, source_counterparts="keep").summary["cross_validation_folds"] == folds
+    default = validation._fold_assignment(dataset.n_design, 5, seed)
+    write(next([i, j] for i in range(12) for j in range(i) if default[i] == default[j]
+               and not {dataset.design_ids[i], dataset.design_ids[j]} <= kept_out))
+    assert checked().summary["cross_validation_skipped_as_infeasible"]  # the default folds are skipped with a warning
+    write([dataset.design_ids.index(i) for i in sorted(kept_out)[:2]])
+    with pytest.raises(ConfigError, match="the holdout leaves 1 source run"):
+        checked(cross_validation_folds=None)
+
+
+def test_fractions_are_of_the_target_runs_own_variance(mf):
+    """The stated truncation and noise fractions, against their definition, for a source of 2.5 times the spread
+    (not rescaled) and with both output scalings, at one and at two fidelities."""
+    target, source = mf.designs()
+    Y = mf.target_model(target)
+    se = np.full(Y.shape, 0.05) * Y.std(axis=0)
+    runs = _runs(source, 2.5 * mf.source_model(source), "s", se=np.full((len(source), Y.shape[1]), 1e-3))
+    training = _runs(target, Y, "t", runs, se=se)
+    sigma = 0.02 * np.abs(Y).mean(axis=0)
+    for scaling, scale in (("standard", None), ("measurement_sd", sigma)):
+        two, _ = _fitted(training, noise="independent_standard_errors", scaling=scaling, output_scale=scale)
+        settings = two.settings.model_copy(update={"multifidelity": None})
+        one = PCAGPEmulator(settings, seed=1).fit(training.without_source(), scale)
+        for emulator in (one, two):
+            meta, y_scale = emulator.metadata(), emulator.output_scaling[1]
+            variance = np.sum(Y.var(axis=0) / y_scale**2)
+            assert meta["truncation"]["fraction_of_standardized_variance"] == pytest.approx(
+                np.trace(emulator.truncation_cov_standardized) / variance)
+            noise = meta["training_noise"]["mean_noise_variance_over_output_variance"]
+            assert noise == pytest.approx(np.sum((se**2).mean(axis=0) / y_scale**2) / variance)
+            scores = emulator.transform_outputs(Y)[0]
+            expected = ((se / y_scale) ** 2 @ (emulator._state["components"].T ** 2)).mean(axis=0) / scores.var(axis=0)
+            np.testing.assert_allclose([gp["training_noise_fraction_of_score_variance"]
+                                        for gp in meta["gaussian_processes"]], expected)
+        info = two.metadata()["multifidelity"]
+        assert info["source_output_rescale"] is None
+
+
+def test_an_observable_constant_in_the_holdout_training_runs_has_no_relative_error(mf):
+    target, source = mf.designs()
+    Y = mf.target_model(target).copy()
+    ids = [f"t{i:03d}" for i in range(len(target))]
+    held = [ids.index(i) for i in validation.holdout_split(ids, 0.2, 1)[1]]
+    Y[:, 1] = 0.0
+    Y[held, 1] = [1.0 + i for i in range(len(held))]  # varies in the held-out target runs only
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity=MultiFidelitySettings())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        warnings.simplefilter("ignore", PocketknifeWarning)
+        result = validate_holdout(_runs(target, Y, "t", _runs(source, mf.source_model(source), "s")), settings, 0.2, 1, 1)
+    row = result.by_observable.iloc[1]
+    assert np.isnan(row["rmse_over_training_sd"]) and np.isnan(row["rmse_mean_predictor_over_training_sd"])
+    assert result.by_observable["rmse_over_training_sd"].drop(1).notna().all()
+
+
+def test_misuse_from_python_is_explained(mf):
+    target, source = mf.designs(n_target=3, n_source=5)
+    training = _runs(target, mf.target_model(target), "t", _runs(source, mf.source_model(source), "s"))
+    m = training.outputs.shape[1]
+    with pytest.raises(ConfigError, match=f"with 3 target runs, 5 source runs and {m} observables at most {min(6, m)}"):
+        _fitted(training, k=min(6, m) + 1)
+    for settings in (PCAGPSettings(pca_components=2), PCAGPSettings(pca_components=2, multifidelity={
+            "model": "linear", "implementation": "emukit"})):
+        with pytest.raises(PocketknifeError, match="multifidelity.implementation 'builtin'"):
+            MultiFidelityEmulator(settings, seed=1).fit(training)
+
+
 # --------------------------------------------------------------------------- Emukit
+
+
+def test_without_emukit_the_hint_comes_first(tmp_path, monkeypatch):
+    """`bpk validate` accepted the configuration, and loading a saved emulator ended in ModuleNotFoundError."""
+    example = tmp_path / "example"
+    shutil.copytree(EXAMPLE, example, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    edit_yaml(example / "config.yaml",
+              lambda c: c["emulator"]["settings"]["multifidelity"].update(implementation="emukit"))
+    monkeypatch.setitem(sys.modules, "GPy", None)
+    with pytest.raises(PocketknifeError, match="pip install"):
+        check_inputs(example / "config.yaml")
+    (tmp_path / "saved").mkdir()
+    (tmp_path / "saved" / "metadata.json").write_text('{"method": "pca_gp_multifidelity_emukit"}')
+    (tmp_path / "saved" / "model.joblib").write_bytes(b"not read")
+    with pytest.raises(PocketknifeError, match="pip install"):
+        load_emulator(tmp_path / "saved")
+
+
+def test_emukit_versions_are_recorded_for_runs_that_use_it():
+    config = load_config(EXAMPLE / "config.yaml")
+    assert "emukit" not in package_versions(config) and "emukit" not in package_versions()
+    emukit = config.emulator.settings.model_copy(update={"multifidelity": MultiFidelitySettings(implementation="emukit")})
+    config = config.model_copy(update={"emulator": config.emulator.model_copy(update={"settings": emukit})})
+    assert {"emukit", "GPy"} <= set(package_versions(config))
+
+
+def test_emukit_runs_that_do_not_converge_are_reported():
+    def run(status, f):
+        return SimpleNamespace(status=status, f_opt=f, funct_eval=7)
+
+    limit = "Maximum number of f evaluations reached"
+    for runs, confirmed in (([run("Converged", 1.0), run(limit, 1.0005)], True),
+                            ([run("Converged", 1.0), run(limit, 0.5)], False)):
+        described = multifidelity._emukit_runs(SimpleNamespace(optimization_runs=runs), 2, "source")
+        messages = []
+        assert multifidelity._optimum_confirmed(described, "PCA component 2, source model", messages) is confirmed
+        assert len(messages) == (not confirmed)
+        assert confirmed or (limit in messages[0] and "component 2, source model" in messages[0])
+    with pytest.raises(PocketknifeError, match="every optimizer run failed"):
+        multifidelity._emukit_runs(SimpleNamespace(optimization_runs=[]), 1)
 
 
 def _emukit_gpy_kernel(k, p):
@@ -662,6 +884,12 @@ def test_emukit_emulators_fit_and_cross_check(mf, model, tmp_path):
     assert np.all(np.isfinite(z))
     meta = emulator.metadata()
     assert meta["method"] == "pca_gp_multifidelity_emukit" and "emukit" in meta["versions"]
+    assert meta["jitter"]["value"] == 1e-6  # not the configured 1e-8: the value the fit used
+    assert ("target = rho source" in emulator.semantics) == (model == "linear")
+    assert ("g(x, source(x))" in meta["uncertainty_semantics"]) == (model == "nonlinear")
+    for gp in meta["gaussian_processes"]:
+        assert len(gp["optimizer_runs"]) == 2 * (1 if model == "linear" else 2)
+        assert gp["optimum_confirmed_by_converged_run"] == (not any("no converged" in w for w in gp["warnings"]))
     if model == "linear":
         np.testing.assert_allclose(meta["multifidelity"]["rho"], builtin.metadata()["multifidelity"]["rho"], rtol=0.05)
         assert any("upper bound" in hit for gp in meta["gaussian_processes"] for hit in gp["bound_hits"])

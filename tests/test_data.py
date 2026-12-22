@@ -219,7 +219,7 @@ def test_tiny_asymmetry_is_symmetrized_and_recorded(example_dir):
 
 def test_design_outside_prior_warns(example_dir):
     _set_design_row(1, ["1.5", "1.0"])(example_dir)
-    with pytest.warns(PocketknifeWarning, match="outside the prior support"):
+    with pytest.warns(PocketknifeWarning, match=r"design\.csv: design points outside the prior support"):
         _load(example_dir)
 
 

@@ -119,13 +119,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"summary: {record.run_dir / 'summary.md'}")
         elif args.command == "closure":
             from .closure import run_closure
+            from .validation import inflation_text
 
             record = run_closure(args.config, output_root=args.output_root, mocks=args.mocks, jobs=args.jobs)
             calibration = record.calibration
             print(f"closure study completed: {record.n_mocks} mocks")
             if record.point_check is not None:
                 joint = record.point_check["joint"]
-                factor = "none" if joint["factor"] is None else f"{joint['factor']:.2f}"
+                factor = inflation_text(joint["factor"], ".2f")
                 print(f"  validation points: chi2 {joint['chi2_observed']:.1f} vs {joint['chi2_expected']:.1f} "
                       f"expected; factor needed {factor}, applied {record.point_check['applied_factor']:.3g}")
             for name, info in calibration["quantities"].items():

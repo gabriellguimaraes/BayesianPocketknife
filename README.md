@@ -882,7 +882,7 @@ which need the `emukit` extra, on the same PCA basis:
 - **Fidelities.** Two.
 - **Training noise.** Every mode for `builtin`; `deterministic` for `emukit`.
 - **Unavailable.** `bpk closure` and `likelihood.emulator_inflation: cross_validated`. The
-  cross-validation still reports the inflation factor.
+  cross-validation still reports the inflation factor, and you can set it as a number.
 - **Few target runs.** Hyperparameters are plug-in estimates, as for one fidelity, so with very
   few target runs the predictions are often overconfident. The cross-validation check says so.
 
@@ -1122,6 +1122,9 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
     within ±1.96 sd);
   - the same treating the points as independent, which overstates the evidence;
   - per point, χ² over its expectation and the distance to the nearest design point.
+
+  This check needs about 56 × (points × observables)² bytes of memory: 0.16 GB for 30 points and 57
+  observables, 5.6 GB for 100 and 100. A warning says when that is more than the computer has free.
 
   An applied factor outside the interval is a calibration flag, and so is a needed factor beyond
   100, unless the factor applied removes the excess. The search spans 0.01–100; an end there is open (below 0.01, the interval reaches 0, so an emulator accurate enough to need no

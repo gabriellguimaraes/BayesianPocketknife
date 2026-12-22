@@ -493,7 +493,8 @@ fidelity's realized output, which works either way (example: `generate.py --out 
 
 Limits (decision 43, phases 1 and 2):
 - the same training-noise mode for both fidelities (Emukit: `deterministic` only);
-- no `bpk closure` and no `emulator_inflation: cross_validated`;
+- no `bpk closure` and no `emulator_inflation: cross_validated`; when the run warns, add target runs or set
+  `emulator_inflation` to the factor it names;
 - the nonlinear model needs `sensitivity.emulator_draws: 0`.
 
 ## 6. Outputs

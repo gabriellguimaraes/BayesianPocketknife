@@ -372,6 +372,49 @@ def test_resume_refusals_leave_the_run_unchanged(setup, tmp_path):
     assert set(checks.iterdir()) == before
 
 
+def test_an_emulator_that_cannot_be_used_is_refused_before_copying(setup, tmp_path, monkeypatch):
+    """The refusal names the run given, not its deleted copy, and says what to do; no new folder stays behind."""
+    source = setup.reference.run_dir
+
+    def refuse(directory):
+        raise PocketknifeError(f"{directory}: fit it again")
+
+    monkeypatch.setattr(runner, "load_emulator", refuse)
+    with pytest.raises(ConfigError) as error:
+        _quiet(resume_run, source, nsteps=200, output_root=tmp_path / "elsewhere")
+    assert str(source / "emulator_validation") in str(error.value) and "resolved.yaml" in str(error.value)
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_chi2_saved_without_the_applied_factor_is_not_called_overconfident(setup, tmp_path):
+    """Versions 0.6.0 to 0.9.0 computed the cross-validated chi2/m and its warning at factor 1 whatever was
+    applied: a run of theirs, extended now, must not present them as those of its likelihood."""
+    example = tmp_path / "example"
+    shutil.copytree(setup.config.parent, example)
+    edit_yaml(example / "config.yaml", lambda c: (c["likelihood"].update(emulator_inflation=3.0),
+                                                  c["run"].update(output_root=str(tmp_path / "results"))))
+    run = _quiet(run_analysis, example / "config.yaml").run_dir
+    message = ("cross-validated emulator errors are larger than the likelihood assumes: expected likelihood chi2/m at "
+               "the true parameters is 2.39 instead of 1")
+    metrics = json.loads((run / "validation" / "metrics.json").read_text())
+    cv = metrics["cross_validation"]
+    del cv["without_inflation"]
+    cv.update(likelihood_chi2_per_observable=2.39, excess_z=9.0, warning=message)
+    metrics["warnings"].append(message)
+    (run / "validation" / "metrics.json").write_text(json.dumps(metrics))
+    status = _status(run)
+    status["warnings"].append({"stage": "validation", "category": "PocketknifeWarning", "message": message})
+    (run / "status.json").write_text(json.dumps(status))
+
+    record = _quiet(resume_run, run, nsteps=140)
+    assert not any("larger than the likelihood assumes" in w["message"] for w in record.warnings)
+    assert message not in record.validation.metrics["warnings"]
+    summary = (record.run_dir / "summary.md").read_text()
+    line = next(line for line in summary.splitlines() if line.startswith("- Cross-validation ("))
+    assert "= n/a" in line and "without it 2.39" in line and "without the factor only" in line
+    assert "overconfident" not in line
+
+
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="file permissions do not bind root")
 def test_a_read_only_run_can_be_extended_elsewhere(setup, tmp_path):
     source = _copy_run(setup.reference.run_dir, tmp_path / "archive" / "synthetic_example" / "run")

@@ -224,6 +224,24 @@ def test_too_few_replicates_and_mismatched_values_warn(crn, tmp_path):
     assert dataset.simulation_corr_info["value_vs_replicate_mean"]["n_beyond"] == 1
 
 
+@pytest.mark.parametrize("replicates", [24, 32])
+def test_identical_replicates_have_no_noise(crn, tmp_path, replicates):
+    """A deterministic simulator's banks: the mean of 24 equal numbers is off by rounding, which passed for a
+    standard error of 1e-17 and values "more than 4 standard errors" from their mean."""
+    out = tmp_path / "same"
+    crn.write_example(out, replicates=replicates)
+    designs, observables, _, _ = _read(out / "simulation_replicates.h5")
+    table = pd.read_csv(out / "simulations.csv")
+    values = table.set_index(["design_id", "observable_id"])["value"]
+    same = np.array([[np.full(replicates, values[d, o]) for o in observables] for d in designs])
+    _write(out / "simulation_replicates.h5", designs, observables, same)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dataset = load_dataset(load_config(out / "config.yaml"))
+    assert not any("standard errors from the mean" in str(w.message) for w in caught)
+    assert np.all(dataset.simulation_se == 0) and np.all(dataset.simulation_noise_factor == 0)
+
+
 def test_run_from_replicates(rep_dir, tmp_path):
     def change(config):
         config["run"]["output_root"] = str(tmp_path / "results")

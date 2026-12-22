@@ -994,9 +994,12 @@ def _sensitivity_inflation(config: Config, run_dir: Path | None) -> float:
     from .validation import applied_emulator_inflation
 
     setting = config.likelihood.emulator_inflation
-    if run_dir is not None:
-        metrics = json.loads((run_dir / "validation" / "metrics.json").read_text())
-        return applied_emulator_inflation(setting, metrics.get("cross_validation"))
+    if run_dir is not None and setting == "cross_validated":
+        path = run_dir / "validation" / "metrics.json"
+        if not path.is_file():
+            raise ConfigError(f"{path} is missing: it holds the factor of likelihood.emulator_inflation "
+                              "'cross_validated' that the run applied")
+        return applied_emulator_inflation(setting, json.loads(path.read_text()).get("cross_validation"))
     if setting == "cross_validated":
         warnings.warn("likelihood.emulator_inflation is 'cross_validated', but a sensitivity analysis from a "
                       "configuration does not cross-validate: the emulator covariance is not inflated "

@@ -366,6 +366,18 @@ def test_prior_based_command(example_dir, tmp_path, capsys):
 
 
 @pytest.mark.slow
+def test_the_validation_metrics_are_read_only_for_the_cross_validated_factor(example_dir, tmp_path):
+    from bayesian_pocketknife.errors import ConfigError
+    from bayesian_pocketknife.sensitivity import _sensitivity_inflation
+
+    for setting, factor in (("none", 1.0), (2.5, 2.5)):
+        edit_yaml(example_dir / "config.yaml", lambda c: c["likelihood"].update(emulator_inflation=setting))
+        assert _sensitivity_inflation(load_config(example_dir / "config.yaml"), tmp_path) == factor
+    edit_yaml(example_dir / "config.yaml", lambda c: c["likelihood"].update(emulator_inflation="cross_validated"))
+    with pytest.raises(ConfigError, match="metrics.json is missing"):
+        _sensitivity_inflation(load_config(example_dir / "config.yaml"), tmp_path)
+
+
 def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
     from bayesian_pocketknife.runner import run_analysis
 

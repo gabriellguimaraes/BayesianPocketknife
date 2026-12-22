@@ -68,8 +68,8 @@ from .emulator import (
     _realized_noise_info,
     _realized_noise_state,
     _remove_truncation_noise,
+    _variance_fraction,
     _varying_noise_variance,
-    check_pca_components,
     uncertainty_semantics,
 )
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning
@@ -82,15 +82,21 @@ RHO_BOUNDS = (1e-2, 1e2)
 #: at equal spreads and few target runs.
 SOURCE_SPREAD_RATIO_MAX = 3.0
 INITIAL_RHO = 1.0
+#: Smallest diagonal term given to Emukit's GPy models (normalized units).
+EMUKIT_MIN_JITTER = 1e-6
 #: Prior variance of each level's mean (normalized score units, where the scores have variance 1): the
 #: scores are centred on each fidelity's sample mean, so this carries the uncertainty of that estimate.
 LEVEL_MEAN_VARIANCE = 1.0
 
-MULTIFIDELITY_NOTE = (
+MULTIFIDELITY_NOTES = {model: (
     " Multifidelity: the retained components are predicted at the target fidelity from the target and source "
-    "runs together (autoregressive model target = rho source + delta per component, one PCA basis for both); "
+    f"runs together ({text}, one PCA basis for both); "
     "the truncation covariance is the target runs' residual covariance."
-)
+) for model, text in (
+    ("linear", "autoregressive model target = rho source + delta per component"),
+    ("nonlinear", "nonlinear autoregressive model target(x) = g(x, source(x)) per component, with the uncertainty of "
+     "source(x) propagated by Monte Carlo"),
+)}
 
 
 class AutoregressiveKernel(Kernel):
@@ -393,7 +399,11 @@ class MultiFidelityEmulator(PCAGPEmulator):
                        if training.drop_source_counterparts else "")
             raise PocketknifeError(f"multifidelity emulation needs at least 2 source runs; got {nS}{dropped}")
         k = settings.pca_components
-        check_pca_components(k, nT + nS - 1, m)
+        limit = min(nT + nS - 2, m)  # each fidelity is centred on its own mean
+        if k > limit:
+            raise ConfigError(f"emulator.settings.pca_components = {k} is too large: with {nT} target runs, {nS} source "
+                              f"runs and {m} observables at most {limit} components carry variance "
+                              "(min(n_target + n_source - 2, n_observable))")
 
         X = np.vstack([XS, XT])
         lower, upper = X.min(axis=0), X.max(axis=0)
@@ -422,6 +432,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
         ZT = (YT - mean_T) / y_scale  # the target, centred on its mean: the prediction's reference
         source_scale = y_scale / source_factor  # the source's outputs and noise, on the target's scale
         ZS = (YS - mean_S) / source_scale  # the source, centred on its own mean
+        variance_T, variance_S = float(ZT.var(axis=0).sum()), float(ZS.var(axis=0).sum())
         W, eigenvalues, total = _principal_basis(ZT, ZS, k)
         if eigenvalues[k - 1] <= MIN_EIGENVALUE_RATIO * eigenvalues[0]:
             raise ConfigError(f"emulator.settings.pca_components = {k}: component {k} carries no variance "
@@ -456,8 +467,9 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 mean_noise = _mean_noise_covariance(AT, RT)
                 truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (AT**2).mean(axis=0).tolist()
-            noise_info["mean_noise_variance_over_output_variance"] = float((AT**2).mean())
-            noise_info["source_mean_noise_variance_over_output_variance"] = float((AS**2).mean())
+            for key, A, variance in (("mean_noise_variance_over_output_variance", AT, variance_T),
+                                     ("source_mean_noise_variance_over_output_variance", AS, variance_S)):
+                noise_info[key] = float((A**2).mean(axis=0).sum() / variance) if variance > 0 else None
             if correlated:
                 noise_info["noise_correlation"] = {
                     fidelity: {"shared_by_all_runs": R.ndim == 2,
@@ -476,12 +488,16 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "W": W, "eigenvalues": eigenvalues, "total": total, "target_total": target_total, "tT": tT, "tS": tS,
             "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
             "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
-            "y_scale": y_scale, "rescale": rescale, "varying_noise_T": varying_noise_T, "nT": nT, "nS": nS, "noisy": noisy, "factor": factor, "unit_XT": unit(XT),
+            "y_scale": y_scale, "rescale": rescale, "varying_noise_T": varying_noise_T, "nT": nT, "nS": nS,
+            "noisy": noisy, "factor": factor, "unit_XT": unit(XT), "variance_T": variance_T,
         }
 
     def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> MultiFidelityEmulator:
-        prep = self._prepare(training, output_scale)
         settings = self.settings
+        if settings.multifidelity is None or settings.multifidelity.implementation != self.implementation:
+            raise PocketknifeError(f"{type(self).__name__} needs emulator settings with multifidelity.implementation "
+                                   f"{self.implementation!r}; make_emulator picks the class the settings describe")
+        prep = self._prepare(training, output_scale)
         k, p = settings.pca_components, training.design.shape[1]
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
         models, infos, score_sds, independent = [], [], [], []
@@ -506,9 +522,10 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 independent.append([level * score_var for level in levels])  # score units
                 _describe_fidelity_noise(info, j, levels, caps)
             if prep["noisy"]:
-                fraction = float(prep["varying_noise_T"][:, j].mean() / score_var)
+                target_var = float(np.var(prep["tT"][:, j]))  # the target runs' own, not that of both fidelities
+                fraction = float(prep["varying_noise_T"][:, j].mean() / target_var) if target_var > 0 else None
                 info["training_noise_fraction_of_score_variance"] = fraction
-                if fraction > NOISE_DOMINATED_FRACTION:
+                if fraction is not None and fraction > NOISE_DOMINATED_FRACTION:
                     info["notes"].append(f"PCA component {j + 1}: the target runs' training noise is {fraction:.0%} "
                                          "of the score variance; this component is noise dominated")
             for message in info["warnings"]:
@@ -531,6 +548,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "source_output_mean": prep["mean_S"],
             "source_output_rescale": prep["rescale"],
             "output_scale": prep["y_scale"],
+            "standardized_variance": prep["variance_T"],
             "pca": None,
             "components": W,
             "pca_mean": np.zeros(W.shape[1]),
@@ -597,13 +615,18 @@ class MultiFidelityEmulator(PCAGPEmulator):
         return np.hstack([unit_X, np.ones((len(unit_X), 1))])
 
     @property
+    def jitter(self) -> float:
+        """The value on the kernel diagonals (normalized units)."""
+        return self.settings.jitter
+
+    @property
     def pca(self):
         raise PocketknifeError("the multifidelity emulator's basis is not a scikit-learn PCA: use "
                                "transform_outputs and the metadata")
 
     @property
     def semantics(self) -> str:
-        return uncertainty_semantics(self.training_noise) + MULTIFIDELITY_NOTE
+        return uncertainty_semantics(self.training_noise) + MULTIFIDELITY_NOTES[self.settings.multifidelity.model]
 
     def transform_outputs(self, outputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Project target-fidelity outputs onto the retained components: (scores, standardized residual)."""
@@ -647,9 +670,11 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "source_output_rescale": None if state.get("source_output_rescale") is None
                 else state["source_output_rescale"].tolist(),
                 "note": "the analysis is at the target fidelity (design.csv); the source runs only train the "
-                "emulator. rho: the source's coefficient per component (normalized score units); source share: "
-                "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes. "
-                "source_output_rescale: factor per observable on the source outputs before the fit (the target's spread "
+                "emulator. "
+                + ("rho: the source's coefficient per component (normalized score units); source share: "
+                   "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes. "
+                   if mf.model == "linear" else "The nonlinear model has no rho and no source share. ")
+                + "source_output_rescale: factor per observable on the source outputs before the fit (the target's spread "
                 f"over the source's), applied when one differs from 1 by more than a factor {SOURCE_SPREAD_RATIO_MAX:g}; "
                 "null: none",
             },
@@ -659,8 +684,8 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "upper": state["input_upper"].tolist(),
                 "target_lower": [float(v) for v in state.get("target_lower", [])] or None,
                 "target_upper": [float(v) for v in state.get("target_upper", [])] or None,
-                "note": "lower, upper: bounds of the target and source designs together, fixed at fit time. "
-                "target_lower, target_upper: the target runs' alone, beyond which the emulator extrapolates",
+                "note": "lower, upper: bounds of the target and source runs it was fitted on, together. "
+                "target_lower, target_upper: those of its target runs alone, beyond which the emulator extrapolates",
             },
             "output_scaling": {
                 "method": self.settings.output_scaling,
@@ -697,12 +722,12 @@ class MultiFidelityEmulator(PCAGPEmulator):
                    else "; nothing subtracted: the noise shared between runs is part of the emulated realized output"
                    if noise == "design_correlated_standard_errors" else ""),
                 "trace_standardized": float(np.trace(trunc)),
-                "fraction_of_standardized_variance": float(np.trace(trunc) / trunc.shape[0]),
+                "fraction_of_standardized_variance": _variance_fraction(trunc, state),
                 "rank": rank,
                 "sd_original_units": np.sqrt(np.clip(np.diag(self.truncation_cov), 0, None)).tolist(),
             },
             "jitter": {
-                "value": self.settings.jitter,
+                "value": self.jitter,
                 "applied_to": "diagonal of each component GP kernel matrix (normalized target units)",
                 "meaning": "numerical regularization; not a training-noise model",
             },
@@ -765,6 +790,34 @@ def autoregressive_bound_checks(c: int, rho: float, source_amp: float, source_el
     return hits, messages, notes
 
 
+def _optimum_confirmed(runs: list[dict[str, Any]], name: str, messages: list[str]) -> bool | None:
+    """Whether a converged optimizer run reached the best optimum found (None without runs); if not, adds a
+    warning to ``messages``."""
+    if not runs:
+        return None
+    best = min(run["negative_log_marginal_likelihood"] for run in runs)
+    confirmed = any(run["converged"] and run["negative_log_marginal_likelihood"]
+                    <= best + OPTIMUM_CONFIRMATION_TOLERANCE for run in runs)
+    if not confirmed:
+        failures = sorted({run["message"] for run in runs if not run["converged"]})
+        messages.append(f"{name}: no converged L-BFGS-B run reached the selected hyperparameter optimum "
+                        f"({'; '.join(failures)}); the fitted hyperparameters may be imprecise (try more "
+                        "emulator.settings.optimizer_restarts)")
+    return confirmed
+
+
+def _emukit_runs(model, component: int, level: str | None = None) -> list[dict[str, Any]]:
+    """The optimizer runs of a GPy model, as RecordingLBFGSB records them.  GPy leaves out runs that raised;
+    if all did, the model still has its initial hyperparameters."""
+    runs = [{**({} if level is None else {"level": level}), "converged": run.status == "Converged",
+             "message": str(run.status), "negative_log_marginal_likelihood": float(run.f_opt),
+             "iterations": None, "function_evaluations": int(run.funct_eval)} for run in model.optimization_runs]
+    if not runs:
+        raise PocketknifeError(f"Emukit's {'' if level is None else level + ' '}model for principal component "
+                               f"{component} could not be fitted: every optimizer run failed")
+    return runs
+
+
 def describe_autoregressive_gp(gp, component: int, seed: int, parameter_names, runs) -> dict[str, Any]:
     """Fitted hyperparameters of one component's autoregressive GP, with bound checks."""
     kernel = gp.kernel_.k1 if isinstance(gp.kernel_, Sum) else gp.kernel_  # without its FidelityWhiteKernel
@@ -774,16 +827,7 @@ def describe_autoregressive_gp(gp, component: int, seed: int, parameter_names, r
     c = component + 1
     hits, messages, notes = autoregressive_bound_checks(c, rho, source_amp, source_ell, delta_amp, delta_ell,
                                                         parameter_names)
-    confirmed = None
-    if runs:
-        best = min(run["negative_log_marginal_likelihood"] for run in runs)
-        confirmed = any(run["converged"] and run["negative_log_marginal_likelihood"]
-                        <= best + OPTIMUM_CONFIRMATION_TOLERANCE for run in runs)
-        if not confirmed:
-            failures = sorted({run["message"] for run in runs if not run["converged"]})
-            messages.append(f"PCA component {c}: no converged L-BFGS-B run reached the selected hyperparameter optimum "
-                            f"({'; '.join(failures)}); the fitted hyperparameters may be imprecise (try more "
-                            "emulator.settings.optimizer_restarts)")
+    confirmed = _optimum_confirmed(runs, f"PCA component {c}", messages)
     explained = rho**2 * source_amp
     return {
         "component": c,
@@ -927,6 +971,10 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
     method = "pca_gp_multifidelity_emukit"
     implementation = "emukit"
 
+    @property
+    def jitter(self) -> float:
+        return max(float(self.settings.jitter), EMUKIT_MIN_JITTER)
+
     def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> EmukitMultiFidelityEmulator:
         _require_emukit()
         if self.settings.training_noise != "deterministic":
@@ -945,7 +993,7 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
         mf = self.settings.multifidelity
         sd = float(np.std(y))
         Y = (y / sd)[:, None]
-        noise = max(float(self.settings.jitter), 1e-6)
+        noise = self.jitter
         restarts = self.settings.optimizer_restarts
         with _seeded_global_numpy(seed), warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -962,6 +1010,7 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                 model.mixed_noise.Gaussian_noise_1.fix(noise)
                 model.optimize_restarts(max(1, restarts + 1), verbose=False, robust=True)
                 fitted = _emukit_hyperparameters(model, parameter_names)
+                levels = {None: _emukit_runs(model, j + 1)}
             else:
                 kernels = make_non_linear_kernels(GPy.kern.Matern52, 2, p, ARD=True)
                 for kern in kernels:
@@ -972,6 +1021,8 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                     level.Gaussian_noise.variance.fix(noise)
                 model.optimize()
                 fitted = _emukit_nonlinear_hyperparameters(model, parameter_names)
+                levels = {name: _emukit_runs(level, j + 1, name)
+                          for name, level in zip(("source", "target"), model.models)}
         component = EmukitComponent(model, mf.model == "nonlinear", sd)
         if mf.model == "nonlinear":
             hits, messages, notes = nonlinear_bound_checks(j + 1, fitted)
@@ -980,6 +1031,8 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                 j + 1, fitted["rho"], fitted["signal_variance_normalized"],
                 list(fitted["length_scales_unit_inputs"].values()), fitted["discrepancy_variance_normalized"],
                 list(fitted["discrepancy_length_scales_unit_inputs"].values()), parameter_names)
+        confirmed = [_optimum_confirmed(runs, f"PCA component {j + 1}" + ("" if name is None else f", {name} model"),
+                                        messages) for name, runs in levels.items()]
         info = {
             "component": j + 1,
             "kernel": f"Emukit {mf.model} multifidelity model (GPy)",
@@ -989,8 +1042,8 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
             "log_marginal_likelihood": float(model.log_likelihood()) if mf.model == "linear" else None,
             "random_state": seed,
             "bound_hits": hits,
-            "optimizer_runs": [],
-            "optimum_confirmed_by_converged_run": None,
+            "optimizer_runs": [run for runs in levels.values() for run in runs],
+            "optimum_confirmed_by_converged_run": all(confirmed),
             "warnings": messages,
             "notes": notes,
         }
@@ -1005,6 +1058,11 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
         if self.settings.multifidelity.model == "nonlinear":
             raise PocketknifeError("the nonlinear multifidelity model gives no joint covariance between points")
         return super().joint_covariance(points)
+
+    @classmethod
+    def load(cls, directory: str | Path) -> PCAGPEmulator:
+        _require_emukit()  # before the pickle, which would fail on a missing module
+        return super().load(directory)
 
     @classmethod
     def _versions(cls) -> dict[str, str]:
