@@ -43,12 +43,11 @@ given the training values whose noise they share:
 **Posterior.** θ₁ = 0.369 ± 0.019 and θ₂ = 1.21 ± 0.06. The truth lies on the 45% joint
 highest-posterior-density contour.
 
-**Calibration** (measured with the treatment before version 0.9; not yet repeated). With the
-same generator and 150 design points (`generate.py --out DIR --n-design 150`),
-`bpk closure` with 100 mocks gives joint coverage 0.54 / 0.69 / 0.89 / 0.97 at 50 / 68 / 90 /
-95%, consistent with calibration for both parameters and the joint posterior. With
+**Calibration.** With the same generator and 150 design points (`generate.py --out DIR
+--n-design 150`), `bpk closure` with 100 mocks gives joint coverage 0.54 / 0.67 / 0.90 / 0.97 at
+50 / 68 / 90 / 95%, consistent with calibration for both parameters and the joint posterior. With
 `likelihood.emulator_uncertainty: false` the same study reports the joint posterior as
-overconfident (95% coverage 0.84), as it should: the emulator's error matters here.
+overconfident (95% coverage 0.82), as it should: the emulator's error matters here.
 
 ## Variations to try
 
@@ -63,8 +62,8 @@ overconfident (95% coverage 0.84), as it should: the emulator's error matters he
 
   Over noise realizations the latent predictions' full χ²/m is 1.89 with 10 banks (BPK warns
   below 20), 1.01 with 20 and 0.88 with 120. Since the replicates are banks, `bpk closure` holds
-  out banks (24 per mock, in 5 groups). Before version 0.9 that study gave joint coverage 0.35 /
-  0.57 / 0.82 / 0.93, consistent with calibration; it has not been repeated.
+  out banks (24 per mock, in 5 groups). With 40 mocks (the most 40 design points allow) that study
+  gives joint coverage 0.42 / 0.55 / 0.85 / 0.93, consistent with calibration.
 
 - **Declare the noise independent.** Set `training_noise: independent_standard_errors` and
   remove `inputs.simulation_correlation`. Over noise realizations the emulator's latent

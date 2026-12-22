@@ -744,7 +744,7 @@ the errors, projected on those directions, match their expected χ²:
   also reports the factor if the noise model were exact (only the GP and truncation terms
   inflated), its effect on the latent covariance, and both shares
   (`emulator_inflation.shared_noise`). A large gap means the choice matters. In the example
-  below, 1.37 against 1.30, the common factor was the more conservative.
+  below, 1.45 against 1.39, the common factor was the more conservative.
 - The summary and `validation/metrics.json` (`cross_validation.emulator_inflation`) give *a*,
   its value per fold, a leave-one-fold-out standard error, and the χ² at a = 1 with its
   excess z. The z assumes independent points; one fold's errors are correlated, so the
@@ -760,12 +760,16 @@ the errors, projected on those directions, match their expected χ²:
   factor by cross-validating its training points (folds × `cross_validation_folds` extra fits),
   so no mock helps set its own factor.
 - **Example.** In a 50-point application with five emulated and two scale parameters (57
-  observables, training noise shared between design points), χ²/m was 1.014 while *a* was
-  1.37 ± 0.14; about 40 % of the excess came from one PCA component's GP. Closure studies with
-  `cross_validated` moved the joint coverage at 50/68/90/95 %, averaged over measurement
-  draws, from 0.42/0.58/0.82/0.89 to 0.57/0.74/0.92/0.95 for design-point mocks, and from
-  0.40/0.57/0.82/0.90 to 0.45/0.64/0.88/0.93 for mocks whose simulation noise is independent
-  of the training noise (held-out banks).
+  observables, training noise shared between design points), χ²/m was 1.04 while *a* was
+  1.45 ± 0.14. Closure studies of the same mocks without and with `cross_validated` gave the
+  joint coverage at 50/68/90/95 %, averaged over measurement draws:
+  - design-point mocks: 0.44/0.61/0.84/0.90 without, 0.61/0.77/0.92/0.96 with;
+  - held-out banks (simulation noise independent of the training noise): 0.36/0.54/0.80/0.88
+    without, 0.48/0.66/0.88/0.94 with;
+  - 30 validation points: 0.42/0.60/0.85/0.92 without, 0.52/0.70/0.91/0.96 with.
+
+  The posteriors widened by at most 12 %. The joint check at the validation points alone was
+  inconclusive (factor 1.17, 95 % interval 0.90–1.60).
 - **Use.** The factor is a calibration, not a cure. Prefer adding design points; when that is
   not possible, use `cross_validated` and report the result with and without it. It assumes
   one common factor for the GP and truncation terms (and, with shared noise, the noise-model
@@ -1070,15 +1074,16 @@ measurement variance, with G = B / g groups and r the analysis's simulation vari
 measurement variance (median). Few banks per mock make the mocks noisier than real data, and
 the check less sensitive; many make few groups, whose mocks share their noise. By default BPK
 takes G = round(1 / r) groups, at least 5, so the mock noise is about the measurement
-variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45; measured with the
-treatment before 0.9, decision 38):
+variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45, 40 mocks):
 
 | Banks per mock (groups) | Mock noise / measurement | Joint 95% coverage, exact noise factor | Same, noise estimated from the banks |
 | --- | --- | --- | --- |
-| 1 (120) | 55× | 0.95, standardized bias up to 0.6 | 0.93, similar bias |
-| 12 (10) | 4.6× | 0.90 | 0.93 |
+| 1 (120) | 55× | 0.93, standardized bias up to 0.6 | 0.90, similar bias |
+| 12 (10) | 4.6× | 0.88 | 0.90 |
 | 24 (5), automatic | 2.3× | 0.90 | 0.93 |
-| 60 (2) | 0.9× | 0.82 | 0.80, overconfident |
+| 60 (2) | 0.9× | 0.82 | 0.82 |
+
+With 40 mocks none of these is flagged, and a coverage of 0.95 is uncertain by about 0.03.
 
 The study warns:
 - when the mocks' noise exceeds 3× the measurement variance;
@@ -1091,10 +1096,10 @@ The study warns:
 analysis's simulation noise, such as the error the shared noise leaves in the latent mean.
 With `likelihood.emulator_uncertainty: false` the likelihood ignores that error. The mocks
 contain it but are much less sensitive to it than the real analysis is affected, so BPK
-measures it instead and reports it as with design-point mocks. On the toy (treatment before
-0.9), design-point and held-out-bank mocks both came out moderately overconfident without
-emulator uncertainty (joint 68% coverage 0.45 and 0.47), and neither was flagged with 40 mocks. The check is most
-sensitive when the simulation noise is small compared with the measurement errors.
+measures it instead and reports it as with design-point mocks. On the toy with 40 mocks,
+design-point and held-out-bank mocks both came out moderately overconfident without emulator
+uncertainty (joint 68% coverage 0.45 and 0.47), but only the design-point study was flagged. The
+check is most sensitive when the simulation noise is small compared with the measurement errors.
 
 ### Closure at validation points
 

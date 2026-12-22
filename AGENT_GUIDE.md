@@ -603,8 +603,8 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   likelihood applies) > 1.10 with excess z ≥ 3.
 - **χ²/m ≈ 1 does not prove the emulator error is right where it matters.** It averages over
   all observables; the posterior feels only the few directions the parameters move the
-  prediction in. In a 50-point, 7-parameter application χ²/m was 1.014 while the error along
-  those directions was 1.37 ± 0.14 times the emulator covariance, and closure was jointly
+  prediction in. In a 50-point, 7-parameter application χ²/m was 1.04 while the error along
+  those directions was 1.45 ± 0.14 times the emulator covariance, and closure was jointly
   overconfident. The run warns from `cross_validation.emulator_inflation` (factor ≥ 1.2,
   excess z ≥ 3); `likelihood.emulator_inflation: cross_validated` corrects it.
 - **Reading outputs with pandas:** pass `dtype={"design_id": str}` to keep zeros in `001`.
