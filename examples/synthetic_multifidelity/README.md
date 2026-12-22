@@ -15,8 +15,9 @@ the target model: the source runs only help emulate it (see
 | Truth | θ* = (0.35, 1.2), never part of either design |
 | Measurement | the target model at θ* + noise with σ = 3% of the value + 0.01 |
 
-Both models are deterministic. `generate.py --nested` writes a source design that contains the 12
-target points (and 48 of its own).
+Both models are deterministic. `generate.py --out DIR --nested` writes the example to `DIR`, with a
+source design that contains the 12 target points (and 48 of its own). Every option that changes the
+data needs `--out`, so the files here stay as they are.
 
 ```bash
 python examples/synthetic_multifidelity/generate.py   # regenerate the files

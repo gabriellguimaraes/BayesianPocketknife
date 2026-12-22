@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import warnings
 from pathlib import Path
 
@@ -222,6 +223,27 @@ def test_too_few_replicates_and_mismatched_values_warn(crn, tmp_path):
     assert any("1 of 360 simulated values lie more than 4 standard errors" in m for m in messages)
     assert any("from 9 deviations, too few" in m for m in messages)
     assert dataset.simulation_corr_info["value_vs_replicate_mean"]["n_beyond"] == 1
+
+
+def test_the_banks_variant_sets_its_own_noise_treatment(tmp_path):
+    """The example's configuration may have been edited as its README suggests (independent noise)."""
+    here = tmp_path / "edited"
+    shutil.copytree(CRN, here, ignore=shutil.ignore_patterns("results", "__pycache__"))
+
+    def independent(config):
+        del config["inputs"]["simulation_correlation"]
+        config["emulator"]["settings"]["training_noise"] = "independent_standard_errors"
+
+    edit_yaml(here / "config.yaml", independent)
+    spec = importlib.util.spec_from_file_location("crn_generate_edited", here / "generate.py")
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    generator.write_example(tmp_path / "banks", replicates=24)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        config = load_config(tmp_path / "banks" / "config.yaml")
+        assert load_dataset(config).simulation_noise_factor.shape[2] == 24
+    assert config.emulator.settings.training_noise == "design_correlated_standard_errors"
 
 
 @pytest.mark.parametrize("replicates", [24, 32])

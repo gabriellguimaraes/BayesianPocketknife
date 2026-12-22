@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import importlib.util
 import random
+import shutil
 import warnings
 
 import numpy as np
@@ -44,6 +46,45 @@ def test_generator_reproduces_checked_in_files(tmp_path, toy):
     toy.write_example(tmp_path)
     for path in tmp_path.iterdir():
         assert path.read_bytes() == (EXAMPLE / path.name).read_bytes(), path.name
+
+
+def _load_generator(path):
+    spec = importlib.util.spec_from_file_location(f"{path.parent.name}_guarded", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("example, options", [
+    ("synthetic", {"n_design": 20}),
+    ("synthetic_crn", {"n_design": 20}),
+    ("synthetic_crn", {"replicates": 24}),
+    ("synthetic_multifidelity", {"n_target": 8}),
+    ("synthetic_multifidelity", {"n_source": 30}),
+    ("synthetic_multifidelity", {"nested": True}),
+    ("synthetic_multifidelity", {"replicates": 24}),
+])
+def test_generator_options_never_replace_the_example(tmp_path, example, options):
+    """A variant is written elsewhere only, complete with a configuration that loads."""
+    here = tmp_path / example  # a copy: the generator writes next to itself
+    shutil.copytree(EXAMPLE.parent / example, here, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    generator = _load_generator(here / "generate.py")
+    before = {path.name: path.read_bytes() for path in here.iterdir() if path.is_file()}
+    option = "--" + next(iter(options)).replace("_", "-")
+    with pytest.raises(SystemExit, match=f"{option} writes a different example: give --out DIR"):
+        generator.write_example(here, **options)
+    assert {path.name: path.read_bytes() for path in here.iterdir() if path.is_file()} == before
+
+    out = tmp_path / "variant"
+    generator.write_example(out, **options)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        dataset = load_dataset(load_config(out / "config.yaml"))
+    assert dataset.n_design == options.get("n_design", options.get("n_target", dataset.n_design))
+    (out / "config.yaml").write_text("edited: true\n")
+    if "replicates" not in options:  # which writes a configuration of its own
+        generator.write_example(out, **options)
+        assert (out / "config.yaml").read_text() == "edited: true\n"
 
 
 @pytest.mark.parametrize("config", ["config.yaml", "config_full_covariance.yaml"])

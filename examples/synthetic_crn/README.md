@@ -44,7 +44,7 @@ given the training values whose noise they share:
 highest-posterior-density contour.
 
 **Calibration** (measured with the treatment before version 0.9; not yet repeated). With the
-same generator and 150 design points (`--n-design 150`),
+same generator and 150 design points (`generate.py --out DIR --n-design 150`),
 `bpk closure` with 100 mocks gives joint coverage 0.54 / 0.69 / 0.89 / 0.97 at 50 / 68 / 90 /
 95%, consistent with calibration for both parameters and the joint posterior. With
 `likelihood.emulator_uncertainty: false` the same study reports the joint posterior as

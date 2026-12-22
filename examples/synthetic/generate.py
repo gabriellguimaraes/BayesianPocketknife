@@ -17,12 +17,13 @@ correlated 2 % normalization uncertainty.
 Usage::
 
     python examples/synthetic/generate.py            # rewrite files next to this script
-    python examples/synthetic/generate.py --out DIR  # write elsewhere
+    python examples/synthetic/generate.py --out DIR  # write elsewhere (needed with --n-design)
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -74,6 +75,9 @@ def _fmt(value: float) -> str:
 
 
 def write_example(out: Path, n_design: int = N_DESIGN) -> None:
+    here = Path(__file__).resolve().parent
+    if n_design != N_DESIGN and out.resolve() == here:
+        raise SystemExit("--n-design writes a different example: give --out DIR")
     out.mkdir(parents=True, exist_ok=True)
 
     lines = ["schema_version: 1", "parameters:"]
@@ -129,11 +133,15 @@ def write_example(out: Path, n_design: int = N_DESIGN) -> None:
     ]
     (out / "measurement_covariance.csv").write_text("\n".join(rows) + "\n")
 
+    for config in ("config.yaml", "config_full_covariance.yaml"):
+        if not (out / config).exists():  # an edited configuration there is kept
+            shutil.copyfile(here / config, out / config)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--n-design", type=int, default=N_DESIGN)
+    parser.add_argument("--n-design", type=int, default=N_DESIGN, help="design points (needs --out)")
     args = parser.parse_args()
     write_example(args.out, args.n_design)
     print(f"wrote synthetic example to {args.out}")

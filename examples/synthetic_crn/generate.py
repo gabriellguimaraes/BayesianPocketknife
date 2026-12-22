@@ -37,6 +37,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 import h5py
@@ -151,8 +152,10 @@ def _fmt(value: float) -> str:
 
 def write_example(out: Path, n_design: int = N_DESIGN, replicates: int | None = None) -> None:
     here = Path(__file__).resolve().parent
-    if replicates is not None and out.resolve() == here:
-        raise SystemExit("--replicates writes a different example: give --out DIR")
+    if out.resolve() == here:
+        for option, given in (("--n-design", n_design != N_DESIGN), ("--replicates", replicates is not None)):
+            if given:
+                raise SystemExit(f"{option} writes a different example: give --out DIR")
     out.mkdir(parents=True, exist_ok=True)
 
     lines = ["schema_version: 1", "parameters:"]
@@ -188,6 +191,8 @@ def write_example(out: Path, n_design: int = N_DESIGN, replicates: int | None = 
             for o, v, s in zip(OBSERVABLE_IDS, y, e)
         ]
         cube, name, cube_name = factor, "simulation_correlation.h5", "factor"
+        if not (out / "config.yaml").exists():  # an edited configuration there is kept
+            shutil.copyfile(here / "config.yaml", out / "config.yaml")
     else:
         banks = simulate_replicates(design, replicates)
         rows = ["design_id,observable_id,value"]
@@ -195,8 +200,10 @@ def write_example(out: Path, n_design: int = N_DESIGN, replicates: int | None = 
         cube, name, cube_name = banks, "simulation_replicates.h5", "replicates"
         config = yaml.safe_load((here / "config.yaml").read_text())
         config["run"]["name"] = "synthetic_crn_replicates"
-        del config["inputs"]["simulation_correlation"]
+        # Whatever noise treatment the configuration next to this script was edited to.
+        config["inputs"].pop("simulation_correlation", None)
         config["inputs"]["simulation_replicates"] = name
+        config["emulator"]["settings"]["training_noise"] = "design_correlated_standard_errors"
         (out / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     (out / "simulations.csv").write_text("\n".join(rows) + "\n")
     with h5py.File(out / name, "w", track_order=True) as handle:
@@ -223,7 +230,7 @@ def write_example(out: Path, n_design: int = N_DESIGN, replicates: int | None = 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--n-design", type=int, default=N_DESIGN)
+    parser.add_argument("--n-design", type=int, default=N_DESIGN, help="design points (needs --out)")
     parser.add_argument("--replicates", type=int, default=None,
                         help="write R banks for inputs.simulation_replicates (needs --out)")
     args = parser.parse_args()

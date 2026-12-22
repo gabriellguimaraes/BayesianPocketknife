@@ -418,6 +418,12 @@ def test_common_random_numbers_multifidelity_is_calibrated(mf, shared):
     assert multi[2] < alone[2]
 
 
+def test_generator_reproduces_checked_in_files(mf, tmp_path):
+    mf.write_example(tmp_path)
+    for path in tmp_path.iterdir():
+        assert path.read_bytes() == (EXAMPLE / path.name).read_bytes(), path.name
+
+
 def test_a_multifidelity_example_from_banks(mf, tmp_path):
     out = tmp_path / "banks"
     mf.write_example(out, replicates=20, shared=True)

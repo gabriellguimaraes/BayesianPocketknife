@@ -31,6 +31,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 import h5py
@@ -170,8 +171,11 @@ def _write_banks(path: Path, ids: list[str], banks: np.ndarray) -> None:
 def write_example(out: Path, n_target: int = N_TARGET, n_source: int = N_SOURCE, nested: bool = False,
                   replicates: int | None = None, shared: bool = False) -> None:
     here = Path(__file__).resolve().parent
-    if replicates is not None and out.resolve() == here:
-        raise SystemExit("--replicates writes a different example: give --out DIR")
+    if out.resolve() == here:
+        for option, given in (("--n-target", n_target != N_TARGET), ("--n-source", n_source != N_SOURCE),
+                              ("--nested", nested), ("--replicates", replicates is not None)):
+            if given:
+                raise SystemExit(f"{option} writes a different example: give --out DIR")
     if shared and replicates is None:
         raise SystemExit("--shared applies to --replicates")
     out.mkdir(parents=True, exist_ok=True)
@@ -190,6 +194,8 @@ def write_example(out: Path, n_target: int = N_TARGET, n_source: int = N_SOURCE,
     if replicates is None:
         _write_runs(out, "", target_ids, target, target_model(target), "simulations")
         _write_runs(out, "source_", source_ids, source, source_model(source), "simulations")
+        if not (out / "config.yaml").exists():  # an edited configuration there is kept
+            shutil.copyfile(here / "config.yaml", out / "config.yaml")
     else:
         xi_target, xi_source = bank_random_numbers(replicates, shared)
         target_banks = simulate_banks(target, "target", replicates, xi_target, BANK_SEED + 1)
@@ -218,9 +224,9 @@ def write_example(out: Path, n_target: int = N_TARGET, n_source: int = N_SOURCE,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--n-target", type=int, default=N_TARGET)
-    parser.add_argument("--n-source", type=int, default=N_SOURCE)
-    parser.add_argument("--nested", action="store_true", help="the source design contains the target points")
+    parser.add_argument("--n-target", type=int, default=N_TARGET, help="target runs (needs --out)")
+    parser.add_argument("--n-source", type=int, default=N_SOURCE, help="source runs (needs --out)")
+    parser.add_argument("--nested", action="store_true", help="the source design contains the target points (needs --out)")
     parser.add_argument("--replicates", type=int, default=None,
                         help="write R banks per fidelity with common random numbers (needs --out)")
     parser.add_argument("--shared", action="store_true", help="the two fidelities' banks share random numbers")
