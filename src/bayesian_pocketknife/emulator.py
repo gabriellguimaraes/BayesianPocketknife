@@ -17,6 +17,14 @@ either one matrix shared by all design points or one per design point).  Its pro
 that component's GP as fixed per-point observation noise; the expected noise contribution
 P mean_i(N_i) P (P = I - W^T W) is subtracted from the training-residual truncation covariance.
 
+With noise correlated between design points (``design_correlated_standard_errors``: common random
+numbers, a supplied factor F_i with noise F_i xi) the shared noise is a smooth function of the
+parameters that the data cannot tell apart from the simulator.  The PCA and GPs then emulate the
+realized output g = h + F xi, each GP with a learned white-noise term for the noise not shared
+between runs (capped at its projected supplied noise, left out of predictions), and nothing is
+subtracted from the truncation covariance.  The latent prediction adds Phi(x) Phi(x)^T, the realized
+noise at x, with Phi the training factor averaged over nearby design points (decision 44).
+
 Prediction at a parameter point returns the mean and covariance of the latent
 simulator output in original units (see "Statistical model" in the README)::
 
@@ -38,13 +46,12 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
-import scipy.linalg
 import scipy.optimize
 import sklearn
 from sklearn.decomposition import PCA
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern
+from sklearn.gaussian_process.kernels import ConstantKernel, Matern, Sum, WhiteKernel
 
 from .config import PCAGPSettings
 from .data import TrainingData
@@ -90,12 +97,24 @@ NOISY_UNCERTAINTY_SEMANTICS = (
 
 # Points per chunk in _shared_terms: at most this many numbers (32 MB) per (chunk, m, r) array.
 SHARED_CHUNK_ELEMENTS = 1 << 22
+#: design_correlated_standard_errors: each component's learned independent noise (normalized units)
+#: lies between these fractions of its cap, the score's mean projected run noise; below
+#: MIN_INDEPENDENT_NOISE_CAP no term is learned (the noise is negligible).
+INDEPENDENT_NOISE_RELATIVE_BOUNDS = (1e-6, 1.0)
+MIN_INDEPENDENT_NOISE_CAP = 1e-12
+#: Bounds and start of the length scales (unit inputs) of the kernel weights that average the training
+#: noise factor near a point (design_correlated_standard_errors), chosen by leave-one-out.
+FACTOR_LENGTH_SCALE_BOUNDS = (1e-2, 1e2)
+FACTOR_LENGTH_SCALE_GRID = np.logspace(-2, 1, 16)
 
-DESIGN_CORRELATED_NOTE = (
-    " The training noise is also correlated between design points (supplied factor); the GP of each "
-    "retained component uses the projected noise covariance between design points as its observation noise, "
-    "and the covariance is the error covariance of these predictions, including the noise correlations "
-    "between components."
+DESIGN_CORRELATED_SEMANTICS = (
+    "Mean and covariance of the latent simulator mean (the noise-free expectation of the finite-statistics "
+    "simulator output) at each parameter point, " + _SEMANTICS_COMMON + " The training noise is correlated "
+    "between design points (common random numbers, supplied factor): the GPs emulate the realized output (the "
+    "simulator plus this realization of the shared noise) with a learned noise term independent between design "
+    "points that is left out of the prediction, the truncation covariance is that of the realized training "
+    "outputs, and the covariance adds the realized noise at the point, Phi(x) Phi(x)^T, with Phi the supplied "
+    "factor averaged over nearby design points."
 )
 UNCERTAINTY_OFF_WITH_SHARED_NOISE = (
     "the training noise is correlated between design points and likelihood.emulator_uncertainty is off: "
@@ -106,11 +125,10 @@ UNCERTAINTY_OFF_WITH_SHARED_NOISE = (
 )
 NOISY_VALUE_SEMANTICS = (
     "Mean and covariance of the simulated (noisy) values at each point, for simulations that share the "
-    "random numbers described by the supplied noise factor, given the noisy training simulations: the "
-    "retained components are predicted with the noise covariance between these values and the training "
-    "values, and the covariance is the error covariance of that prediction, including the noise "
-    "correlations between components and with the noise outside them. Used to compare emulators with held-out simulations whose noise "
-    "is correlated with the training noise."
+    "training simulations' random numbers, with the supplied noise factor F: the mean is the emulated realized "
+    "output, and the covariance its GP and truncation terms plus the simulations' noise not shared between "
+    "runs, pi F F^T (pi: the share of the noise that the other runs' noise does not predict). Used to "
+    "compare emulators with held-out simulations whose noise is correlated with the training noise."
 )
 
 
@@ -118,78 +136,8 @@ def uncertainty_semantics(training_noise: str) -> str:
     if training_noise == "deterministic":
         return UNCERTAINTY_SEMANTICS
     if training_noise == "design_correlated_standard_errors":
-        return NOISY_UNCERTAINTY_SEMANTICS + DESIGN_CORRELATED_NOTE
+        return DESIGN_CORRELATED_SEMANTICS
     return NOISY_UNCERTAINTY_SEMANTICS
-
-
-class SharedNoiseKernel(Kernel):
-    """``kernel`` on the first ``n_inputs`` columns plus a fixed linear kernel on the others.
-
-    Each row is (x, g): x the scaled parameters, g a row of the training-noise factor of one GP
-    target in normalized units, so that k((x, g), (x', g')) = kernel(x, x') + g . g'.  The linear
-    term is the covariance of noise that is correlated between design points; it has no
-    hyperparameters.  Rows with g = 0 describe the noise-free function.
-    """
-
-    def __init__(self, kernel, n_inputs):
-        self.kernel = kernel
-        self.n_inputs = n_inputs
-
-    def get_params(self, deep=True):
-        params = dict(kernel=self.kernel, n_inputs=self.n_inputs)
-        if deep:
-            params.update(("kernel__" + k, v) for k, v in self.kernel.get_params().items())
-        return params
-
-    @property
-    def hyperparameters(self):
-        return [
-            Hyperparameter("kernel__" + h.name, h.value_type, h.bounds, h.n_elements)
-            for h in self.kernel.hyperparameters
-        ]
-
-    @property
-    def theta(self):
-        return self.kernel.theta
-
-    @theta.setter
-    def theta(self, theta):
-        self.kernel.theta = theta
-
-    @property
-    def bounds(self):
-        return self.kernel.bounds
-
-    def __eq__(self, other):
-        return type(self) is type(other) and self.kernel == other.kernel and self.n_inputs == other.n_inputs
-
-    def __call__(self, X, Y=None, eval_gradient=False):
-        X = np.asarray(X, dtype=float)
-        p = self.n_inputs
-        if Y is None:
-            noise = X[:, p:] @ X[:, p:].T
-            if eval_gradient:
-                K, gradient = self.kernel(X[:, :p], eval_gradient=True)
-                return K + noise, gradient
-            return self.kernel(X[:, :p]) + noise
-        if eval_gradient:
-            raise ValueError("Gradient can only be evaluated when Y is None.")
-        Y = np.asarray(Y, dtype=float)
-        return self.kernel(X[:, :p], Y[:, :p]) + X[:, p:] @ Y[:, p:].T
-
-    def diag(self, X):
-        X = np.asarray(X, dtype=float)
-        return self.kernel.diag(X[:, : self.n_inputs]) + (X[:, self.n_inputs :] ** 2).sum(axis=1)
-
-    def is_stationary(self):
-        return False
-
-    @property
-    def requires_vector_input(self):
-        return True
-
-    def __repr__(self):
-        return f"{self.kernel} + shared training noise"
 
 
 def _projected_noise_variance(A: np.ndarray, M: np.ndarray, R: np.ndarray | None) -> np.ndarray:
@@ -389,24 +337,23 @@ class PCAGPEmulator:
         noise_info: dict[str, Any] | None = None
         score_noise = np.zeros((n, k))
         noise_corr = np.array(training.output_corr, dtype=float) if correlated else None
-        score_factor = None
         if noisy:
             A = np.asarray(training.output_se, dtype=float) / y_scale  # (n, m) standardized standard errors
             if shared:
+                # Realized-output model (decision 44): noise shared between design points is a smooth
+                # function of the parameters that the data cannot tell apart from the simulator, so the
+                # emulated function is the realized output, h + F xi.  Nothing is subtracted from the
+                # truncation covariance; the projected run noise only caps each component's learned
+                # independent-noise term (the part of the noise not shared between runs).
                 F = np.asarray(training.output_noise_factor, dtype=float) / y_scale[None, :, None]  # (n, m, r)
-                # The outputs are centred on their training mean, which carries the mean noise
-                # mean(F) xi: the standardized training values hold the centred noise (F_i - mean F) xi.
-                factor_mean = F.mean(axis=0)
-                D = F - factor_mean
-                score_factor = np.einsum("jl,ilr->jir", W, D)  # (k, n, r): noise of score j at point i
-                score_noise = (score_factor**2).sum(axis=2).T  # (n, k)
-                # sum_i Cov(e_i - mean e) / (n - 1), which is mean_i N_i for noise independent between
-                # design points.
-                mean_noise = np.einsum("ilr,iqr->lq", D, D) / (n - 1)
+                score_noise = (np.einsum("jl,ilr->ijr", W, F) ** 2).sum(axis=2)  # (n, k)
+                noise_info = {"truncation_trace": float(np.trace(truncation_cov)),
+                              "truncation_note": "training residual covariance of the realized outputs, "
+                              "nothing subtracted (the shared noise is part of the emulated function)"}
             else:
                 score_noise = _projected_noise_variance(A, W, noise_corr)  # (n, k): diag(W N_i W^T)
                 mean_noise = _mean_noise_covariance(A, noise_corr)  # mean_i N_i
-            truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
+                truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (A**2).mean(axis=0).tolist()
             noise_info["mean_noise_variance_over_output_variance"] = float((A**2).mean())
             if correlated:
@@ -425,7 +372,7 @@ class PCAGPEmulator:
                 }
 
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
-        gps, fit_info, score_sds = [], [], []
+        gps, fit_info, score_sds, independent = [], [], [], []
         for j in range(k):
             kernel = ConstantKernel(1.0, CONSTANT_BOUNDS) * Matern(
                 length_scale=np.full(p, INITIAL_LENGTH_SCALE),
@@ -438,11 +385,11 @@ class PCAGPEmulator:
             score_var = float(np.var(scores[:, j]))
             score_sds.append(float(np.sqrt(score_var)))
             gp_inputs = unit_X
+            cap = None
             if shared:
-                # Noise correlated between design points: a fixed linear kernel on the score's noise
-                # factor (normalized units), so that the GP observation noise is G_j G_j^T.
-                kernel = SharedNoiseKernel(kernel, p)
-                gp_inputs = np.hstack([unit_X, score_factor[j] / score_sds[j]])
+                # The part of the noise independent between runs: a learned white-noise term, capped at
+                # the score's mean projected run noise (normalized units), removed for the prediction.
+                kernel, cap = _with_independent_noise(kernel, float(score_noise[:, j].mean() / score_var))
                 alpha = settings.jitter
             else:
                 alpha = settings.jitter + score_noise[:, j] / score_var if noisy else settings.jitter
@@ -466,6 +413,10 @@ class PCAGPEmulator:
                         "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)"
                     ) from None
             info = _describe_gp(gp, j, int(seeds[j]), training.parameter_names, optimizer.runs)
+            if shared:
+                level = _strip_independent_noise(gp)
+                independent.append(level * score_var)  # score units
+                _describe_independent_noise(info, j, level, cap)
             if noisy:
                 fraction = float(score_noise[:, j].mean() / score_var)
                 info["training_noise_fraction_of_score_variance"] = fraction
@@ -474,8 +425,7 @@ class PCAGPEmulator:
                     float(np.sqrt(score_noise[:, j].max())),
                 ]
                 if shared:
-                    # Mean correlation of this score's noise between distinct design points (before the
-                    # outputs are centred on their mean, which removes the common part).
+                    # Mean correlation of this score's noise between distinct design points.
                     g = np.einsum("l,ilr->ir", W[j], F)
                     total = float((g.sum(axis=0) ** 2).sum())
                     own = float((g**2).sum())
@@ -507,18 +457,14 @@ class PCAGPEmulator:
             "training_noise": settings.training_noise,
             "training_noise_info": noise_info,
             "noise_correlation": noise_corr,
-            "noise_rank": None if score_factor is None else int(score_factor.shape[2]),
+            "noise_rank": int(F.shape[2]) if shared else None,
             "score_sd": np.array(score_sds),
             "gps": gps,
             "gp_info": fit_info,
         }
         if shared:
-            self._state["noise_factor_mean"] = factor_mean
-            # K^-1 G_j for each component (K the GP's training kernel matrix with its noise term),
-            # for the xi coefficients of the prediction errors (see _shared_terms).
-            self._state["noise_KinvG"] = [
-                scipy.linalg.cho_solve((gp.L_, True), score_factor[j] / score_sds[j]) for j, gp in enumerate(gps)
-            ]
+            self._state.update(_realized_noise_state(unit_X, F, W, score_noise, np.array(independent)))
+            noise_info.update(_realized_noise_info(self._state, score_noise))
         return self
 
     # ------------------------------------------------------------------ properties
@@ -598,73 +544,74 @@ class PCAGPEmulator:
             raise PocketknifeError(f"noise factor must have shape (n_point, {m}, {state['noise_rank']}); got {F.shape}")
         return F / state["output_scale"][None, :, None]
 
+    def _local_factor(self, unit_X: np.ndarray) -> np.ndarray:
+        """Phi(x), (n, m, r) in standardized units: the training noise factor averaged over the design
+        points near each point (Gaussian kernel weights, length scales chosen by leave-one-out, see
+        :func:`_factor_length_scales`), an estimate of the shared noise at x."""
+        state = self._require_fitted()
+        weights = _kernel_weights(state["noise_train_inputs"], unit_X, state["factor_length_scales"])
+        return np.einsum("pi,ilr->plr", weights, state["noise_factor_train"])
+
+    def _component_predictions(self, unit_X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """GP predictive means and variances of the retained scores at scaled points, each (n, k)."""
+        state = self._require_fitted()
+        n, k = len(unit_X), len(state["gps"])
+        mean, var = np.empty((n, k)), np.empty((n, k))
+        for j, gp in enumerate(state["gps"]):
+            mu, sd = gp.predict(self._gp_inputs(j, unit_X), return_std=True)
+            mean[:, j], var[:, j] = mu, sd**2
+        return mean, var
+
     def _shared_terms(self, unit_X: np.ndarray, noise_factor, output: str = "cov"):
-        """Per-component predictions and their error structure with noise correlated between design
-        points.
+        """Per-component predictions and the noise term, with noise correlated between design points
+        (the realized-output model, decision 44).
 
-        Score j of a target with centred noise factor D = F - Fbar (D = -Fbar for the latent output)
-        is predicted by its own GP from the training scores y_j = h_j(X) + G_j xi.  In normalized
-        units, with c = W_j D / sd_j and K = k(X, X) + G_j G_j^T + jitter, the prediction error is
+        The GPs emulate the realized output g = h + F xi: the simulator plus this realization of the
+        noise shared between runs, a smooth function of the parameters.  Each GP's learned
+        independent-noise term (the noise not shared between runs) is left out of its prediction.
 
-            e_j = [h_j(x) - k~^T K^-1 h_j(X)] + b_j . xi,   b_j = c - G_j^T K^-1 k~,  k~ = k(X, x) + G_j c,
+        * Latent output (``noise_factor`` None): h(x) = g(x) - F(x) xi, so its error adds the realized
+          noise at x, taken as Phi(x) xi with Phi the locally averaged training factor
+          (:meth:`_local_factor`): the noise term is Phi Phi^T.
+        * A simulation that shares the training random numbers, with factor F: its value is g(x) plus
+          its noise not shared between runs, taken as pi F F^T, with pi the share of the noise that the
+          neighbours' noise does not predict (``private_noise_share``, the factor's leave-one-out error).
 
-        a GP-signal part independent between components plus a part linear in the shared xi ~ N(0, I).
-        The GP's predictive variance v_j is their total, so the signal part has variance v_j - |b_j|^2.
-        The noise outside the retained components, P D xi, is linear in xi too.
-
-        With Q (n, m, r) the xi coefficients of the standardized output error, Q = W^T diag(sd) B + P D,
-        the output covariance is W^T diag(signal) W + Q Q^T (+ truncation): every noise correlation
-        between components and with the discarded directions is kept, and it is positive semidefinite.
-
-        Returns the score means u (n, k) and variances v (n, k); then, unless ``output`` is
-        "components", the signal variances (n, k) in score units and the noise term: Q Q^T (n, m, m)
-        for "cov", its diagonal (n, m) for "var", or the scores' xi coefficients sd_j b_j (n, k, r)
-        for "coefficients".  Q itself (n m r numbers) is never held for all
-        points: they are processed in chunks, so many points with a high-rank factor fit in memory.
+        Returns the score means u and variances v (n, k); then, unless ``output`` is "components", the
+        GP variances again (the "signal" part, all of v) and the noise term: (n, m, m) for "cov", its
+        diagonal (n, m) for "var", or (latent only) the scores' xi coefficients W_j Phi (n, k, r) for
+        "coefficients".  Phi (n m r numbers) is never held for all points: they are processed in
+        chunks, so many points with a high-rank factor fit in memory.
         """
         state = self._require_fitted()
-        W, sd = state["components"], state["score_sd"]
-        n, k = len(unit_X), len(sd)
-        D = self._centred_target_factor(noise_factor, n)  # a broadcast view for the latent output
-        m, r = D.shape[1:]
-        P = np.eye(m) - W.T @ W
-        u, v = np.empty((n, k)), np.empty((n, k))
-        full = output != "components"
-        signal = np.empty((n, k)) if full else None
+        u, v = self._component_predictions(unit_X)
+        if output == "components":
+            return u, v, None, None
+        W = state["components"]
+        n, (k, m) = len(unit_X), W.shape
+        if noise_factor is not None:
+            if output == "coefficients":
+                raise PocketknifeError("noise coefficients are defined for the latent output only")
+            F = self._standardized_factor(noise_factor)
+            if len(F) != n:
+                raise PocketknifeError(f"noise factor has {len(F)} points, but {n} prediction points were given")
+            share = state["private_noise_share"]
+            noise = share * (np.einsum("plr,pqr->plq", F, F) if output == "cov" else (F**2).sum(axis=2))
+            return u, v, v, noise
+        r = state["noise_rank"]
         shapes = {"cov": (n, m, m), "var": (n, m), "coefficients": (n, k, r)}
-        noise = np.empty(shapes[output]) if full else None
+        noise = np.empty(shapes[output])
         chunk = max(1, SHARED_CHUNK_ELEMENTS // (m * r))
         for start in range(0, n, chunk):
             rows = slice(start, start + chunk)
-            score_factor = np.einsum("jl,ilr->jir", W, D[rows])  # (k, chunk, r)
-            B = np.empty((len(score_factor[0]), k, r)) if full else None
-            for j, gp in enumerate(state["gps"]):
-                inputs = self._gp_inputs(j, unit_X[rows], score_factor)
-                mu, s = gp.predict(inputs, return_std=True)
-                u[rows, j], v[rows, j] = mu, s**2
-                if full:
-                    # b_j = c - (K^-1 G_j)^T k~ in normalized units, then in score units.
-                    B[:, j, :] = sd[j] * (score_factor[j] / sd[j]
-                                          - gp.kernel_(inputs, gp.X_train_) @ state["noise_KinvG"][j])
-            if full:
-                signal[rows] = np.clip(v[rows] - (B**2).sum(axis=2), 0.0, None)
-                if output == "coefficients":
-                    noise[rows] = B
-                    continue
-                Q = np.einsum("jl,pjr->plr", W, B) + np.einsum("al,ilr->iar", P, D[rows])
-                noise[rows] = np.einsum("plr,pqr->plq", Q, Q) if output == "cov" else (Q**2).sum(axis=2)
-        return u, v, signal, noise
-
-    def _centred_target_factor(self, noise_factor, n: int) -> np.ndarray:
-        """Standardized noise factor of ``n`` targets relative to the noisy training mean, (n, m, r):
-        F - Fbar, or -Fbar for the latent output (``noise_factor`` None)."""
-        mean = self._require_fitted()["noise_factor_mean"]
-        if noise_factor is None:
-            return np.broadcast_to(-mean, (n,) + mean.shape)
-        F = self._standardized_factor(noise_factor)
-        if len(F) != n:
-            raise PocketknifeError(f"noise factor has {len(F)} points, but {n} prediction points were given")
-        return F - mean[None]
+            Phi = self._local_factor(unit_X[rows])
+            if output == "cov":
+                noise[rows] = np.einsum("plr,pqr->plq", Phi, Phi)
+            elif output == "var":
+                noise[rows] = (Phi**2).sum(axis=2)
+            else:
+                noise[rows] = np.einsum("jl,plr->pjr", W, Phi)
+        return u, v, v, noise
 
     def _require_factor_if_shared(self, noise_factor) -> None:
         if noise_factor is None and self._require_fitted().get("noise_rank") is not None:
@@ -676,14 +623,14 @@ class PCAGPEmulator:
         """Variance that output noise with standard errors ``output_se`` (n, m) adds to each retained
         score, (n, k): the diagonal of W N_i W^T.  ``noise_corr`` is the targets' noise correlation,
         (m, m) or (n, m, m); by default the shared training correlation (identity if independent).
-        With noise correlated between design points, give the targets' ``noise_factor`` instead: the
-        scores are centred on the noisy training mean, so their noise has the centred factor
-        F - Fbar."""
+        With noise correlated between design points, give the targets' ``noise_factor`` instead: a
+        simulation sharing the training random numbers differs from the emulated realized output by its
+        noise not shared between runs, pi W F F^T W^T (see :meth:`_shared_terms`)."""
         state = self._require_fitted()
         self._require_factor_if_shared(noise_factor)
         if noise_factor is not None:
-            D = self._centred_target_factor(noise_factor, len(self._standardized_factor(noise_factor)))
-            return (np.einsum("jl,ilr->ijr", state["components"], D) ** 2).sum(-1)
+            F = self._standardized_factor(noise_factor)
+            return state["private_noise_share"] * (np.einsum("jl,ilr->ijr", state["components"], F) ** 2).sum(-1)
         A = np.atleast_2d(output_se) / state["output_scale"]
         R = self._target_correlation(len(A), noise_corr)
         return _projected_noise_variance(A, state["components"], R)
@@ -698,8 +645,8 @@ class PCAGPEmulator:
         W = state["components"]
         P = np.eye(W.shape[1]) - W.T @ W
         if noise_factor is not None:
-            D = self._centred_target_factor(noise_factor, len(self._standardized_factor(noise_factor)))
-            return (np.einsum("al,ilr->iar", P, D) ** 2).sum(-1)
+            F = self._standardized_factor(noise_factor)
+            return state["private_noise_share"] * (np.einsum("al,ilr->iar", P, F) ** 2).sum(-1)
         A = np.atleast_2d(output_se) / state["output_scale"]
         return _projected_noise_variance(A, P, self._target_correlation(len(A), noise_corr))
 
@@ -745,56 +692,43 @@ class PCAGPEmulator:
             raise PocketknifeError("prediction points contain non-finite values")
         return X
 
-    def _gp_inputs(self, j: int, unit_X: np.ndarray, score_factor: np.ndarray | None = None) -> np.ndarray:
-        """GP inputs of component ``j``: the scaled parameters, plus with noise correlated between design
-        points the target score's centred noise factor in normalized units (by default the latent
-        output's, see :meth:`_centred_target_factor`)."""
-        state = self._require_fitted()
-        if state.get("noise_rank") is None:
-            return unit_X
-        if score_factor is None:
-            score_factor = np.einsum("jl,ilr->jir", state["components"], self._centred_target_factor(None, len(unit_X)))
-        return np.hstack([unit_X, score_factor[j] / state["score_sd"][j]])
+    def _gp_inputs(self, j: int, unit_X: np.ndarray) -> np.ndarray:
+        """GP inputs of component ``j`` at scaled points (the same for every component here)."""
+        return self._gp_location(unit_X)
+
+    def _gp_location(self, unit_X: np.ndarray) -> np.ndarray:
+        """The GP inputs that locate a prediction point (the multifidelity emulator adds its fidelity)."""
+        return unit_X
 
     def predict_components(self, points, noise_factor: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """GP predictive means and variances of the retained scores, each (n_point, k).
 
-        With ``noise_factor`` (n_point, m, r), only for training noise correlated between design
-        points: of the noisy scores of simulations whose noise has that factor (see :meth:`predict`).
+        With ``noise_factor`` (n_point, m, r), only for training noise correlated between design points: of
+        the scores of simulations that share the training random numbers, with that factor.  Their means
+        are the latent output's; their variances add the simulations' noise not shared between runs,
+        pi (W F F^T W^T)_jj (see :meth:`_shared_terms`).
         """
         state = self._require_fitted()
         X = self._as_points(points)
         unit_X = (X - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-        n, k = X.shape[0], len(state["gps"])
-        if state.get("noise_rank") is not None:
-            u, v, _, _ = self._shared_terms(unit_X, noise_factor, output="components")
+        u, v = self._component_predictions(unit_X)
+        if noise_factor is None:
             return u, v
-        if noise_factor is not None:
-            self._standardized_factor(noise_factor)  # raises: no noise correlated between design points
-        score_factor = None
-        mean = np.empty((n, k))
-        var = np.empty((n, k))
-        for j, gp in enumerate(state["gps"]):
-            mu, sd = gp.predict(self._gp_inputs(j, unit_X, score_factor), return_std=True)
-            mean[:, j] = mu
-            var[:, j] = sd**2
-        return mean, var
+        if len(self._standardized_factor(noise_factor)) != len(X):
+            raise PocketknifeError(f"noise factor has {len(noise_factor)} points, but {len(X)} prediction points "
+                                   "were given")
+        return u, v + self.component_noise_variance(None, noise_factor=noise_factor)
 
     def predict(self, points, noise_factor: np.ndarray | None = None) -> Prediction:
         """Mean ``(n_point, n_obs)`` and covariance ``(n_point, n_obs, n_obs)`` in original units.
 
         By default, of the latent simulator output (noise-free).  With ``noise_factor`` (n_point, m, r),
         only for training noise correlated between design points, of the *simulated* values of
-        simulations whose noise has that factor, given the training values their noise is correlated
-        with.
+        simulations that share the training random numbers and whose noise has that factor.
 
-        With noise correlated between design points the outputs are centred on the training mean,
-        which carries the mean training noise Fbar xi: a target with noise factor F has noise
-        (F - Fbar) xi relative to it, and the latent output (F = 0) the offset -Fbar xi.  Each
-        retained score is predicted by its own GP with that centred noise as a target-noise input.
-        The covariance is that of this predictor's error under the noise model (see
-        :meth:`_shared_terms`): it includes the noise correlations between components and with the
-        noise outside the retained components.
+        With noise correlated between design points the GPs emulate the realized output (the simulator
+        plus this realization of the shared noise); the mean is theirs for both, and the covariance adds
+        the latent output's or the simulations' noise term (see :meth:`_shared_terms`).
         """
         state = self._require_fitted()
         W, c = state["components"], state["pca_mean"]
@@ -802,12 +736,14 @@ class PCAGPEmulator:
         if state.get("noise_rank") is not None:
             X = self._as_points(points)
             unit_X = (X - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-            u, v, signal, noise = self._shared_terms(unit_X, noise_factor, output="cov")
-            cov_z = np.einsum("ki,pk,kj->pij", W, signal, W) + noise + state["truncation_cov"]
+            u, v, _, noise = self._shared_terms(unit_X, noise_factor, output="cov")
+            cov_z = np.einsum("ki,pk,kj->pij", W, v, W) + noise + state["truncation_cov"]
         else:
             u, v = self.predict_components(points, noise_factor)
             cov_z = np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"]
         mean = y_mean + y_scale * (u @ W + c)
+        if noise_factor is not None:  # the scores of the simulated values: their noise in the retained components
+            v = v + self.component_noise_variance(None, noise_factor=noise_factor)
         semantics = self.semantics if noise_factor is None else NOISY_VALUE_SEMANTICS
         cov = cov_z * np.outer(y_scale, y_scale)
         cov = 0.5 * (cov + np.swapaxes(cov, -1, -2))
@@ -826,10 +762,10 @@ class PCAGPEmulator:
         :meth:`predict`'s covariances.
 
         Each retained score's GP error is correlated between points (its posterior covariance).  With
-        noise correlated between design points, the part driven by the shared noise coefficients xi is
-        too, Q_p Q_q^T (see :meth:`_shared_terms`), and it holds the latent output's common offset
-        -Fbar xi: the errors at different points then share much of their size.  The truncation error is
-        taken as independent between points, as in the likelihood.  Memory grows as (n m)^2.
+        noise correlated between design points, the realized noise that separates the latent output
+        from the emulated one is too, Phi_p Phi_q^T (see :meth:`_shared_terms`): the errors at nearby
+        points share much of their size.  The truncation error is taken as independent between points,
+        as in the likelihood.  Memory grows as (n m)^2.
         """
         state = self._require_fitted()
         X = self._as_points(points)
@@ -837,16 +773,11 @@ class PCAGPEmulator:
         W = state["components"]
         n, m = len(X), W.shape[1]
         cov = np.zeros((n, m, n, m))
-        shared = state.get("noise_rank") is not None
-        if shared:
-            B = self._shared_terms(unit_X, None, output="coefficients")[3]  # (n, k, r), score units
-            D = self._centred_target_factor(None, n)
-            Q = np.einsum("jl,pjr->plr", W, B) + np.einsum("al,ilr->iar", np.eye(m) - W.T @ W, D)
-            cov += np.einsum("plr,qar->plqa", Q, Q)
+        if state.get("noise_rank") is not None:
+            Phi = self._local_factor(unit_X)
+            cov += np.einsum("plr,qar->plqa", Phi, Phi)
         for j, gp in enumerate(state["gps"]):
             _, c = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
-            if shared:
-                c = c - B[:, j, :] @ B[:, j, :].T  # the GP-signal part; the xi part is in Q
             cov += c[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
         index = np.arange(n)
         cov[index, :, index, :] += state["truncation_cov"]
@@ -867,18 +798,18 @@ class PCAGPEmulator:
         if state.get("noise_rank") is not None:
             X = self._as_points(points)
             unit_X = (X - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-            u, _, signal, noise = self._shared_terms(unit_X, None, output="var")
-            var = signal @ W**2 + noise + np.diag(state["truncation_cov"])
+            u, v, _, noise = self._shared_terms(unit_X, None, output="var")
+            var = v @ W**2 + noise + np.diag(state["truncation_cov"])
             return self.outputs_from_components(u), var * scale**2
         u, v = self.predict_components(points)
         var = v @ W**2 + np.diag(state["truncation_cov"])
         return self.outputs_from_components(u), var * scale**2
 
     def noise_covariance(self, points, noise_factor: np.ndarray | None = None) -> np.ndarray:
-        """The part of :meth:`predict`'s covariance driven by the training-noise coefficients xi,
-        (n_point, m, m) in original units: Q Q^T of :meth:`_shared_terms`, without the GP signal and
-        truncation terms.  Only with noise correlated between design points; used when the
-        likelihood leaves out the emulator uncertainty but the target's noise is still in play."""
+        """The noise term of :meth:`predict`'s covariance, (n_point, m, m) in original units, without the GP
+        and truncation terms: the latent output's Phi Phi^T, or with ``noise_factor`` the simulations'
+        pi F F^T (see :meth:`_shared_terms`).  Only with noise correlated between design points; used
+        when the likelihood leaves out the emulator uncertainty but the noise is still in play."""
         state = self._require_fitted()
         if state.get("noise_rank") is None:
             raise PocketknifeError("noise_covariance needs training noise correlated between design points")
@@ -893,11 +824,10 @@ class PCAGPEmulator:
 
         Each draw is one plausible emulator (latent function, no training noise, no truncation
         error), correlated across the points; the components are independent.  With training noise
-        correlated between design points, each score's error also has a part driven by the shared
-        noise coefficients xi (see :meth:`_shared_terms`), which includes the latent output's offset
-        from the noisy training mean.  That part is drawn with one xi per draw, common to every
-        component and point, so the draws have the cross-component structure of :meth:`predict`
-        within the retained components; only the signal part is independent between components.
+        correlated between design points, the latent output also differs from the emulated realized
+        output by the realized noise, Phi(x) xi (see :meth:`_shared_terms`): it is drawn with one xi
+        per draw, common to every component and point, so the draws have the cross-component structure
+        of :meth:`predict` within the retained components.
         """
         state = self._require_fitted()
         X = self._as_points(points)
@@ -911,9 +841,7 @@ class PCAGPEmulator:
         for j, gp in enumerate(state["gps"]):
             mean, cov = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
             if shared:
-                Bj = coefficients[:, j, :]
-                cov = cov - Bj @ Bj.T  # the signal part
-                mean = mean + xi @ Bj.T
+                mean = mean + xi @ coefficients[:, j, :].T
             draws[:, :, j] = mean + rng.standard_normal((n_draws, n)) @ _psd_cholesky(cov, j).T
         return draws
 
@@ -974,27 +902,25 @@ class PCAGPEmulator:
                         "model": "simulated value = latent simulator mean + Gaussian noise with the supplied "
                         "standard error, "
                         + (
-                            "correlated between observables by the supplied "
-                            + ("matrix (shared by all design points)"
-                               if state["noise_correlation"].ndim == 2 else "per-design-point matrices")
-                            if self.training_noise == "correlated_standard_errors"
-                            else "correlated between observables and between design points by the supplied "
-                            "factor"
+                            "correlated between observables and between design points by the supplied factor "
+                            "(common random numbers). The emulated function is the realized output, the simulator "
+                            "plus this realization of the noise shared between design points; each retained "
+                            "component's GP learns a noise term independent between design points (capped at its "
+                            "projected supplied noise, left out of predictions). The latent prediction adds the "
+                            "realized noise at the point, Phi(x) Phi(x)^T (Phi: the factor averaged over nearby "
+                            "design points); a simulation sharing the training random numbers, with factor F, "
+                            "adds pi F F^T (pi: the factor's leave-one-out error, the share its neighbours do not predict)"
                             if self.training_noise == "design_correlated_standard_errors"
-                            else "independent between observables"
-                        )
-                        + (
-                            "; the projected noise covariance between design points is the GP observation "
-                            "noise of each retained component"
-                            if self.training_noise == "design_correlated_standard_errors"
-                            else "; independent between design points; the per-point projected noise variance "
-                            "is the GP observation noise of each retained component"
-                        )
-                        + (
-                            "; the emulator covariance includes the resulting noise correlations between "
-                            "components"
-                            if self.training_noise == "design_correlated_standard_errors"
-                            else " (cross-component noise correlation is neglected)"
+                            else (
+                                "correlated between observables by the supplied "
+                                + ("matrix (shared by all design points)"
+                                   if state["noise_correlation"].ndim == 2 else "per-design-point matrices")
+                                if self.training_noise == "correlated_standard_errors"
+                                else "independent between observables"
+                            )
+                            + "; independent between design points; the per-point projected noise variance is the "
+                            "GP observation noise of each retained component (cross-component noise correlation "
+                            "is neglected)"
                         ),
                         **state["training_noise_info"],
                     }
@@ -1005,10 +931,12 @@ class PCAGPEmulator:
                 "definition": "S = R^T R / (n_train - 1), R = standardized training outputs minus "
                 "their reconstruction from the retained components; constant in theta; in-sample"
                 + (
-                    "; the expected training-noise contribution P [sum_i Cov(e_i - mean e) / (n_train - 1)] P "
-                    "(P mean(N_i) P for noise independent between design points) is subtracted and "
-                    "the result clipped to positive semidefinite"
-                    if self.training_noise != "deterministic"
+                    "; the expected training-noise contribution P mean(N_i) P is subtracted and the result "
+                    "clipped to positive semidefinite"
+                    if self.training_noise in ("independent_standard_errors", "correlated_standard_errors")
+                    else "; nothing subtracted: the noise shared between design points is part of the emulated "
+                    "realized output"
+                    if self.training_noise == "design_correlated_standard_errors"
                     else ""
                 ),
                 "trace_standardized": float(np.trace(trunc)),
@@ -1060,9 +988,20 @@ class PCAGPEmulator:
         model_path = Path(directory) / "model.joblib"
         if not model_path.is_file():
             raise PocketknifeError(f"no saved emulator at {model_path}")
-        payload = joblib.load(model_path)
+        refused = PocketknifeError(
+            f"{model_path}: fitted by BayesianPocketknife before 0.9 with training noise correlated between "
+            "design points, whose treatment has changed (the realized-output model, decision 44); fit it again"
+        )
+        try:
+            payload = joblib.load(model_path)
+        except AttributeError as error:  # its GPs reference SharedNoiseKernel, removed in 0.9
+            if "SharedNoiseKernel" in str(error):
+                raise refused from None
+            raise
         if payload.get("format_version") != FORMAT_VERSION or payload.get("method") != cls.method:
             raise PocketknifeError(f"{model_path}: unsupported emulator format")
+        if "noise_KinvG" in payload["state"]:
+            raise refused
         saved = payload["versions"]
         current = cls._versions()
         if saved != current:
@@ -1169,9 +1108,136 @@ def _remove_truncation_noise(raw: np.ndarray, mean_noise: np.ndarray, W: np.ndar
     return corrected, info
 
 
+def _with_independent_noise(kernel, cap: float):
+    """``kernel`` plus a learned white-noise term capped at ``cap`` (normalized units), and the cap; the
+    kernel alone, and None, when the cap is negligible."""
+    if cap < MIN_INDEPENDENT_NOISE_CAP:
+        return kernel, None
+    low, high = INDEPENDENT_NOISE_RELATIVE_BOUNDS
+    return kernel + WhiteKernel(0.1 * cap, (low * cap, high * cap)), cap
+
+
+def _strip_independent_noise(gp) -> float:
+    """Remove a fitted GP's white-noise term from the kernel it predicts with, and return its level
+    (normalized units; 0 without one).  The GP's factorized training matrix keeps it, so the
+    predictions are of the function without that noise."""
+    kernel = gp.kernel_
+    if isinstance(kernel, Sum) and isinstance(kernel.k2, WhiteKernel):
+        gp.kernel_ = kernel.k1
+        return float(kernel.k2.noise_level)
+    return 0.0
+
+
+def _describe_independent_noise(info: dict[str, Any], component: int, level: float, cap: float | None) -> None:
+    info["independent_noise_normalized"] = level
+    info["independent_noise_cap_normalized"] = cap
+    if cap is not None and level >= INDEPENDENT_NOISE_RELATIVE_BOUNDS[1] * cap * (1 - 1e-3):
+        info["bound_hits"].append("independent noise at its cap (the supplied run noise)")
+        info["warnings"].append(
+            f"PCA component {component + 1}: the learned noise independent between design points reached the "
+            "supplied noise (its cap): the training values scatter about a smooth function at least as much "
+            "as all of their noise would. Check that the noise is shared between runs as the factor says "
+            "(common random numbers), or the emulator lacks fit"
+        )
+
+
+def _kernel_weights(train: np.ndarray, points: np.ndarray, length_scales: np.ndarray,
+                    leave_one_out: bool = False) -> np.ndarray:
+    """Normalized Gaussian kernel weights of the training points at ``points``, (n_point, n_train);
+    with ``leave_one_out`` (``points`` the training points) each point's own weight is zero."""
+    d2 = ((((points[:, None, :] - train[None, :, :]) / length_scales) ** 2)).sum(axis=-1)
+    log_w = -0.5 * d2
+    if leave_one_out:
+        np.fill_diagonal(log_w, -np.inf)
+    log_w -= log_w.max(axis=1, keepdims=True)
+    w = np.exp(log_w)
+    return w / w.sum(axis=1, keepdims=True)
+
+
+def _factor_length_scales(unit_X: np.ndarray, F: np.ndarray) -> tuple[np.ndarray, float | None]:
+    """Length scales (unit inputs) of the kernel weights that average the training noise factor, and the
+    leave-one-out error they reach (a fraction of the factor's energy; None for a zero factor).
+
+    Chosen to predict each design point's factor from the others': the error
+    sum_i |F_i - sum_j w_ij F_j|^2 needs only the factors' Gram matrix.  An isotropic grid search, then
+    per-parameter refinement (L-BFGS-B on the logs).
+    """
+    n, p = unit_X.shape
+    flat = F.reshape(n, -1)
+    G = flat @ flat.T
+    total = float(np.trace(G))
+    start = np.full(p, 0.3)
+    if total <= 0 or n < 3:
+        return start, None
+
+    def error(log_ell):
+        W = _kernel_weights(unit_X, unit_X, np.exp(log_ell), leave_one_out=True)
+        return float(total - 2 * np.sum(W * G) + np.sum((W @ G) * W)) / total
+
+    grid = [error(np.full(p, np.log(ell))) for ell in FACTOR_LENGTH_SCALE_GRID]
+    x0 = np.full(p, np.log(FACTOR_LENGTH_SCALE_GRID[int(np.argmin(grid))]))
+    bounds = [tuple(np.log(FACTOR_LENGTH_SCALE_BOUNDS))] * p
+    result = scipy.optimize.minimize(error, x0, method="L-BFGS-B", bounds=bounds)
+    best = result.x if result.fun <= min(grid) else x0
+    return np.exp(best), float(error(best))
+
+
+def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, score_noise: np.ndarray,
+                          independent: np.ndarray) -> dict[str, Any]:
+    """State of the realized-output model (design_correlated_standard_errors, decision 44): the
+    standardized training factor F (n, m, r) and its interpolation, and two estimates of the share of the
+    noise not shared between runs:
+
+    * ``private_noise_share``, pi, used for simulations that share the training random numbers: the
+      factor's leave-one-out error, the part of each run's noise that its neighbours' noise does not
+      predict.  On the CRN example (32 training points) it was 0.067 for 5% private noise and 0.34 for 30%,
+      and held-out runs gave full chi2/m 0.96-1.12 (decision 44).
+    * ``learned_independent_share``: the GPs' learned independent noise over the projected run noise
+      (retained scores, score units), reported only: maximum-likelihood levels on few points ran low
+      (0.034 and 0.13 there), and held-out runs gave full chi2/m 1.22-1.68.
+    """
+    length_scales, loo = _factor_length_scales(unit_X, F)
+    run_noise = float(score_noise.mean(axis=0).sum())
+    learned = float(np.clip(independent.sum() / run_noise, 0.0, 1.0)) if run_noise > 0 else 0.0
+    return {
+        "noise_factor_train": F,
+        "noise_train_inputs": unit_X,
+        "factor_length_scales": length_scales,
+        "factor_leave_one_out_error": loo,
+        "independent_noise": independent,
+        "learned_independent_share": learned,
+        "private_noise_share": float(np.clip(loo, 0.0, 1.0)) if loo is not None else learned,
+    }
+
+
+def _realized_noise_info(state: dict[str, Any], score_noise: np.ndarray) -> dict[str, Any]:
+    run_noise = score_noise.mean(axis=0)
+    by_component = np.where(run_noise > 0, state["independent_noise"] / np.where(run_noise > 0, run_noise, 1), 0)
+    return {
+        "private_noise_share": state["private_noise_share"],
+        "private_noise_note": "the share of a run's supplied noise not shared with the other runs, taken as the "
+        "noise factor's leave-one-out error: used for simulations that share the training random numbers "
+        "(held-out design points), whose covariance adds this share of their noise",
+        "independent_noise_share": state["learned_independent_share"],
+        "independent_noise_share_by_component": by_component.tolist(),
+        "independent_noise_note": "the GPs' learned noise independent between design points over the supplied "
+        "run noise (retained components, score units): the part of the noise not shared between runs, plus any "
+        "lack of fit. Each component's is capped at 1. Reported only: maximum-likelihood levels run low on few "
+        "points",
+        "factor_interpolation": {
+            "method": "training noise factor averaged with Gaussian kernel weights over the design points",
+            "length_scales_unit_inputs": state["factor_length_scales"].tolist(),
+            "leave_one_out_error_fraction": state["factor_leave_one_out_error"],
+            "note": "length scales chosen to predict each design point's factor from the others'; the error is "
+            "the fraction of the factor's energy that prediction misses (noise not shared between runs, or a "
+            "factor that varies faster than the design resolves)",
+        },
+    }
+
+
 def _describe_gp(gp, component: int, seed: int, parameter_names, runs) -> dict[str, Any]:
     kernel = gp.kernel_
-    base = kernel.kernel if isinstance(kernel, SharedNoiseKernel) else kernel
+    base = kernel.k1 if isinstance(kernel, Sum) and isinstance(kernel.k2, WhiteKernel) else kernel
     constant = float(base.k1.constant_value)
     length_scales = np.atleast_1d(base.k2.length_scale).astype(float)
     hits, messages = [], []

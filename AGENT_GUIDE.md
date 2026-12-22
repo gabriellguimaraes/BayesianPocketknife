@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.8.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.9.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -25,7 +25,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.8.0
+bpk --version                       # bpk 0.9.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -89,7 +89,7 @@ parameters:
 | `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic` and there is no `simulation_replicates` file. Every design × observable pair exactly once. Observables constant over the design are rejected |
 | `simulation_correlation.csv` | `training_noise: correlated_standard_errors` only. `observable_id_i,observable_id_j,correlation`, every ordered pair including the diagonal (1). Add a `design_id` column for one matrix per design point (then every point is required). Symmetric and positive semidefinite |
 | `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error` |
-| `simulation_replicates.h5` | `design_correlated_standard_errors` only, instead of `simulation_correlation.h5` and `standard_error` (BPK estimates both). Datasets `design_id` (n,), `observable_id` (m,), `replicates` (n, m, R ≥ 2), and root attribute `kind` (no other attributes): `banks` (bank b uses the same random numbers at every design point) or `bootstrap` (a paired bootstrap: the same resampled events at every point). `value` stays your estimate (bank mean or pooled); one more than 4 standard errors from its replicate mean warns. Fewer than 3n replicates warns (recipe 5.5) |
+| `simulation_replicates.h5` | `design_correlated_standard_errors` only, instead of `simulation_correlation.h5` and `standard_error` (BPK estimates both). Datasets `design_id` (n,), `observable_id` (m,), `replicates` (n, m, R ≥ 2), and root attribute `kind` (no other attributes): `banks` (bank b uses the same random numbers at every design point) or `bootstrap` (a paired bootstrap: the same resampled events at every point). `value` stays your estimate (bank mean or pooled); one more than 4 standard errors from its replicate mean warns. Fewer than 20 replicates warns (recipe 5.5) |
 | `simulation_banks.h5` | Optional, `design_correlated_standard_errors` with a factor or bootstrap replicates: per-bank values in the replicates format, `kind: banks`, used only for closure from held-out banks (recipe 5.6). Rejected when `simulation_replicates` already holds banks |
 | `measurements.csv` | `observable_id,value,standard_error` with `likelihood.measurement_covariance: diagonal_from_standard_errors`; `observable_id,value` with `full` (a `standard_error` column is then rejected). Every observable required |
 | `measurement_covariance.csv` | `full` only. `observable_id_i,observable_id_j,covariance`, every ordered pair including the diagonal; symmetric, positive definite |
@@ -97,7 +97,8 @@ parameters:
 | `validation_design.csv` | `closure.truths: validation_points` only: the columns of `design.csv`, for points simulated apart from the design with random numbers of their own. Every point must lie inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value` (no `standard_error`), every point × observable |
 | `source_design.csv` | `emulator.settings.multifidelity` only: the cheaper source model's runs, in the format of `design.csv` (the same parameter columns), at their own points. They may include design points (nested) or not |
-| `source_simulations.csv` | Same: the source runs' values in the format of `simulations.csv`, `standard_error` with `independent_standard_errors`; an observable may be constant over the source runs (warned) |
+| `source_simulations.csv` | Same: the source runs' values in the format of `simulations.csv`, `standard_error` with the noisy modes (not with source replicates); an observable may be constant over the source runs (warned) |
+| `source_simulation_correlation` / `source_simulation_replicates.h5` | Same, with noisy runs: the source runs' noise in the format of `simulation_correlation` (CSV for `correlated_standard_errors`, HDF5 factor for `design_correlated_standard_errors`) or of `simulation_replicates.h5` (`design_correlated_standard_errors` only) |
 | `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates. The points need random numbers of their own: replicates correlated between points warn (`correlated between points`) |
 
 **Producing inputs.** `hic_observables.write_bpk_inputs(result, directory, noise=...)` writes
@@ -287,12 +288,23 @@ Then set `inputs.simulation_replicates: simulation_replicates.h5` and
 `data/simulation_correlation_info.json` reports the number of replicates and the mean
 correlation between points.
 
-The noise covariance between the n design points is estimated from R − 1 deviations, so it
-needs R ≥ 3n replicates; with fewer the emulator is overconfident and BPK warns (section 7).
-Banks rarely reach that. A paired bootstrap does: resample the same events (proposal IDs) at
-every design point, write the R estimates with `kind = "bootstrap"`, and keep the estimate
-from all events as `value`. Keeping per-bank values as well allows closure from held-out banks
-(recipe 5.6).
+The noise factor is estimated from R − 1 deviations: use R ≥ 20 replicates, whatever the
+design size; BPK warns below it (section 7). If banks are scarce, a paired bootstrap costs no
+extra simulation: resample the same events (proposal IDs) at every design point, write the R
+estimates with `kind = "bootstrap"`, and keep the estimate from all events as `value`.
+Keeping per-bank values as well allows closure from held-out banks (recipe 5.6).
+
+How BPK uses it (version 0.9, decision 44): the shared noise is a smooth function of the
+parameters that no design can separate from the simulator, so the emulator models the realized
+output (simulator plus this noise realization) and adds the realized noise at each point,
+Φ(θ)Φ(θ)ᵀ (the factor averaged over nearby design points), to the latent prediction. Each
+component's GP learns a capped white-noise level for the noise not shared between runs. Held-out
+runs that share the random numbers (validation, cross-validation, design-point mocks) add their
+noise times the factor interpolation's leave-one-out error, the share of a run's noise its
+neighbours do not predict. Check in `summary.md` (Emulator section): that leave-one-out error
+(small for good CRN; near 1, the noise is barely shared) and the learned independent share
+(reported only; a level at its cap warns). Emulators of this mode saved before 0.9 must be
+fitted again.
 
 To supply the noise yourself instead, write `simulation_correlation.h5` (section 3) and the
 `standard_error` column. From the banks this is what BPK computes:
@@ -465,9 +477,14 @@ Then check the run:
 
 Example: `examples/synthetic_multifidelity` (12 target runs, 60 source runs; about 15 s).
 
-Phase 1 limits:
-- training noise `deterministic` or `independent_standard_errors`, the same mode for both
-  fidelities (Emukit: `deterministic` only);
+With noisy runs, both fidelities follow `training_noise`, and the source runs need their own noise
+files (`source_simulation_correlation`, or `source_simulation_replicates` for CRN). With CRN
+banks at both fidelities, nothing says whether they share random numbers: BPK emulates each
+fidelity's realized output, which works either way (example: `generate.py --out DIR
+--replicates 20 [--shared]`).
+
+Limits (decision 43, phases 1 and 2):
+- the same training-noise mode for both fidelities (Emukit: `deterministic` only);
 - no `bpk closure` and no `emulator_inflation: cross_validated`;
 - the nonlinear model needs `sensitivity.emulator_draws: 0`.
 
@@ -535,11 +552,13 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   likelihood. With it off, cross-validation and design-point closure cannot show this, and
   held-out-bank closure dilutes it; BPK measures the ignored error and warns
   (`closure/ignored_shared_noise_error.json`).
-- **Too few CRN replicates make the emulator overconfident.** With R < 3n replicates for n
-  design points, latent RMS z was 1.2–1.5 on the CRN toy (1.04–1.1 at R = 3n). BPK warns
-  (`R replicates for n design points`); use a paired bootstrap (recipe 5.5).
-- **PCA truncation with shared noise.** With CRN the in-sample truncation covariance can be
-  about 2× too small, and the held-out checks cannot detect it. Keep
+- **Too few CRN replicates make the emulator overconfident.** With 10 banks the latent
+  covariance's full χ²/m was 1.9 on the CRN toy (1.0–1.1 from 20). BPK warns below 20
+  (`R replicates. The noise factor is estimated from R − 1 deviations, too few`); use a paired
+  bootstrap (recipe 5.5).
+- **PCA truncation with shared noise.** The truncation covariance is in-sample. Held-out runs
+  that share the training random numbers get only it outside the retained components, which
+  can be too small with few design points (full χ²/m 2.3 at 32 points on a toy). Keep
   `truncation_sd_over_measurement_sd` (`validation/metrics_by_observable.csv`) small.
 - **Closure truths are design points** by default. Mocks come only from design points inside
   the prior, so the design caps their number (`60 mocks requested but only 50 design points lie

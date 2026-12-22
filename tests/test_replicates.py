@@ -16,7 +16,7 @@ import pytest
 from bayesian_pocketknife.closure import BankHoldout, mock_problem, resolve_held_out_banks, run_closure
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import (
-    MIN_REPLICATES_PER_DESIGN_POINT,
+    MIN_REPLICATES,
     TrainingData,
     load_dataset,
     load_simulation_replicates,
@@ -41,7 +41,7 @@ def crn():
 
 @pytest.fixture
 def rep_dir(crn, tmp_path: Path) -> Path:
-    """The CRN example as 120 banks (3 per design point)."""
+    """The CRN example as 120 banks."""
     out = tmp_path / "replicates"
     crn.write_example(out, replicates=120)
     return out
@@ -91,7 +91,7 @@ def test_standard_errors_and_factor_from_replicates(rep_dir, kind, scale):
     np.testing.assert_array_equal(dataset.simulation_replicates.replicates, cube)
     info = dataset.simulation_corr_info
     assert info["source"] == "replicates" and info["kind"] == kind and info["n_replicates"] == R
-    assert info["recommended_minimum_replicates"] == MIN_REPLICATES_PER_DESIGN_POINT * len(designs)
+    assert info["recommended_minimum_replicates"] == MIN_REPLICATES
     assert 0.5 < info["mean_between_design_point_correlation"]["median"] < 1
 
 
@@ -210,8 +210,8 @@ def test_configuration_rules(rep_dir):
 
 def test_too_few_replicates_and_mismatched_values_warn(crn, tmp_path):
     out = tmp_path / "few"
-    crn.write_example(out, replicates=40)
-    with pytest.warns(PocketknifeWarning, match="40 replicates for 40 design points.*at least 120"):
+    crn.write_example(out, replicates=10)
+    with pytest.warns(PocketknifeWarning, match="10 replicates. The noise factor is estimated from 9 deviations.*at least 20"):
         load_dataset(load_config(out / "config.yaml"))
     table = pd.read_csv(out / "simulations.csv", dtype=str)
     table.loc[5, "value"] = "100.0"
@@ -220,7 +220,7 @@ def test_too_few_replicates_and_mismatched_values_warn(crn, tmp_path):
         dataset = load_dataset(load_config(out / "config.yaml"))
     messages = [str(w.message) for w in caught]
     assert any("1 of 360 simulated values lie more than 4 standard errors" in m for m in messages)
-    assert any("too few for 40 points" in m for m in messages)
+    assert any("from 9 deviations, too few" in m for m in messages)
     assert dataset.simulation_corr_info["value_vs_replicate_mean"]["n_beyond"] == 1
 
 
@@ -245,18 +245,19 @@ def test_run_from_replicates(rep_dir, tmp_path):
 
 
 @pytest.mark.slow
-def test_about_three_replicates_per_design_point_are_needed(crn, tmp_path):
-    """Monte Carlo over bank realizations: the latent emulator is calibrated against the true simulator
-    with 3 banks per design point, and overconfident with 1 (decision 37)."""
+def test_twenty_banks_suffice(crn, tmp_path):
+    """Monte Carlo over bank realizations: the latent emulator is calibrated against the true simulator with
+    20 banks for 40 design points, and its covariance overconfident with 10 (decision 44; the previous
+    treatment needed 3 banks per design point, decision 37)."""
     design = crn.design_points()
     n = len(design)
     test = crn.design_points(30, seed=5)
     truth = crn.simulator(test)
     ids = [f"d{i:03d}" for i in range(n)]
     observables = list(crn.OBSERVABLE_IDS)
-    rms = {}
-    for R in (n, 3 * n):
-        z = []
+    rms, chi2 = {}, {}
+    for R in (10, MIN_REPLICATES):
+        z, full = [], []
         for rep in range(8):
             banks = crn.simulate_replicates(design, R, seed=1000 + rep)
             path = tmp_path / f"r{R}_{rep}.h5"
@@ -269,11 +270,14 @@ def test_about_three_replicates_per_design_point_are_needed(crn, tmp_path):
                                     observable_ids=tuple(observables), design=design, outputs=values,
                                     output_se=estimate.standard_error, output_noise_factor=estimate.noise_factor)
             prediction = _fit(training, seed=rep).predict(test)
-            z.append((truth - prediction.mean) / prediction.sd)
-        rms[R] = float(np.sqrt(np.mean(np.square(z))))
-    # Measured: 1.10 with 3 banks per design point, 1.55 with 1.
-    assert rms[3 * n] < 1.15
-    assert rms[n] > rms[3 * n] + 0.1
+            error = truth - prediction.mean
+            z.append(error / prediction.sd)
+            full.append(np.mean([e @ np.linalg.solve(c, e) for e, c in zip(error, prediction.cov)]) / len(observables))
+        rms[R], chi2[R] = float(np.sqrt(np.mean(np.square(z)))), float(np.mean(full))
+    # Measured: 20 banks rms z 1.03, full chi2/m 1.01; 10 banks 1.05 and 1.89.
+    assert rms[MIN_REPLICATES] < 1.15
+    assert chi2[MIN_REPLICATES] < 1.3
+    assert chi2[10] > chi2[MIN_REPLICATES] + 0.3
 
 
 # --------------------------------------------------------------------------- closure from held-out banks
@@ -407,8 +411,8 @@ def test_closure_study_from_held_out_banks(rep_dir, tmp_path):
     assert record.ignored_noise["n_points"] == 4
     assert (record.run_dir / "closure" / "ignored_shared_noise_error.json").is_file()
     assert "The held-out-bank mocks contain this error" in summary and "cannot show the error" not in summary
-    # 4 groups (< 5), and 90 banks for 40 points (< 3 per point) for each mock's noise estimate:
-    assert "only 4 groups" in summary and "the study is pessimistic" in summary
+    # 4 groups (< 5); each mock's noise estimate has 90 banks, enough (decision 44):
+    assert "only 4 groups" in summary and "the study is pessimistic" not in summary
 
 
 def test_emulator_fit_warnings_reach_the_closure_record_with_several_jobs(rep_dir, tmp_path):
@@ -416,7 +420,7 @@ def test_emulator_fit_warnings_reach_the_closure_record_with_several_jobs(rep_di
 
     def change(config):
         config["run"]["output_root"] = str(tmp_path / "results")
-        config["emulator"]["settings"]["optimizer_restarts"] = 0
+        config["emulator"]["settings"]["pca_components"] = 6  # the last component has no learnable signal
         config["closure"] = {"mocks": 2, "held_out_banks": 30, "inference": {"nwalkers": 8, "nsteps": 60, "discard": 20}}
 
     edit_yaml(rep_dir / "config.yaml", change)
@@ -431,5 +435,5 @@ def test_emulator_fit_warnings_reach_the_closure_record_with_several_jobs(rep_di
         return sorted(w["message"] for w in status["warnings"]
                       if w["stage"] == "folds" and not w["message"].startswith("closure:"))
 
-    assert fit_warnings(records[1]), "the test needs a fit that warns (optimizer_restarts 0)"
+    assert fit_warnings(records[1]), "the test needs a fit that warns (pca_components 6)"
     assert fit_warnings(records[2]) == fit_warnings(records[1])

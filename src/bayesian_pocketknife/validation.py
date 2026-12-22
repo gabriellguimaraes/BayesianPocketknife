@@ -766,8 +766,15 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
              "excess_z": _excess_z(p), "directions": p["rank"], "nearest_design_distance": float(d)}
             for point_id, p, d in zip(points.ids, independent, nearest)]
     flags = []
-    if interval is not None and not interval["lower"] <= applied_factor <= interval["upper"]:
-        below = applied_factor < interval["lower"]
+    # An end at the bracket's edge is open: a lower end there means any factor down to 0 (an applied 0, the
+    # emulator uncertainty left out, is then consistent), an upper end any factor above.
+    if interval is not None:
+        lowest = 0.0 if interval["lower_at_bracket_edge"] and interval["lower"] == INFLATION_BRACKET[0] \
+            else interval["lower"]
+        highest = np.inf if interval["upper_at_bracket_edge"] and interval["upper"] == INFLATION_BRACKET[1] \
+            else interval["upper"]
+    if interval is not None and not lowest <= applied_factor <= highest:
+        below = applied_factor < lowest
         flags.append(
             f"validation points: the emulator's errors along the parameter directions need a factor of {factor:.2f} "
             f"(95 % interval {interval['lower']:.2f}-{interval['upper']:.2f}) on its covariance, but the likelihood "

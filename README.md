@@ -138,7 +138,9 @@ All paths are resolved relative to the configuration file.
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value`, every point × observable; no `standard_error` |
 | `validation_replicates.h5` | Same: replicates of every value, in the format of `simulation_replicates.h5` (`kind: banks` or `bootstrap`), from which each point's noise covariance is estimated |
 | `source_design.csv` | With `emulator.settings.multifidelity` only ([Multifidelity emulation](#multifidelity-emulation)): the source model's runs, in the format of `design.csv`; their own points, which may include the design's |
-| `source_simulations.csv` | Same: the source runs' values, in the format of `simulations.csv` (`standard_error` with `independent_standard_errors`). An observable may be constant over the source runs, with a warning |
+| `source_simulations.csv` | Same: the source runs' values, in the format of `simulations.csv` (`standard_error` with the noisy modes, except with source replicates). An observable may be constant over the source runs, with a warning |
+| `source_simulation_correlation.h5` / `.csv` | Same, with `correlated_standard_errors` (CSV) or `design_correlated_standard_errors` (HDF5): the source runs' noise, in the format of `simulation_correlation` |
+| `source_simulation_replicates.h5` | Same, with `design_correlated_standard_errors`, instead of the above: the source runs' replicates, in the format of `simulation_replicates.h5` |
 
 Tables are joined by identifier, so their row order does not matter. Parameters follow the
 order of `parameters.yaml` and observables the order of `observables.csv`.
@@ -207,6 +209,8 @@ inputs:                       # parameters, design, observables, simulations, me
   validation_replicates: null
   source_design: null            # with emulator.settings.multifidelity, and only then:
   source_simulations: null       #   the source model's runs (CSV, CSV)
+  source_simulation_correlation: null  # their noise, as simulation_correlation
+  source_simulation_replicates: null   #   or as simulation_replicates
 emulator:
   backend: sklearn            # only
   method: pca_gp              # only
@@ -486,60 +490,77 @@ with h5py.File("simulation_replicates.h5", "w") as f:
     f.attrs["kind"] = "bootstrap"
 ```
 
-**How many replicates.** The noise covariance between the n design points is estimated from
-R − 1 deviations. Too few make the emulator overconfident: it then treats estimation noise in
-that covariance as if it were exact. On the synthetic CRN example (20 to 80 design points, 5%
-of the noise not shared between design points), the RMS z of latent predictions was:
+**How many replicates.** The noise factor is estimated from R − 1 deviations. On the synthetic
+CRN example (40 design points, 5% of the noise not shared between design points), the latent
+predictions' full χ²/m (the measure the likelihood uses; 1 = calibrated) was 1.9 with 10 banks
+and 1.0–1.1 from 20 (RMS z 1.03 with 20, 0.99 with 120). A multifidelity toy with 20 banks per
+fidelity agreed. **Use R ≥ 20**; BPK warns below it. The number does not grow with the design,
+because the emulator never estimates the noise covariance between design points, only each
+point's factor and its neighbours'. A paired bootstrap costs no extra simulation: resample the
+proposal IDs, use the same resampled IDs at every design point, and recompute every observable,
+including the centrality boundaries, in each replicate.
 
-| Replicates per design point (R / n) | 0.5 | 1 | 2 | 3 | 5 |
-| --- | --- | --- | --- | --- | --- |
-| RMS z (1 = calibrated) | 1.3–1.5 | 1.2–1.5 | 1.2 | 1.04–1.1 | 1.04 |
-
-With the exact covariance it was 1.0–1.1. **Use R ≥ 3n**; BPK warns below it. Real banks rarely
-reach that (200 design points would need 600 banks), but a paired bootstrap costs no extra
-simulation: resample the proposal IDs, use the same resampled IDs at every design point, and
-recompute every observable, including the centrality boundaries, in each replicate.
-
-**How it is used.**
-- **Centring.** The emulator centres the outputs on their training mean, and with CRN that
-  mean carries the shared part of the noise. The latent prediction removes this offset and
-  includes its uncertainty. So the emulator's uncertainty on absolute levels stays about as
-  large as the shared noise, which no number of design points averages away. Its dependence on
-  the parameters, which CRN makes precise, is learned well.
-- **GPs.** Each retained component's GP has the projected noise covariance between design
-  points as its observation noise. The predictive covariance is the error covariance of these
-  per-component predictions under the noise model. It therefore keeps the noise correlations
-  between components and with the directions outside them.
-- **Validation, cross-validation and closure.** A held-out point's noise is correlated with the
-  training noise, so the emulator has already partly absorbed it. These checks therefore
-  compare held-out simulations with predictions of their *noisy* values, given the training
-  values. For closure mocks the noise realization of the mock's design point is taken as fixed
-  across the posterior. With `likelihood.emulator_uncertainty: false`, these checks keep only
-  the noise-driven part of the covariance (`emulator.noise_covariance`). With per-bank values,
-  closure instead uses [held-out banks](#closure-with-noise-correlated-between-design-points-held-out-banks),
-  whose noise is independent of the training noise.
+**How it is used** (the realized-output model, decision 44; version 0.9 replaced the treatment
+before it).
+- **The realized output.** CRN noise is a smooth function of the parameters: neighbouring design
+  points see nearly the same fluctuation, and no number of design points can separate it from the
+  simulator. So the emulator models the *realized output*, the simulator plus this realization of
+  the shared noise, as one smooth function. PCA and the GPs are fitted to the noisy values as they
+  are, and the truncation covariance is the training residuals' (nothing subtracted).
+- **Noise not shared between runs.** Each component's GP learns a white-noise level for the part
+  of the noise that is independent between design points (finite banks always leave some). The
+  level is capped at the component's projected supplied noise, so it cannot absorb lack of fit,
+  and is left out of predictions. The run summary reports it as a share of the supplied noise
+  (`independent_noise_share` in the emulator metadata). A level that reaches its cap raises a
+  warning: the values scatter as if their noise were not shared, so check the factor. On few
+  points these maximum-likelihood levels run low (0.13 for a true 0.16), so they are only
+  reported.
+- **The latent prediction** adds the realized noise at the point, Φ(θ) Φ(θ)ᵀ: the supplied factor
+  averaged over the design points near θ, with Gaussian kernel weights whose length scales are
+  chosen by leave-one-out (the summary reports them and the leave-one-out error). The emulator's
+  uncertainty on absolute levels therefore stays about as large as the shared noise, which no
+  number of design points averages away. Its dependence on the parameters, which CRN makes
+  precise, is learned well. Joint covariances between points include Φ(θ) Φ(θ′)ᵀ, and sensitivity
+  draws (`emulator_draws`) use one draw of the shared noise for all components and points.
+- **Validation, cross-validation and closure.** A held-out run that shares the training random
+  numbers is the emulated realized output plus its own noise not shared between runs. These
+  checks compare it with the emulator mean and the covariance of that noise: π times the run's
+  supplied noise covariance, where π, the share of a run's noise that its neighbours' noise does
+  not predict, is the leave-one-out error of the factor interpolation (`private_noise_share`).
+  On the CRN example (8 of 40 points held out, 20 splits) the held-out full χ²/m was 0.96–1.12
+  with 5% or 30% private noise, against 1.22–1.68 with the GPs' learned share. For closure mocks
+  the noise realization of the mock's design point is taken as fixed across the posterior. With
+  `likelihood.emulator_uncertainty: false`, these checks keep only that noise term
+  (`emulator.noise_covariance`). With per-bank values, closure instead uses
+  [held-out banks](#closure-with-noise-correlated-between-design-points-held-out-banks), whose
+  noise is independent of the training noise.
 - **Keep the emulator uncertainty on.** The shared noise leaves an error in the latent emulator
-  mean about as large as the noise itself, and the emulator uncertainty is what carries it into
-  the likelihood. With it off, closure and cross-validation cannot show what is lost: their
-  held-out targets share the training noise. BPK then measures the ignored error instead, with
-  the fold emulators at the held-out points: its variance relative to the measurement variance
-  per observable, and the χ²/m it would add at the true parameters. It reports these in a
-  warning, the run summary and the closure summary (`ignored_shared_noise_error` in the
-  cross-validation metrics and in `closure/ignored_shared_noise_error.json`). On the toy
-  example: 0.4× the measurement variance (median), up to 1.6×, adding about 0.45 to χ²/m.
-- **Sensitivity draws** (`emulator_draws`) use one draw of the shared noise for all components,
-  so they have the same correlations between components as the predictive covariance.
+  mean about as large as the noise itself (Φ Φᵀ), and the emulator uncertainty is what carries it
+  into the likelihood. With it off, closure and cross-validation cannot show what is lost: their
+  held-out targets share the training noise. BPK then measures the ignored error instead, with the
+  fold emulators at the held-out points: its variance relative to the measurement variance per
+  observable, and the χ²/m it would add at the true parameters. It reports these in a warning, the
+  run summary and the closure summary (`ignored_shared_noise_error` in the cross-validation
+  metrics and in `closure/ignored_shared_noise_error.json`).
 
-**What to expect.** On the CRN toy example (noise correlated 0.80–0.98 between design points on average),
-the emulator's latent predictions are calibrated against the true noise-free simulator (RMS z
-≈ 1.0–1.1 over noise realizations, at most 1.3 for any observable). The same data declared as `independent_standard_errors`
-give RMS z ≈ 2.4–2.9: the posteriors would be overconfident.
+**What to expect.**
+- On the CRN toy example (noise correlated 0.80–0.98 between design points on average), the latent
+  predictions are calibrated against the true noise-free simulator: RMS z 1.04 over 12 noise
+  realizations (at most 1.33 for any observable), full χ²/m 1.09. Noisy held-out values: RMS z at
+  most 1.05 for any observable. The same data declared as `independent_standard_errors` give RMS z
+  ≈ 2.4–2.9: the posteriors would be overconfident.
+- On a smoother toy (decision 43's, 12–120 design points), the treatment before 0.9 was
+  overconfident and grew worse with more design points (full χ²/m 4.7 to 19). It tried to
+  separate the shared noise from the simulator, which the data cannot do. The realized-output
+  model gave 0.9–1.15, with errors as small or smaller (0.036 against 0.045 at 120 points).
 
-**Caveat: PCA truncation.** PCA chooses its components from the noisy outputs. With shared
-noise the training residuals partly cancel against it, so the in-sample truncation
-covariance can be too small (about 2× on the toy example with 3 components). The held-out
-checks share the same noise and cannot detect this. Choose `pca_components` so that the
-truncation error is small compared with the measurement errors.
+**Caveat: PCA truncation.** PCA chooses its components from the realized outputs, and the
+truncation covariance is in-sample. The latent prediction's Φ Φᵀ covers the realized noise in the
+discarded directions too, so its truncation part was calibrated on both toys. A held-out run that
+shares the training random numbers gets only the truncation covariance there. With few design
+points and no noise private to each run, that can be too small: full χ²/m 2.3 with 32 training
+points on the smooth toy (1.0 with 96). Choose `pca_components` so that the truncation error is
+small compared with the measurement errors.
 
 ## Sampler start and checks
 
@@ -753,6 +774,9 @@ emulate the target. The analysis stays at the target model:
 inputs:
   source_design: source_design.csv          # the source runs' parameters, in the format of design.csv
   source_simulations: source_simulations.csv
+  # With noisy runs, the source's noise files, in the format of the target's:
+  # source_simulation_correlation (correlated or design_correlated_standard_errors), or
+  # source_simulation_replicates (design_correlated_standard_errors)
 emulator:
   settings:
     multifidelity:
@@ -776,8 +800,17 @@ Consequences:
 - **Bias.** The source may be biased by an offset, a scale or a discrepancy that varies smoothly
   with θ.
 - **Designs.** They need not be nested: the source design may include the target points or not.
-- **Noise.** With `independent_standard_errors`, each run's standard errors (at both fidelities)
-  are fixed GP observation noise, as for a single fidelity.
+- **Noise.** Both fidelities follow `training_noise`, each with its own files (below).
+  - `independent_standard_errors` and `correlated_standard_errors`: each run's noise is fixed GP
+    observation noise, as for a single fidelity.
+  - `design_correlated_standard_errors` (common random numbers): each fidelity's realized output
+    is emulated, with its own learned level of noise not shared between runs, as for a single
+    fidelity. The target's latent prediction adds its realized noise, from the target runs'
+    factor. Whether the two fidelities share random numbers needs no declaration: shared noise is
+    part of both realized outputs, and the autoregressive model links them. On a toy with 20 banks
+    per fidelity, the latent target prediction was calibrated either way (full χ²/m 0.99–1.16, RMS
+    z 0.93–1.11) and more accurate than the target runs alone (relative error 0.033 against
+    0.038).
 
 **PCA basis.** Both fidelities share one basis:
 - each fidelity is centred on its own mean;
@@ -820,11 +853,9 @@ which need the `emukit` extra, on the same PCA basis:
 - **Size.** Over random designs, the relative RMSE falls from 0.26 to 0.054 with 8 target runs,
   and from 0.10 to 0.044 with 12. With 24 target runs the two are about equal.
 
-**Current limits** (decision 43, phase 1):
+**Current limits** (decision 43, phases 1 and 2):
 - **Fidelities.** Two.
-- **Training noise.** `deterministic` or `independent_standard_errors` for `builtin`, and
-  `deterministic` for `emukit`. Noise correlated between observables or design points, and random
-  numbers shared between the fidelities, come later.
+- **Training noise.** Every mode for `builtin`; `deterministic` for `emukit`.
 - **Unavailable.** `bpk closure` and `likelihood.emulator_inflation: cross_validated`. The
   cross-validation still reports the inflation factor.
 - **Few target runs.** Hyperparameters are plug-in estimates, as for one fidelity, so with very
@@ -1014,7 +1045,8 @@ measurement variance, with G = B / g groups and r the analysis's simulation vari
 measurement variance (median). Few banks per mock make the mocks noisier than real data, and
 the check less sensitive; many make few groups, whose mocks share their noise. By default BPK
 takes G = round(1 / r) groups, at least 5, so the mock noise is about the measurement
-variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45):
+variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45; measured with the
+treatment before 0.9, decision 38):
 
 | Banks per mock (groups) | Mock noise / measurement | Joint 95% coverage, exact noise factor | Same, noise estimated from the banks |
 | --- | --- | --- | --- |
@@ -1026,17 +1058,17 @@ variance. On the CRN toy example (120 banks, 40 design points, r ≈ 0.45):
 The study warns:
 - when the mocks' noise exceeds 3× the measurement variance;
 - when there are fewer than 5 groups;
-- when the noise is estimated from the banks and each mock's emulator has fewer than 3 banks
-  per design point. Its emulator is then more overconfident than the analysis's, which uses
-  all banks, so the study is pessimistic (the last row above).
+- when the noise is estimated from the banks and each mock's emulator has fewer than 20 banks.
+  Its emulator is then more overconfident than the analysis's, which uses all banks, so the
+  study is pessimistic.
 
 **Limits.** The mocks' own simulation noise dilutes errors of about the same size as the
 analysis's simulation noise, such as the error the shared noise leaves in the latent mean.
 With `likelihood.emulator_uncertainty: false` the likelihood ignores that error. The mocks
 contain it but are much less sensitive to it than the real analysis is affected, so BPK
-measures it instead and reports it as with design-point mocks. On the toy, design-point and
-held-out-bank mocks both came out moderately overconfident without emulator uncertainty
-(joint 68% coverage 0.45 and 0.47), and neither was flagged with 40 mocks. The check is most
+measures it instead and reports it as with design-point mocks. On the toy (treatment before
+0.9), design-point and held-out-bank mocks both came out moderately overconfident without
+emulator uncertainty (joint 68% coverage 0.45 and 0.47), and neither was flagged with 40 mocks. The check is most
 sensitive when the simulation noise is small compared with the measurement errors.
 
 ### Closure at validation points
@@ -1066,7 +1098,9 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   - the same treating the points as independent, which overstates the evidence;
   - per point, χ² over its expectation and the distance to the nearest design point.
 
-  An applied factor outside the interval is a calibration flag.
+  An applied factor outside the interval is a calibration flag. The search spans 0.01–100; an
+  end there is open (below 0.01, the interval reaches 0, so an emulator accurate enough to need no
+  inflation is not flagged when its uncertainty is left out).
 - Each validation point also becomes a mock, as with design points: its parameters are the
   truth, scale parameters get prior draws, the data are its simulated values plus a
   measurement draw, and the likelihood adds the point's own noise covariance. Coverage, ranks
@@ -1127,30 +1161,31 @@ With D = diag(s):
   - Its projection (W N_i Wᵀ)_jj is the per-point observation noise of GP j.
   - Its expected contribution to the residuals, P N̄ P with P = I − WᵀW, is subtracted from
     S_trunc. The result is clipped to be positive semidefinite.
-- **Training noise correlated between design points.** The noise is εᵢ = Fᵢ ξ with
-  ξ ~ N(0, I_r) shared by every design point; in standardized units Fᵢ becomes Aᵢ. Centring
-  on the training mean leaves (Aᵢ − Ā) ξ in the training values.
-  - GP j has the observation-noise covariance Gⱼ Gⱼᵀ between design points, with rows
-    (Gⱼ)ᵢ = Wⱼ (Aᵢ − Ā).
-  - The latent output at θ has the offset −Ā ξ from the training centre. Its retained part
-    enters GP j as a target noise with xi coefficients cⱼ = −Wⱼ Ā, correlated with the
-    training noise.
-  - Score j is predicted by its own GP. Its error is a signal part, independent between
-    components, plus bⱼ · ξ with bⱼ = cⱼ − Gⱼᵀ Kⱼ⁻¹ k̃ⱼ (k̃ⱼ the GP's covariance between the
-    target and the training points). The signal part has variance vⱼ − |bⱼ|², with vⱼ the GP's
-    predictive variance. Then C_emulator = Wᵀ diag(vⱼ − |bⱼ|²) W + Q Qᵀ + S_trunc, with
-    Q = Wᵀ B − P Ā. It includes every noise correlation between components and with the
-    discarded directions, and is positive semidefinite.
-  - A simulated value with noise factor A* is predicted in the same way with A* − Ā in place of
-    −Ā; the held-out checks and closure mocks use this.
-  - The subtracted noise contribution is P [Σᵢ (Aᵢ − Ā)(Aᵢ − Ā)ᵀ / (n_train − 1)] P, which
-    equals P N̄ P for noise independent between design points.
+- **Training noise correlated between design points** (decision 44). The noise is εᵢ = Fᵢ ξ
+  with ξ ~ N(0, I_r) shared by every design point; in standardized units Fᵢ becomes Aᵢ. Shared
+  noise is a smooth function of θ that the data cannot tell apart from the simulator, so the
+  emulator models the realized output g(θ) = h(θ) + A(θ) ξ (h the noise-free simulator):
+  - PCA and the GPs are fitted to the noisy values as they are, and S_trunc is their residual
+    covariance; nothing is subtracted.
+  - GP j adds a learned white-noise level νⱼ for the noise independent between design points,
+    capped at the mean of (W Aᵢ Aᵢᵀ Wᵀ)_jj, and left out of uⱼ and vⱼ. It is reported as a share of
+    the projected noise, Σⱼ νⱼ / Σⱼ mean_i (W Aᵢ Aᵢᵀ Wᵀ)_jj.
+  - The latent output differs from g by A(θ) ξ, estimated with Φ(θ) = Σᵢ wᵢ(θ) Aᵢ, normalized
+    Gaussian kernel weights over the design points with length scales chosen by leave-one-out.
+    Then C_emulator = Wᵀ diag(v) W + Φ Φᵀ + S_trunc, and between points the cross term is
+    Φ(θ) Φ(θ′)ᵀ. The kernel's leave-one-out error, π = Σᵢ ‖Aᵢ − Φ₋ᵢ(θᵢ)‖² / Σᵢ ‖Aᵢ‖² (Φ₋ᵢ without
+    point i), is the share of a run's noise that its neighbours' noise does not predict.
+  - A simulated value with noise factor A* that shares the training random numbers is g plus
+    its noise not shared between runs: the same mean, and π A* A*ᵀ in place of Φ Φᵀ. The
+    held-out checks and closure mocks use this.
 - **Multifidelity.** With source runs, each score j is the target fidelity's prediction of one
   joint GP over the source and target runs, with kernel ρⱼ^(l+l′) k_S,j + l l′ k_δ,j between runs of
   fidelities l, l′ ∈ {0 (source), 1 (target)}. The formulas above hold with that u_j and v_j:
   - W is the common basis (see [Multifidelity emulation](#multifidelity-emulation));
   - m is the target runs' mean, and s their common scale;
-  - S_trunc comes from the target runs' residuals.
+  - S_trunc comes from the target runs' residuals;
+  - with noise correlated between runs, each fidelity has its own white-noise level, and Φ and π
+    are the target runs'.
 - **What the covariance describes.** C_emulator is the uncertainty about the simulator
   output at θ. It excludes measurement noise.
 
@@ -1241,8 +1276,9 @@ the other parameters.
 
 With `design_correlated_standard_errors`, `emulator.predict(points)` predicts the latent output
 as always, and `emulator.predict(points, noise_factor=F)` (F of shape (n_point, m, r), in output
-units) predicts simulated values whose noise has factor F, such as held-out design points
-(`data.simulation_noise_factor[rows]`), given the noisy training values.
+units) predicts simulated values that share the training random numbers and whose noise has
+factor F, such as held-out design points (`data.simulation_noise_factor[rows]`). Emulators of
+this mode saved before 0.9 must be fitted again.
 
 `bpk.make_emulator(settings, seed)` builds the emulator the settings describe: `PCAGPEmulator`,
 or with `settings.multifidelity` a `MultiFidelityEmulator` (Emukit: `EmukitMultiFidelityEmulator`).
@@ -1288,14 +1324,14 @@ The suite checks:
 - **Priors.** Priors are independent: uniform, normal or lognormal. Correlated priors are
   not supported.
 - **Training noise.** It is treated as known, and replicated design points are not supported.
-  With noise correlated between design points, the correlation is supplied, or estimated from
-  replicates and then treated as exact; that needs about 3 replicates per design point.
+  With noise correlated between design points, the factor is supplied, or estimated from at
+  least 20 replicates; the noise not shared between runs is learned as one level per component.
 - **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
   is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
   understated emulator error by one common, cross-validated factor; it does not model which
   terms are understated.
-- **Multifidelity.** There are two fidelities. Training noise is deterministic or independent.
-  There is no closure study and no cross-validated inflation yet (see
+- **Multifidelity.** There are two fidelities. There is no closure study and no cross-validated
+  inflation yet (see
   [Multifidelity emulation](#multifidelity-emulation)).
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
   Separated posterior modes are flagged but not sampled correctly.

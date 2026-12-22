@@ -19,6 +19,7 @@ from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
 from bayesian_pocketknife.multifidelity import (
     AutoregressiveKernel,
+    FidelityWhiteKernel,
     MultiFidelityEmulator,
     level_kernel,
     load_emulator,
@@ -231,6 +232,127 @@ def test_noisy_runs_at_both_fidelities(mf):
         make_emulator(settings, seed=4).fit(_runs(target, noisy_t, "t", _runs(source, noisy_s, "s"), se=se_t))
 
 
+def test_fidelity_white_kernel_blocks_and_gradient():
+    X = _level(np.random.default_rng(1).random((5, 2)), 0)
+    X = np.vstack([X, _level(np.random.default_rng(2).random((4, 2)), 1)])
+    kernel = FidelityWhiteKernel(0.2, 0.05, (1e-3, 1.0), (1e-3, 1.0))
+    K, gradient = kernel(X, eval_gradient=True)
+    np.testing.assert_allclose(K, np.diag([0.2] * 5 + [0.05] * 4))
+    np.testing.assert_allclose(kernel.diag(X), np.diag(K))
+    assert np.all(kernel(X, X[:3]) == 0)
+    h = 1e-6
+    for i in range(2):
+        theta = kernel.theta.copy()
+        theta[i] += h
+        np.testing.assert_allclose((_fixed(kernel, theta)(X) - K) / h, gradient[:, :, i], atol=1e-5)
+    fixed = FidelityWhiteKernel(0.0, 0.05, "fixed", (1e-3, 1.0))
+    assert fixed(X, eval_gradient=True)[1].shape == (9, 9, 1)
+
+
+def _bank_runs(mf, n_banks, shared, rep):
+    """Both fidelities as the mean of ``n_banks`` banks with common random numbers (the example's
+    generator), with their estimated standard errors and factors."""
+    target, source = mf.designs()
+    rng = np.random.default_rng(500 + rep)
+    xi_target = rng.standard_normal((n_banks, mf.RANK))
+    xi_source = xi_target if shared else rng.standard_normal((n_banks, mf.RANK))
+    runs = []
+    for design, fidelity, xi, prefix in ((source, "source", xi_source, "s"), (target, "target", xi_target, "t")):
+        banks = mf.simulate_banks(design, fidelity, n_banks, xi, 900 + rep + (fidelity == "source") * 1000)
+        mean = banks.mean(axis=2)
+        F = (banks - mean[:, :, None]) / np.sqrt(n_banks * (n_banks - 1))
+        runs.append(TrainingData(design_ids=tuple(f"{prefix}{i:03d}" for i in range(len(design))),
+                                 parameter_names=("theta_1", "theta_2"), observable_ids=tuple(mf.OBSERVABLE_IDS),
+                                 design=design, outputs=mean, output_se=np.linalg.norm(F, axis=2),
+                                 output_noise_factor=F, source=runs[0] if runs else None))
+    return runs[1]
+
+
+CRN_MF = dict(pca_components=3, optimizer_restarts=1, training_noise="design_correlated_standard_errors",
+              multifidelity={"model": "linear"})
+
+
+def test_common_random_numbers_at_both_fidelities(mf):
+    """Each fidelity's realized output is emulated with its own learned independent noise; the latent target
+    prediction adds the target runs' realized noise, a target simulation sharing the training random numbers
+    its independent share (decision 44)."""
+    training = _bank_runs(mf, 20, shared=True, rep=0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(PCAGPSettings(**CRN_MF), seed=1).fit(training)
+    state = emulator._state
+    assert state["noise_rank"] == 20 and state["noise_factor_train"].shape == (12, 9, 20)
+    np.testing.assert_allclose(state["noise_train_inputs"], (training.design - state["input_lower"])
+                               / (state["input_upper"] - state["input_lower"]))
+    for gp, info in zip(state["gps"], state["gp_info"]):
+        assert isinstance(gp.kernel_, AutoregressiveKernel)  # the white noise is left out of predictions
+        assert set(info["independent_noise_normalized"]) == {"source", "target"}
+    noise = emulator.metadata()["training_noise"]
+    assert 0 <= noise["independent_noise_share"] <= 1 and 0 <= noise["source_independent_noise_share"] <= 1
+    assert "realized output" in noise["model"] and "nothing subtracted" in emulator.metadata()["truncation"]["definition"]
+    points = mf.latin_hypercube(3, 4)
+    latent = emulator.predict(points)
+    W, scale = state["components"], state["output_scale"]
+    u, v = emulator.predict_components(points)
+    gp_part = (np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"]) * np.outer(scale, scale)
+    np.testing.assert_allclose(latent.cov - gp_part, emulator.noise_covariance(points), rtol=1e-6,
+                               atol=1e-12 * np.abs(latent.cov).max())
+    factor = training.output_noise_factor[:3]
+    noisy = emulator.predict(points, noise_factor=factor)
+    np.testing.assert_allclose(noisy.mean, latent.mean)
+    F = factor / scale[None, :, None]
+    np.testing.assert_allclose(noisy.cov - gp_part, state["private_noise_share"] * np.einsum("plr,pqr->plq", F, F)
+                               * np.outer(scale, scale), rtol=1e-6, atol=1e-12 * np.abs(latent.cov).max())
+    with pytest.raises(PocketknifeError, match="noise factor must have shape"):
+        emulator.predict(points, noise_factor=training.source.output_noise_factor[:3, :, :5])
+    joint = emulator.joint_covariance(points)
+    np.testing.assert_allclose(joint[1, :, 1, :], latent.cov[1], rtol=1e-8)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("shared", [True, False])
+def test_common_random_numbers_multifidelity_is_calibrated(mf, shared):
+    """Monte Carlo over bank realizations (20 banks per fidelity): the latent target emulator is calibrated
+    against the noise-free target model and beats the target runs alone, whether or not the fidelities share
+    their random numbers, which needs no declaration."""
+    test = mf.latin_hypercube(40, 9)
+    truth = mf.target_model(test)
+    result = {"multifidelity": [], "target alone": []}
+    for rep in range(6):
+        training = _bank_runs(mf, 20, shared, rep)
+        for label, data, settings in (
+                ("multifidelity", training, PCAGPSettings(**CRN_MF)),
+                ("target alone", training.without_source(),
+                 PCAGPSettings(**{**CRN_MF, "multifidelity": None}))):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                prediction = make_emulator(settings, seed=rep).fit(data).predict(test)
+            error = truth - prediction.mean
+            chi2 = np.mean([e @ np.linalg.solve(c, e) for e, c in zip(error, prediction.cov)]) / error.shape[1]
+            result[label].append((chi2, np.mean((error / prediction.sd) ** 2), np.mean(np.abs(error) / np.abs(truth))))
+    multi, alone = np.mean(result["multifidelity"], axis=0), np.mean(result["target alone"], axis=0)
+    # Measured (10 realizations): full chi2/m 0.99-1.08, rms z 0.93-0.94, relative error 0.033 (target alone 0.038).
+    assert multi[0] < 1.4
+    assert 0.7 < np.sqrt(multi[1]) < 1.25
+    assert multi[2] < alone[2]
+
+
+def test_a_multifidelity_example_from_banks(mf, tmp_path):
+    out = tmp_path / "banks"
+    mf.write_example(out, replicates=20, shared=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        config = load_config(out / "config.yaml")
+        dataset = load_dataset(config)
+    assert config.emulator.settings.training_noise == "design_correlated_standard_errors"
+    assert dataset.source_simulation_noise_factor.shape == (60, 9, 20)
+    assert dataset.source_simulation_corr_info["n_replicates"] == 20
+    training = dataset.training_data()
+    assert training.source.output_noise_factor is not None
+    with pytest.raises(SystemExit, match="--shared applies to --replicates"):
+        mf.write_example(tmp_path / "x", shared=True)
+
+
 def test_held_out_points_lose_their_source_counterparts(mf):
     nested = _example_training(mf, nested=True)
     held_out = nested.design_ids[:3]
@@ -292,7 +414,17 @@ def _config(tmp_path, change):
     (lambda c: c["inputs"].pop("source_design"), "inputs.source_design is not given"),
     (lambda c: c["emulator"]["settings"].pop("multifidelity"), "multifidelity is not set"),
     (lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear"), "set implementation: emukit"),
-    (lambda c: c["emulator"]["settings"].update(training_noise="correlated_standard_errors"), "phase 2"),
+    (lambda c: c["inputs"].update(source_simulation_replicates="r.h5")
+     or c["emulator"]["settings"].update(training_noise="design_correlated_standard_errors")
+     or c["inputs"].update(simulation_replicates="t.h5")
+     or c["inputs"].update(source_simulation_correlation="f.h5"), "not both"),
+    (lambda c: c["inputs"].update(source_simulation_replicates="r.h5"), "replicates are supported for"),
+    (lambda c: c["emulator"]["settings"].update(training_noise="design_correlated_standard_errors")
+     or c["inputs"].update(simulation_replicates="t.h5"), "inputs.source_simulation_correlation is not given"),
+    (lambda c: c["inputs"].update(source_simulation_correlation="f.h5"), "is used with 'correlated_standard_errors'"),
+    (lambda c: [c["emulator"]["settings"].pop("multifidelity"), c["inputs"].pop("source_design"),
+                c["inputs"].pop("source_simulations"), c["inputs"].update(source_simulation_replicates="r.h5")],
+     "go with multifidelity emulation only"),
     (lambda c: c["emulator"]["settings"].update(training_noise="independent_standard_errors")
      or c["emulator"]["settings"]["multifidelity"].update(implementation="emukit"), "one noise level per fidelity"),
     (lambda c: c["likelihood"].update(emulator_inflation="cross_validated"), "phase 3"),

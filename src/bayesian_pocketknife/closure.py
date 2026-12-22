@@ -47,7 +47,7 @@ from joblib import Parallel, delayed
 from scipy import stats
 
 from .config import Config, EmceeSettings, load_config
-from .data import MIN_REPLICATES_PER_DESIGN_POINT, Dataset, TrainingData, load_dataset
+from .data import MIN_REPLICATES, Dataset, TrainingData, load_dataset
 from .emulator import (
     PCAGPEmulator,
     check_pca_components,
@@ -87,7 +87,8 @@ DESIGN_EVENNESS_P_MIN = 1e-3
 DEFAULT_MOCKS = 100
 #: Measurement draws per mock over which the linear check averages the joint coverage (decision 40).
 LINEAR_DRAWS = 2000
-#: Finite-difference step of the linear check's Jacobian, as a fraction of each prior's central 95 % width.
+#: Finite-difference step of the linear check's Jacobian, as a fraction of each prior's central 95 % width
+#: (for a scale parameter, at most that fraction of the truth).
 LINEAR_STEP = 1e-4
 
 
@@ -464,14 +465,11 @@ def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, auto
             f"only {len(holdout.groups)} groups of held-out banks: mocks in one group share its noise, so the "
             "coverages scatter more than the binomial bands; hold out fewer banks per mock"
         )
-    per_point = remaining / dataset.n_design
-    if dataset.noise_from_banks and per_point < MIN_REPLICATES_PER_DESIGN_POINT:
+    if dataset.noise_from_banks and remaining < MIN_REPLICATES:
         caveats.append(
-            f"each mock's emulator estimates the noise from {remaining} banks ({per_point:.2g} per design point, "
-            f"below {MIN_REPLICATES_PER_DESIGN_POINT}), fewer than the analysis's {holdout.n_banks}: it is more "
-            "overconfident than the analysis's emulator, so the study is pessimistic"
-            + (" (the analysis itself also has too few)" if holdout.n_banks / dataset.n_design
-               < MIN_REPLICATES_PER_DESIGN_POINT else "")
+            f"each mock's emulator estimates the noise from {remaining} banks (below {MIN_REPLICATES}), fewer than "
+            f"the analysis's {holdout.n_banks}: it is more overconfident than the analysis's emulator, so the study "
+            "is pessimistic" + (" (the analysis itself also has too few)" if holdout.n_banks < MIN_REPLICATES else "")
         )
     return {
         "n_banks": holdout.n_banks,
@@ -563,13 +561,18 @@ def _run_mock(dataset, emulators, inflations, settings, emulator_uncertainty, ho
 def _linearized(problem: Problem, dataset: Dataset, truth: np.ndarray):
     """The mock's estimate linearized at the truth: the prediction mu there, the scale factors, the
     likelihood covariance Sigma, the Fisher matrix F = J^T Sigma^-1 J (J by central differences), its
-    pseudo-inverse P and A = P J^T Sigma^-1 (the estimate moves by A times a data error)."""
+    pseudo-inverse P and A = P J^T Sigma^-1 (the estimate moves by A times a data error).
+
+    The step is LINEAR_STEP times the prior's central 95 % width; for a scale parameter at most
+    LINEAR_STEP times the truth, so that it stays positive."""
     D = len(truth)
     prediction = problem.predict(truth[None])
     mu, S = prediction.mean[0], prediction.cov[0]
     factors = problem.scale_factors(truth[None])[0]
     widths = np.array([p.prior.ppf(0.975) - p.prior.ppf(0.025) for p in dataset.parameters], dtype=float)
     h = LINEAR_STEP * widths
+    scale = problem.scale_index
+    h[scale] = LINEAR_STEP * np.minimum(widths[scale], truth[scale])
     shifted = problem.predict(np.concatenate([truth + np.diag(h), truth - np.diag(h)])).mean
     J = ((shifted[:D] - shifted[D:]) / (2 * h)[:, None]).T
     sigma = np.asarray(problem.measurement_cov) + S

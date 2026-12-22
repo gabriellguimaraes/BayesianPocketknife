@@ -520,6 +520,9 @@ def _archive_inputs(record: RunRecord) -> None:
     _write_json(run_dir / "data" / "measurement_covariance_info.json", record.dataset.covariance_info)
     if record.dataset.simulation_corr_info is not None:
         _write_json(run_dir / "data" / "simulation_correlation_info.json", record.dataset.simulation_corr_info)
+    if record.dataset.source_simulation_corr_info is not None:
+        _write_json(run_dir / "data" / "source_simulation_correlation_info.json",
+                    record.dataset.source_simulation_corr_info)
     record.dataset.observables.to_csv(run_dir / "data" / "observables.csv", index=False)
 
 

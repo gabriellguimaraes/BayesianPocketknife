@@ -16,7 +16,14 @@ all source and target runs, whose kernel (:class:`AutoregressiveKernel`) on (x, 
 
     k_SS = k_S,   k_ST = rho k_S,   k_TT = rho^2 k_S + k_delta,
 
-so the designs need not be nested, and per-point training noise enters as fixed observation noise.  Each
+so the designs need not be nested, and per-point training noise enters as fixed observation noise.
+With noise correlated between runs (common random numbers, ``design_correlated_standard_errors``), each
+fidelity's realized output (its simulator plus that realization of its shared noise) is emulated
+instead, as in the single-fidelity emulator (decision 44): a noise term independent between runs is
+learned per fidelity (:class:`FidelityWhiteKernel`, capped at each fidelity's projected supplied noise,
+left out of predictions), and the target's latent prediction adds its realized noise from the target
+runs' factor.  Whether the fidelities share random numbers needs no declaration: shared noise is part of
+both realized outputs, which the autoregressive model then links.  Each
 of k_S and k_delta is a constant plus an ARD Matern-5/2 kernel; the constant is the prior variance of that
 level's mean (fixed, in normalized units), so predictions carry the uncertainty of the target's mean,
 which few target runs estimate poorly.  The emulator predicts the target fidelity, with the interface of
@@ -38,20 +45,26 @@ from typing import Any
 import numpy as np
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern
+from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern, Sum
 
 from .config import PCAGPSettings
 from .data import TrainingData, matching_points
 from .emulator import (
     CONSTANT_BOUNDS,
     FORMAT_VERSION,
+    INDEPENDENT_NOISE_RELATIVE_BOUNDS,
     INITIAL_LENGTH_SCALE,
     LENGTH_SCALE_BOUNDS,
     MIN_EIGENVALUE_RATIO,
+    MIN_INDEPENDENT_NOISE_CAP,
     NOISE_DOMINATED_FRACTION,
     OPTIMUM_CONFIRMATION_TOLERANCE,
     PCAGPEmulator,
     RecordingLBFGSB,
+    _mean_noise_covariance,
+    _projected_noise_variance,
+    _realized_noise_info,
+    _realized_noise_state,
     _remove_truncation_noise,
     check_pca_components,
     uncertainty_semantics,
@@ -188,6 +201,101 @@ def level_kernel(n_inputs: int) -> Kernel:
         length_scale=np.full(n_inputs, INITIAL_LENGTH_SCALE), length_scale_bounds=LENGTH_SCALE_BOUNDS, nu=2.5)
 
 
+class FidelityWhiteKernel(Kernel):
+    """White noise with its own level at each fidelity (the last input column: 0 source, 1 target).
+
+    The noise of the realized outputs that is independent between runs (design_correlated_standard_errors,
+    decision 44).  A level whose bounds are "fixed" is not fitted.
+    """
+
+    def __init__(self, source_noise_level=1.0, target_noise_level=1.0, source_noise_level_bounds=(1e-5, 1e5),
+                 target_noise_level_bounds=(1e-5, 1e5)):
+        self.source_noise_level = source_noise_level
+        self.target_noise_level = target_noise_level
+        self.source_noise_level_bounds = source_noise_level_bounds
+        self.target_noise_level_bounds = target_noise_level_bounds
+
+    @property
+    def hyperparameter_source_noise_level(self):
+        return Hyperparameter("source_noise_level", "numeric", self.source_noise_level_bounds)
+
+    @property
+    def hyperparameter_target_noise_level(self):
+        return Hyperparameter("target_noise_level", "numeric", self.target_noise_level_bounds)
+
+    def _levels(self, X: np.ndarray) -> np.ndarray:
+        return np.where(AutoregressiveKernel._levels(np.asarray(X, dtype=float)) == 1.0,
+                        self.target_noise_level, self.source_noise_level)
+
+    def __call__(self, X, Y=None, eval_gradient=False):
+        X = np.asarray(X, dtype=float)
+        if Y is not None:
+            if eval_gradient:
+                raise ValueError("Gradient can only be evaluated when Y is None.")
+            return np.zeros((len(X), len(Y)))
+        target = AutoregressiveKernel._levels(X) == 1.0
+        K = np.diag(self._levels(X))
+        if not eval_gradient:
+            return K
+        gradients = []
+        for name, rows in (("source_noise_level", ~target), ("target_noise_level", target)):
+            if not getattr(self, f"hyperparameter_{name}").fixed:
+                gradients.append(np.diag(getattr(self, name) * rows.astype(float))[:, :, None])  # d/dlog level
+        n = len(X)
+        return K, (np.concatenate(gradients, axis=2) if gradients else np.empty((n, n, 0)))
+
+    def diag(self, X):
+        return self._levels(X)
+
+    def is_stationary(self):
+        return False
+
+    @property
+    def requires_vector_input(self):
+        return True
+
+    def __repr__(self):
+        return (f"white noise (source {self.source_noise_level:.3g}, target {self.target_noise_level:.3g})")
+
+
+def with_fidelity_noise(kernel, caps: tuple[float, float]):
+    """``kernel`` plus a :class:`FidelityWhiteKernel` whose levels are capped at ``caps`` (source, target;
+    normalized units); a negligible cap fixes that level at 0."""
+    low, high = INDEPENDENT_NOISE_RELATIVE_BOUNDS
+    levels, bounds = [], []
+    for cap in caps:
+        if cap < MIN_INDEPENDENT_NOISE_CAP:
+            levels.append(0.0)
+            bounds.append("fixed")
+        else:
+            levels.append(0.1 * cap)
+            bounds.append((low * cap, high * cap))
+    return kernel + FidelityWhiteKernel(levels[0], levels[1], bounds[0], bounds[1])
+
+
+def strip_fidelity_noise(gp) -> tuple[float, float]:
+    """Remove a fitted GP's :class:`FidelityWhiteKernel` from the kernel it predicts with; returns its levels
+    (source, target; normalized units), (0, 0) without one."""
+    kernel = gp.kernel_
+    if isinstance(kernel, Sum) and isinstance(kernel.k2, FidelityWhiteKernel):
+        gp.kernel_ = kernel.k1
+        return float(kernel.k2.source_noise_level), float(kernel.k2.target_noise_level)
+    return 0.0, 0.0
+
+
+def _describe_fidelity_noise(info: dict[str, Any], component: int, levels, caps) -> None:
+    info["independent_noise_normalized"] = {"source": levels[0], "target": levels[1]}
+    info["independent_noise_cap_normalized"] = {"source": caps[0], "target": caps[1]}
+    for name, level, cap in zip(("source", "target"), levels, caps):
+        if cap >= MIN_INDEPENDENT_NOISE_CAP and level >= INDEPENDENT_NOISE_RELATIVE_BOUNDS[1] * cap * (1 - 1e-3):
+            info["bound_hits"].append(f"{name} independent noise at its cap (the supplied run noise)")
+            info["warnings"].append(
+                f"PCA component {component + 1}: the {name} runs' learned noise independent between runs reached "
+                "their supplied noise (its cap): their values scatter about a smooth function at least as much as "
+                "all of their noise would. Check that the noise is shared between runs as the factor says "
+                "(common random numbers), or the emulator lacks fit")
+
+
 def _level_parts(kernel) -> tuple[float, np.ndarray]:
     """Amplitude and length scales of a :func:`level_kernel`."""
     product = kernel.k2
@@ -228,17 +336,29 @@ class MultiFidelityEmulator(PCAGPEmulator):
         if source is None:
             raise PocketknifeError("multifidelity emulation needs source runs (inputs.source_design and "
                                    "inputs.source_simulations)")
-        if training.output_corr is not None or training.output_noise_factor is not None:
-            raise PocketknifeError("multifidelity emulation supports independent training noise only (decision 43, "
-                                   "phase 2 adds correlated noise)")
-        noisy = settings.training_noise != "deterministic"
+        mode = settings.training_noise
+        noisy = mode != "deterministic"
+        correlated = mode == "correlated_standard_errors"
+        shared = mode == "design_correlated_standard_errors"
         for name, data in (("target", training), ("source", source)):
             if noisy and data.output_se is None:
-                raise PocketknifeError(f"emulator.settings.training_noise = {settings.training_noise!r} requires "
-                                       f"the {name} runs' standard errors (a 'standard_error' column)")
+                raise PocketknifeError(f"emulator.settings.training_noise = {mode!r} requires the {name} runs' "
+                                       "standard errors")
             if not noisy and data.output_se is not None:
                 raise PocketknifeError(f"the {name} runs carry standard errors but emulator.settings.training_noise "
                                        "is 'deterministic'; they must not be ignored")
+            if correlated != (data.output_corr is not None):
+                raise PocketknifeError(
+                    f"emulator.settings.training_noise = {mode!r} requires the {name} runs' noise correlation"
+                    if correlated else
+                    f"the {name} runs carry a noise correlation matrix but emulator.settings.training_noise is "
+                    f"{mode!r}; it must not be ignored")
+            if shared != (data.output_noise_factor is not None):
+                raise PocketknifeError(
+                    f"emulator.settings.training_noise = {mode!r} requires the {name} runs' noise factor"
+                    if shared else
+                    f"the {name} runs carry noise correlated between runs but emulator.settings.training_noise is "
+                    f"{mode!r}; it must not be ignored")
         XT, YT = np.asarray(training.design, dtype=float), np.asarray(training.outputs, dtype=float)
         XS, YS = np.asarray(source.design, dtype=float), np.asarray(source.outputs, dtype=float)
         nT, nS, m = len(XT), len(XS), YT.shape[1]
@@ -285,21 +405,48 @@ class MultiFidelityEmulator(PCAGPEmulator):
         truncation_cov = 0.5 * (truncation_cov + truncation_cov.T)
         target_total = float(np.trace(ZT.T @ ZT))
         noise_T, noise_S = np.zeros((nT, k)), np.zeros((nS, k))
-        noise_info = None
+        noise_info, factor = None, None
         if noisy:
             AT, AS = np.asarray(training.output_se) / y_scale, np.asarray(source.output_se) / y_scale
-            noise_T, noise_S = (AT**2) @ (W**2).T, (AS**2) @ (W**2).T
-            truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, np.diag((AT**2).mean(axis=0)), W)
+            if shared:
+                # Realized-output model (decision 44): each fidelity's shared noise is part of its emulated
+                # function; the projected run noise only caps each fidelity's learned independent noise.
+                FT = np.asarray(training.output_noise_factor, dtype=float) / y_scale[None, :, None]
+                FS = np.asarray(source.output_noise_factor, dtype=float) / y_scale[None, :, None]
+                noise_T = (np.einsum("jl,ilr->ijr", W, FT) ** 2).sum(axis=2)
+                noise_S = (np.einsum("jl,ilr->ijr", W, FS) ** 2).sum(axis=2)
+                factor = {"target": FT, "source_rank": FS.shape[2]}
+                noise_info = {"truncation_trace": float(np.trace(truncation_cov)),
+                              "truncation_note": "the target runs' residual covariance of the realized outputs, "
+                              "nothing subtracted (the shared noise is part of the emulated function)"}
+            else:
+                RT = None if training.output_corr is None else np.asarray(training.output_corr, dtype=float)
+                RS = None if source.output_corr is None else np.asarray(source.output_corr, dtype=float)
+                noise_T, noise_S = _projected_noise_variance(AT, W, RT), _projected_noise_variance(AS, W, RS)
+                mean_noise = _mean_noise_covariance(AT, RT)
+                truncation_cov, noise_info = _remove_truncation_noise(truncation_cov, mean_noise, W)
             noise_info["mean_standardized_noise_variance_by_observable"] = (AT**2).mean(axis=0).tolist()
             noise_info["mean_noise_variance_over_output_variance"] = float((AT**2).mean())
             noise_info["source_mean_noise_variance_over_output_variance"] = float((AS**2).mean())
+            if correlated:
+                noise_info["noise_correlation"] = {
+                    fidelity: {"shared_by_all_runs": R.ndim == 2,
+                               "max_abs_offdiagonal": float(np.abs(R[..., ~np.eye(m, dtype=bool)]).max())
+                               if m > 1 else 0.0}
+                    for fidelity, R in (("target", RT), ("source", RS))}
+            if shared:
+                noise_info["noise_correlation"] = {
+                    "between_design_points": True,
+                    "rank": int(FT.shape[2]),
+                    "source_rank": int(FS.shape[2]),
+                }
         unit = lambda x: (x - lower) / (upper - lower)  # noqa: E731
         inputs = np.vstack([np.hstack([unit(XS), np.zeros((nS, 1))]), np.hstack([unit(XT), np.ones((nT, 1))])])
         return {
             "W": W, "eigenvalues": eigenvalues, "total": total, "target_total": target_total, "tT": tT, "tS": tS,
             "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
             "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
-            "y_scale": y_scale, "nT": nT, "nS": nS, "noisy": noisy,
+            "y_scale": y_scale, "nT": nT, "nS": nS, "noisy": noisy, "factor": factor, "unit_XT": unit(XT),
         }
 
     def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> MultiFidelityEmulator:
@@ -307,13 +454,27 @@ class MultiFidelityEmulator(PCAGPEmulator):
         settings = self.settings
         k, p = settings.pca_components, training.design.shape[1]
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
-        models, infos, score_sds = [], [], []
+        models, infos, score_sds, independent = [], [], [], []
+        factor = prep["factor"]
+        nS = prep["nS"]
         for j in range(k):
             y = np.concatenate([prep["tS"][:, j], prep["tT"][:, j]])
             score_var = float(np.var(y))
             score_sds.append(float(np.sqrt(score_var)))
-            alpha = settings.jitter + (prep["noise"][:, j] / score_var if prep["noisy"] else 0.0)
-            model, info = self._fit_component(j, prep["inputs"], y, alpha, int(seeds[j]), p, training.parameter_names)
+            caps = None
+            if factor is not None:
+                # Each fidelity's noise independent between runs: a learned white-noise level per fidelity,
+                # capped at its mean projected run noise (normalized units), left out of predictions.
+                caps = (float(prep["noise"][:nS, j].mean() / score_var), float(prep["noise"][nS:, j].mean() / score_var))
+                alpha = settings.jitter
+            else:
+                alpha = settings.jitter + (prep["noise"][:, j] / score_var if prep["noisy"] else 0.0)
+            model, info = self._fit_component(j, prep["inputs"], y, alpha, int(seeds[j]), p, training.parameter_names,
+                                              independent_caps=caps)
+            if caps is not None:
+                levels = strip_fidelity_noise(model)
+                independent.append([level * score_var for level in levels])  # score units
+                _describe_fidelity_noise(info, j, levels, caps)
             if prep["noisy"]:
                 fraction = float(prep["noise"][prep["nS"]:, j].mean() / score_var)
                 info["training_noise_fraction_of_score_variance"] = fraction
@@ -346,17 +507,31 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "truncation_cov": prep["truncation_cov"],
             "training_noise": settings.training_noise,
             "training_noise_info": prep["noise_info"],
-            "noise_correlation": None,
-            "noise_rank": None,
+            # The target's: held-out target points are predicted with it (see _target_correlation).
+            "noise_correlation": None if training.output_corr is None else np.array(training.output_corr, dtype=float),
+            "noise_rank": None if factor is None else int(factor["target"].shape[2]),
             "score_sd": np.array(score_sds),
             "gps": models,
             "gp_info": infos,
             "nested_target_points": nested,
         }
+        if factor is not None:
+            # Predictions are at the target fidelity: the realized noise and the independent share are the
+            # target runs'.
+            independent = np.array(independent)  # (k, 2): source, target
+            noise_T, noise_S = prep["noise"][nS:], prep["noise"][:nS]
+            self._state.update(_realized_noise_state(prep["unit_XT"], factor["target"], W, noise_T, independent[:, 1]))
+            info = _realized_noise_info(self._state, noise_T)
+            source_noise = float(noise_S.mean(axis=0).sum())
+            info["source_independent_noise_share"] = (float(np.clip(independent[:, 0].sum() / source_noise, 0, 1))
+                                                      if source_noise > 0 else 0.0)
+            self._state["training_noise_info"].update(info)
         return self
 
-    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names):
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, independent_caps=None):
         kernel = AutoregressiveKernel(level_kernel(p), level_kernel(p))
+        if independent_caps is not None:
+            kernel = with_fidelity_noise(kernel, independent_caps)
         optimizer = RecordingLBFGSB()
         gp = GaussianProcessRegressor(kernel=kernel, optimizer=optimizer, alpha=alpha, normalize_y=True,
                                       n_restarts_optimizer=self.settings.optimizer_restarts, random_state=seed)
@@ -372,8 +547,8 @@ class MultiFidelityEmulator(PCAGPEmulator):
 
     # ------------------------------------------------------------------ prediction
 
-    def _gp_inputs(self, j: int, unit_X: np.ndarray, score_factor: np.ndarray | None = None) -> np.ndarray:
-        """GP inputs at the target fidelity: the scaled parameters and the fidelity column 1."""
+    def _gp_location(self, unit_X: np.ndarray) -> np.ndarray:
+        """Prediction points are at the target fidelity: the scaled parameters and the fidelity column 1."""
         return np.hstack([unit_X, np.ones((len(unit_X), 1))])
 
     @property
@@ -392,10 +567,6 @@ class MultiFidelityEmulator(PCAGPEmulator):
         W = state["components"]
         scores = Z @ W.T
         return scores, Z - scores @ W
-
-    def noise_covariance(self, points, noise_factor=None):
-        raise PocketknifeError("noise_covariance needs training noise correlated between design points, which "
-                               "multifidelity emulation does not support yet")
 
     # ------------------------------------------------------------------ persistence
 
@@ -461,9 +632,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "training_noise": {
                 "mode": noise,
                 **({"model": "outputs are exact simulator evaluations"} if noise == "deterministic" else {
-                    "model": "simulated value = latent simulator mean + Gaussian noise with the supplied standard "
-                    "error, independent between observables and runs, at both fidelities; the per-run projected "
-                    "noise variance is the GP observation noise of each retained component",
+                    "model": _noise_model_text(noise),
                     **state["training_noise_info"]}),
             },
             "truncation": {
@@ -471,7 +640,9 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "definition": "S = R^T R / (n_target - 1), R = standardized target outputs minus their "
                 "reconstruction from the retained components; constant in theta; in-sample"
                 + ("; the expected training-noise contribution P mean(N_i) P is subtracted and the result clipped "
-                   "to positive semidefinite" if noise != "deterministic" else ""),
+                   "to positive semidefinite" if noise in ("independent_standard_errors", "correlated_standard_errors")
+                   else "; nothing subtracted: the noise shared between runs is part of the emulated realized output"
+                   if noise == "design_correlated_standard_errors" else ""),
                 "trace_standardized": float(np.trace(trunc)),
                 "fraction_of_standardized_variance": float(np.trace(trunc) / trunc.shape[0]),
                 "rank": rank,
@@ -487,6 +658,25 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "versions": self._versions(),
         }
 
+
+
+def _noise_model_text(mode: str) -> str:
+    """The metadata's description of the training-noise model at both fidelities."""
+    text = "simulated value = latent simulator mean + Gaussian noise with the supplied standard error, "
+    if mode == "independent_standard_errors":
+        return text + ("independent between observables and runs, at both fidelities; the per-run projected noise "
+                       "variance is the GP observation noise of each retained component")
+    if mode == "correlated_standard_errors":
+        return text + ("correlated between observables by each fidelity's supplied correlation, independent between "
+                       "runs; the per-run projected noise variance is the GP observation noise of each retained "
+                       "component (cross-component noise correlation is neglected)")
+    return text + ("correlated between observables and between runs by each fidelity's supplied factor (common "
+                   "random numbers, shared between the fidelities or not). Each fidelity's realized output (its "
+                   "simulator plus that realization of its shared noise) is emulated, with a learned noise term "
+                   "independent between runs per fidelity (capped at its projected supplied noise, left out of "
+                   "predictions); the target's latent prediction adds its realized noise, Phi(x) Phi(x)^T (Phi: the "
+                   "target runs' factor averaged over nearby target runs), and a target simulation sharing the "
+                   "training random numbers, with factor F, adds pi F F^T (pi: the target factor's leave-one-out error)")
 
 
 def autoregressive_bound_checks(c: int, rho: float, source_amp: float, source_ell, delta_amp: float, delta_ell,
@@ -524,7 +714,7 @@ def autoregressive_bound_checks(c: int, rho: float, source_amp: float, source_el
 
 def describe_autoregressive_gp(gp, component: int, seed: int, parameter_names, runs) -> dict[str, Any]:
     """Fitted hyperparameters of one component's autoregressive GP, with bound checks."""
-    kernel = gp.kernel_
+    kernel = gp.kernel_.k1 if isinstance(gp.kernel_, Sum) else gp.kernel_  # without its FidelityWhiteKernel
     source_amp, source_ell = _level_parts(kernel.source_kernel)
     delta_amp, delta_ell = _level_parts(kernel.delta_kernel)
     rho = float(kernel.rho)
@@ -649,7 +839,7 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
             raise PocketknifeError("the Emukit multifidelity models take deterministic training data only")
         return super().fit(training, output_scale)
 
-    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names):
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, independent_caps=None):
         import GPy
         from emukit.multi_fidelity.kernels import LinearMultiFidelityKernel
         from emukit.multi_fidelity.models import GPyLinearMultiFidelityModel

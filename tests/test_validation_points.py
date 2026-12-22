@@ -238,9 +238,9 @@ def test_configuration_rules(val_dir):
 
 def test_joint_covariance_matches_a_direct_posterior(val_dir):
     """Numpy oracle for the cross-point blocks: score j's GP error covariance between points is
-    sd_j^2 (k(x_p, x_q) - k~_p^T K^-1 k~_q) (normalize_y), of which the part linear in the shared xi is
-    b_j(p) . b_j(q); the output covariance is the signal part through W, plus Q_p Q_q^T, plus the
-    truncation covariance on the diagonal blocks."""
+    sd_j^2 (k(x_p, x_q) - k_p^T K^-1 k_q) (normalize_y, K with the learned independent noise); the output
+    covariance is that through W, plus the realized noise Phi_p Phi_q^T (the training factor averaged with
+    normalized Gaussian weights), plus the truncation covariance on the diagonal blocks."""
     dataset = _dataset(val_dir)
     emulator = _emulator(dataset)
     state = emulator._state
@@ -248,21 +248,18 @@ def test_joint_covariance_matches_a_direct_posterior(val_dir):
     m = len(scale)
     points = dataset.validation_points.design[:4]
     unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-    D = np.broadcast_to(-state["noise_factor_mean"], (len(points),) + state["noise_factor_mean"].shape)
-    signal = np.zeros((4, m, 4, m))
-    B = np.empty((4, len(sd), D.shape[2]))
+    expected = np.zeros((4, m, 4, m))
     for j, gp in enumerate(state["gps"]):
         X = gp.X_train_
-        G = X[:, unit.shape[1]:]
-        c = np.einsum("l,ilr->ir", W[j], D) / sd[j]
-        x = np.hstack([unit, c])
-        K = gp.kernel_(X) + gp.alpha * np.eye(len(X))
-        kt = gp.kernel_(X, x)
-        B[:, j] = sd[j] * (c - (np.linalg.solve(K, G).T @ kt).T)
-        cov = sd[j] ** 2 * (gp.kernel_(x) - kt.T @ np.linalg.solve(K, kt))
-        signal += (cov - B[:, j] @ B[:, j].T)[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
-    Q = np.einsum("jl,pjr->plr", W, B) + np.einsum("al,ilr->iar", np.eye(m) - W.T @ W, D)
-    expected = signal + np.einsum("plr,qar->plqa", Q, Q)
+        level = state["gp_info"][j]["independent_noise_normalized"]
+        K = gp.kernel_(X) + (gp.alpha + level) * np.eye(len(X))
+        kt = gp.kernel_(X, unit)
+        cov = sd[j] ** 2 * (gp.kernel_(unit) - kt.T @ np.linalg.solve(K, kt))
+        expected += cov[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
+    d2 = ((((unit[:, None, :] - state["noise_train_inputs"][None]) / state["factor_length_scales"]) ** 2)).sum(-1)
+    w = np.exp(-0.5 * (d2 - d2.min(axis=1, keepdims=True)))
+    Phi = np.einsum("pi,ilr->plr", w / w.sum(axis=1, keepdims=True), state["noise_factor_train"])
+    expected += np.einsum("plr,qar->plqa", Phi, Phi)
     for p in range(4):
         expected[p, :, p, :] += state["truncation_cov"]
     expected *= scale[None, :, None, None] * scale[None, None, None, :]
@@ -486,9 +483,24 @@ def test_closure_at_validation_points_end_to_end(val_dir, tmp_path, capsys):
     assert "effective mocks" in summary and "shared-error tests" in summary
 
 
+def test_an_interval_open_below_admits_factor_zero(val_dir, monkeypatch):
+    """A lower end at the bracket's edge means any factor down to 0: with the emulator uncertainty left
+    out (factor 0) and errors that need no more than that, there is no flag; a lower end above it flags."""
+    import bayesian_pocketknife.validation as validation_module
+
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    for lower, at_edge, flagged in ((validation_module.INFLATION_BRACKET[0], True, False), (0.5, False, True)):
+        monkeypatch.setattr(validation_module, "factor_interval", lambda *args, **kwargs: {
+            "lower": lower, "upper": 3.0, "lower_at_bracket_edge": at_edge, "upper_at_bracket_edge": False, "z": 2})
+        check = validation_point_check(emulator, dataset, 0.0)
+        assert (len(check["flags"]) == 1 and "overconfident" in check["flags"][0]) == flagged
+        assert validation_point_check(emulator, dataset, 1.0)["flags"] == []
+
+
 def test_without_emulator_uncertainty_the_check_is_judged_at_factor_zero(val_dir):
     """The likelihood then gives the emulator covariance factor 0, not 1: that is the factor the check
-    tests, and it lies below any interval."""
+    tests, and here it lies below the interval."""
     def change(config):
         config["likelihood"].update(emulator_uncertainty=False)
         config["closure"].update(mocks=2)

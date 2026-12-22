@@ -195,109 +195,132 @@ def test_factor_must_match_the_training_noise_mode(dataset):
 # --------------------------------------------------------------------------- emulator
 
 
-def test_component_gps_match_a_direct_posterior(dataset):
-    """Each score's GP: observation noise G G^T between design points (centred factor), and targets
-    whose noise has centred factor g: latent (g from -mean F) and noisy (g from F* - mean F)."""
+def _local_factor(emulator, points):
+    """Oracle for Phi(x): the standardized training factor averaged with normalized Gaussian weights."""
+    state = emulator._state
+    unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
+    d2 = ((((unit[:, None, :] - state["noise_train_inputs"][None]) / state["factor_length_scales"]) ** 2)).sum(-1)
+    w = np.exp(-0.5 * (d2 - d2.min(axis=1, keepdims=True)))
+    return np.einsum("pi,ilr->plr", w / w.sum(axis=1, keepdims=True), state["noise_factor_train"])
+
+
+def test_component_gps_emulate_the_realized_output(dataset):
+    """Each score's GP is a plain GP on the realized (noisy) training scores with its learned independent
+    noise (plus jitter) on the diagonal; its predictions leave that noise out, and a target's noise factor
+    does not change them."""
     training = dataset.training_data()
     emulator = _fit(training)
     state = emulator._state
-    W, scale, sd = state["components"], state["output_scale"], state["score_sd"]
-    F = training.output_noise_factor / scale[None, :, None]
-    Fbar = F.mean(axis=0)
+    sd = state["score_sd"]
     unit = (training.design - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
     scores = emulator.transform_outputs(training.outputs)[0]
     points = np.array([[0.3, 0.5], [0.8, 1.7], [0.55, 1.1]])
     unit_points = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-    target = dataset.simulation_noise_factor[:3] / scale[None, :, None]  # any factor rows will do
-    u_latent, v_latent = emulator.predict_components(points)
-    u_noisy, v_noisy = emulator.predict_components(points, noise_factor=dataset.simulation_noise_factor[:3])
+    u, v = emulator.predict_components(points)
+    factor = dataset.simulation_noise_factor[:3]
+    u_noisy, v_noisy = emulator.predict_components(points, noise_factor=factor)
+    np.testing.assert_array_equal(u_noisy, u)
+    np.testing.assert_allclose(v_noisy, v + emulator.component_noise_variance(None, noise_factor=factor))
+    np.testing.assert_allclose(emulator.predict(points, noise_factor=factor).component_var, v_noisy)
     for j, gp in enumerate(state["gps"]):
-        kernel = gp.kernel_.kernel  # without the noise term
-        G = np.einsum("l,ilr->ir", W[j], F - Fbar) / sd[j]
-        K = kernel(unit) + G @ G.T + 1e-8 * np.eye(len(unit))
+        kernel = gp.kernel_  # the fitted kernel without its white-noise term
+        assert "WhiteKernel" not in str(kernel)
+        level = state["gp_info"][j]["independent_noise_normalized"]
+        assert level == pytest.approx(state["independent_noise"][j] / sd[j] ** 2)
+        K = kernel(unit) + (level + 1e-8) * np.eye(len(unit))
         y = (scores[:, j] - scores[:, j].mean()) / sd[j]
-        for g, u, v in ((np.broadcast_to(-(W[j] @ Fbar) / sd[j], (3, G.shape[1])), u_latent, v_latent),
-                        (np.einsum("l,ilr->ir", W[j], target - Fbar) / sd[j], u_noisy, v_noisy)):
-            cross = kernel(unit_points, unit) + g @ G.T
-            mean = scores[:, j].mean() + sd[j] * cross @ np.linalg.solve(K, y)
-            var = sd[j] ** 2 * (kernel.diag(unit_points) + (g**2).sum(axis=1)
-                                - np.einsum("pi,pi->p", cross, np.linalg.solve(K, cross.T).T))
-            np.testing.assert_allclose(u[:, j], mean, rtol=1e-6, atol=1e-9 * sd[j])
-            np.testing.assert_allclose(v[:, j], var, rtol=1e-5, atol=1e-10 * sd[j] ** 2)
+        cross = kernel(unit_points, unit)
+        mean = scores[:, j].mean() + sd[j] * cross @ np.linalg.solve(K, y)
+        var = sd[j] ** 2 * (kernel.diag(unit_points) - np.einsum("pi,pi->p", cross, np.linalg.solve(K, cross.T).T))
+        np.testing.assert_allclose(u[:, j], mean, rtol=1e-6, atol=1e-9 * sd[j])
+        np.testing.assert_allclose(v[:, j], var, rtol=1e-5, atol=1e-10 * sd[j] ** 2)
 
 
-def test_covariance_is_the_error_covariance_of_the_per_component_predictor(dataset):
-    """Direct numpy oracle: score j's prediction is k~^T K^-1 y_j with y_j = h_j(X) + G_j xi, so its
-    error has the xi coefficients b_j = c_j - G_j^T K^-1 k~; the covariance is
-    W^T diag(v - |b|^2) W + Q Q^T + truncation, with Q = W^T b + P (F* - Fbar)."""
+def test_covariance_adds_the_realized_noise_term(dataset):
+    """Latent: W^T diag(v) W + Phi Phi^T + truncation; a simulation sharing the training random numbers:
+    W^T diag(v) W + pi F F^T + truncation, with the same mean."""
     training = dataset.training_data()
     emulator = _fit(training)
     state = emulator._state
-    W, scale, sd = state["components"], state["output_scale"], state["score_sd"]
-    P = np.eye(len(scale)) - W.T @ W
-    Fbar = training.output_noise_factor.mean(axis=0) / scale[:, None]
+    W, scale = state["components"], state["output_scale"]
     points, factor = training.design[:4] + 0.01, training.output_noise_factor[:4]
-    unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-    for given in (None, factor):
-        D = (np.zeros_like(factor) if given is None else given / scale[None, :, None]) - Fbar
-        u, v = emulator.predict_components(points, noise_factor=given)
-        Bs = np.empty((len(points), len(sd), D.shape[2]))
-        for j, gp in enumerate(state["gps"]):
-            X = gp.X_train_
-            G = X[:, unit.shape[1]:]
-            c = np.einsum("l,ilr->ir", W[j], D) / sd[j]
-            x = np.hstack([unit, c])
-            K = gp.kernel_(X) + gp.alpha * np.eye(len(X))
-            ktilde = gp.kernel_(X, x)
-            Bs[:, j] = sd[j] * (c - (np.linalg.solve(K, G).T @ ktilde).T)
-        Q = np.einsum("jl,pjr->plr", W, Bs) + np.einsum("al,ilr->iar", P, D)
-        signal = v - (Bs**2).sum(axis=2)
-        assert signal.min() > -1e-9 * v.max()
-        expected = (np.einsum("ki,pk,kj->pij", W, np.clip(signal, 0, None), W) + np.einsum("plr,pqr->plq", Q, Q)
-                    + state["truncation_cov"]) * np.outer(scale, scale)
-        prediction = emulator.predict(points, noise_factor=given)
+    u, v = emulator.predict_components(points)
+    Phi = _local_factor(emulator, points)
+    F = factor / scale[None, :, None]
+    share = state["private_noise_share"]
+    assert 0 <= share <= 1
+    gp_part = np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"]
+    latent, noisy = emulator.predict(points), emulator.predict(points, noise_factor=factor)
+    np.testing.assert_allclose(noisy.mean, latent.mean)
+    for prediction, noise in ((latent, np.einsum("plr,pqr->plq", Phi, Phi)),
+                              (noisy, share * np.einsum("plr,pqr->plq", F, F))):
+        expected = (gp_part + noise) * np.outer(scale, scale)
         np.testing.assert_allclose(prediction.cov, expected, rtol=1e-7, atol=1e-12 * np.abs(expected).max())
         assert np.all(np.linalg.eigvalsh(prediction.cov) > -1e-12 * np.abs(prediction.cov).max())
-        np.testing.assert_allclose(emulator.noise_covariance(points, given),
-                                   np.einsum("plr,pqr->plq", Q, Q) * np.outer(scale, scale),
-                                   rtol=1e-7, atol=1e-12 * np.abs(expected).max())
+    np.testing.assert_allclose(emulator.noise_covariance(points), np.einsum("plr,pqr->plq", Phi, Phi)
+                               * np.outer(scale, scale), rtol=1e-7)
+    np.testing.assert_allclose(emulator.noise_covariance(points, factor), share * np.einsum("plr,pqr->plq", F, F)
+                               * np.outer(scale, scale), rtol=1e-7)
     marginal_mean, marginal_var = emulator.predict_marginal(points)
-    latent = emulator.predict(points)
     np.testing.assert_allclose(marginal_mean, latent.mean)
     np.testing.assert_allclose(marginal_var, latent.sd**2, rtol=1e-10)
 
 
+def test_joint_covariance_holds_the_realized_noise_between_points(dataset):
+    emulator = _fit(dataset.training_data())
+    state = emulator._state
+    W, scale = state["components"], state["output_scale"]
+    points = np.array([[0.2, 0.5], [0.25, 0.6], [0.9, 1.8]])
+    unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
+    Phi = _local_factor(emulator, points)
+    expected = np.einsum("plr,qar->plqa", Phi, Phi)
+    for j, gp in enumerate(state["gps"]):
+        _, c = gp.predict(unit, return_cov=True)
+        expected += c[:, None, :, None] * np.outer(W[j], W[j])[None, :, None, :]
+    for i in range(len(points)):
+        expected[i, :, i, :] += state["truncation_cov"]
+    expected *= scale[None, :, None, None] * scale[None, None, None, :]
+    joint = emulator.joint_covariance(points)
+    np.testing.assert_allclose(joint, expected, rtol=1e-7, atol=1e-12 * np.abs(expected).max())
+    for i in range(len(points)):
+        np.testing.assert_allclose(joint[i, :, i, :], emulator.predict(points[i:i + 1]).cov[0], rtol=1e-7)
+
+
 def test_function_draws_share_the_noise_coefficients_across_components(dataset):
     """One xi per draw drives every component, so the draws' score covariance at a point is
-    diag(signal) + B B^T, with the cross-component terms that predict() keeps."""
+    diag(v) + B B^T, B = W Phi, with the cross-component terms that predict() keeps."""
     emulator = _fit(dataset.training_data())
     state = emulator._state
     points = np.array([[0.3, 0.8], [0.7, 1.4]])
     unit = (points - state["input_lower"]) / (state["input_upper"] - state["input_lower"])
-    _, v, signal, B = emulator._shared_terms(unit, None, output="coefficients")
+    _, v, _, B = emulator._shared_terms(unit, None, output="coefficients")
+    np.testing.assert_allclose(B, np.einsum("jl,plr->pjr", state["components"], _local_factor(emulator, points)),
+                               rtol=1e-8)
     draws = emulator.sample_component_functions(points, 40000, np.random.default_rng(3))
     for i in range(len(points)):
-        expected = np.diag(signal[i]) + B[i] @ B[i].T
+        expected = np.diag(v[i]) + B[i] @ B[i].T
         empirical = np.cov(draws[:, i, :], rowvar=False)
         scale = np.sqrt(np.outer(np.diag(expected), np.diag(expected)))
         np.testing.assert_allclose(empirical / scale, expected / scale, atol=0.03)
-        np.testing.assert_allclose(np.diag(expected), v[i], rtol=1e-8)
     off = np.abs(B[0] @ B[0].T - np.diag(np.diag(B[0] @ B[0].T)))
     assert off.max() > 0.1 * np.diag(expected).min()  # the cross terms matter on this example
 
 
-def test_noise_variance_helpers_use_the_centred_factor(dataset):
-    """Held-out residuals are centred on the noisy training mean, so their noise is (F - Fbar) xi."""
+def test_noise_variance_helpers_use_the_independent_share(dataset):
+    """A simulation sharing the training random numbers differs from the emulated realized output by its
+    noise not shared between runs, pi F F^T."""
     training = dataset.training_data()
     emulator = _fit(training)
     W, scale = emulator._state["components"], emulator._state["output_scale"]
-    factor = training.output_noise_factor[:5]
-    D = (factor - training.output_noise_factor.mean(axis=0)) / scale[None, :, None]
+    share = emulator._state["private_noise_share"]
+    F = training.output_noise_factor[:5] / scale[None, :, None]
     P = np.eye(len(scale)) - W.T @ W
-    np.testing.assert_allclose(emulator.component_noise_variance(None, noise_factor=factor),
-                               (np.einsum("jl,ilr->ijr", W, D) ** 2).sum(-1))
-    np.testing.assert_allclose(emulator.residual_noise_variance(None, noise_factor=factor),
-                               (np.einsum("al,ilr->iar", P, D) ** 2).sum(-1))
+    np.testing.assert_allclose(emulator.component_noise_variance(None, noise_factor=training.output_noise_factor[:5]),
+                               share * (np.einsum("jl,ilr->ijr", W, F) ** 2).sum(-1))
+    np.testing.assert_allclose(emulator.residual_noise_variance(None, noise_factor=training.output_noise_factor[:5]),
+                               share * (np.einsum("al,ilr->iar", P, F) ** 2).sum(-1))
+    with pytest.raises(PocketknifeError, match="noise factor"):
+        emulator.component_noise_variance(training.output_se[:5])
 
 
 def test_chunked_shared_terms_match_one_chunk(dataset, monkeypatch):
@@ -345,29 +368,47 @@ def test_noise_variance_helpers_accept_one_point(dataset):
                                emulator.residual_noise_variance(None, noise_factor=factor[2:3]))
 
 
-def test_truncation_noise_removal_matches_monte_carlo(dataset):
-    """The subtracted noise energy is E[tr(P sum_i (e_i - mean e)(e_i - mean e)^T P)] / (n - 1)."""
+def test_truncation_is_the_realized_training_residual_covariance(dataset):
+    """Nothing is subtracted: the shared noise is part of the emulated realized output."""
     training = dataset.training_data()
     emulator = _fit(training)
-    W, scale = emulator._state["components"], emulator._state["output_scale"]
-    P = np.eye(len(scale)) - W.T @ W
-    F = training.output_noise_factor / scale[None, :, None]
-    xi = np.random.default_rng(5).standard_normal((4000, F.shape[2]))
-    e = np.einsum("ilr,dr->dil", F, xi)
-    centred = e - e.mean(axis=1, keepdims=True)
-    energy = (np.einsum("al,dil->dia", P, centred) ** 2).sum(axis=(1, 2)).mean() / (len(F) - 1)
-    removed = emulator.metadata()["training_noise"]["truncation_noise_trace_removed"]
-    assert removed == pytest.approx(energy, rel=0.05)
-    # Treating the same noise as independent between design points would remove far more.
-    independent = np.trace(P @ np.einsum("ilr,iqr->lq", F, F) / len(F) @ P)
-    assert independent > 3 * removed
+    _, residual = emulator.transform_outputs(training.outputs)
+    np.testing.assert_allclose(emulator.truncation_cov_standardized, residual.T @ residual / (len(residual) - 1),
+                               rtol=1e-10, atol=1e-14)
+    meta = emulator.metadata()
+    assert "nothing subtracted" in meta["truncation"]["definition"]
+    assert "realized output" in meta["training_noise"]["model"]
+    assert set(meta["training_noise"]) >= {"independent_noise_share", "factor_interpolation"}
 
 
-def test_block_diagonal_factor_is_close_to_independent_points(dataset):
-    """Noise private to each design point (correlated only between observables) is what
-    correlated_standard_errors models. The component GPs agree up to the O(1/n) mean-noise offset
-    that only the new mode accounts for; the full covariance differs by the noise correlations between
-    components, which only the new mode keeps."""
+def test_factor_length_scales_minimize_the_leave_one_out_error(dataset):
+    """The kernel weights' length scales predict each design point's factor from the others' at least as
+    well as any isotropic grid value, and a factor the design resolves is predicted almost exactly."""
+    from bayesian_pocketknife.emulator import FACTOR_LENGTH_SCALE_GRID, _factor_length_scales, _kernel_weights
+
+    emulator = _fit(dataset.training_data())
+    state = emulator._state
+    X, F = state["noise_train_inputs"], state["noise_factor_train"]
+
+    def loo(ell):
+        w = _kernel_weights(X, X, ell, leave_one_out=True)
+        return float(((F - np.einsum("ij,jlr->ilr", w, F)) ** 2).sum() / (F**2).sum())
+
+    ell, error = _factor_length_scales(X, F)
+    np.testing.assert_allclose(ell, state["factor_length_scales"])
+    assert error == pytest.approx(loo(ell), rel=1e-9)
+    assert error <= min(loo(np.full(2, g)) for g in FACTOR_LENGTH_SCALE_GRID) + 1e-12
+    assert error < 0.1  # the example's factor is smooth
+    w = _kernel_weights(X, X, ell, leave_one_out=True)
+    np.testing.assert_allclose(w.sum(axis=1), 1.0)
+    assert np.all(np.diag(w) == 0)
+
+
+def test_noise_private_to_each_design_point_is_learned_as_independent(crn, dataset):
+    """Values whose noise is private to each design point (a block-diagonal factor, correlated only between
+    observables): the GPs learn most of it as independent noise, the latent noise term is small (averaging
+    private noise over neighbours cancels it), and predictions agree with correlated_standard_errors within
+    a fraction of their sd."""
     training = dataset.training_data()
     n, m = training.outputs.shape
     R = np.full((m, m), 0.4) + 0.6 * np.eye(m)
@@ -375,15 +416,82 @@ def test_block_diagonal_factor_is_close_to_independent_points(dataset):
     factor = np.zeros((n, m, n * m))
     for i in range(n):
         factor[i, :, i * m:(i + 1) * m] = training.output_se[i][:, None] * L
+    outputs = crn.simulator(training.design) + factor @ np.random.default_rng(8).standard_normal(n * m)
     base = {k: getattr(training, k) for k in ("design_ids", "parameter_names", "observable_ids", "design",
-                                               "outputs", "output_se")}
+                                               "output_se")}
+    base["outputs"] = outputs
     old = _fit(TrainingData(**base, output_corr=R), mode="correlated_standard_errors", restarts=3)
     new = _fit(TrainingData(**base, output_noise_factor=factor), restarts=3)
-    np.testing.assert_allclose(new.truncation_cov, old.truncation_cov, rtol=1e-10, atol=1e-16)
+    assert new._state["learned_independent_share"] > 0.5
+    assert new._state["private_noise_share"] > 0.9  # no run's noise is predicted by its neighbours
     points = np.array([[0.2, 0.4], [0.6, 1.5], [0.9, 0.9]])
     a, b = old.predict(points), new.predict(points)
-    assert np.max(np.abs(a.mean - b.mean) / a.sd) < 0.05
-    np.testing.assert_allclose(new.predict_components(points)[1], old.predict_components(points)[1], rtol=0.1)
+    noise = np.diagonal(new.noise_covariance(points), axis1=1, axis2=2)
+    assert np.all(noise < 0.5 * b.sd**2)
+    assert np.max(np.abs(a.mean - b.mean) / a.sd) < 0.5
+
+
+def test_independent_share_tracks_the_noise_not_shared_between_runs(crn):
+    """The example's noise with a private part (independent between design points and observables) of 30%
+    of its variance.  The share used for held-out runs, the factor's leave-one-out error, lies near 0.3
+    (measured 0.34: it also holds the factor's interpolation error).  The GPs' learned independent share
+    lies near the private part's share of the noise in the retained components (0.16 here; measured 0.12,
+    a little low as maximum-likelihood noise levels are on 40 points).  Both are near 0 without one."""
+    design = crn.design_points()
+    factor = crn.noise_factor(design)
+    n, m, _ = factor.shape
+    se = np.linalg.norm(factor, axis=2)
+    private = np.zeros((n, m, n * m))
+    for i in range(n):
+        private[i, :, i * m:(i + 1) * m] = np.diag(se[i])
+    ids = tuple(f"d{i:03d}" for i in range(n))
+    shares = {}
+    for fraction in (0.0, 0.3):
+        F = np.concatenate([np.sqrt(1 - fraction) * factor, np.sqrt(fraction) * private], axis=2)
+        values = []
+        for rep in range(3):
+            xi = np.random.default_rng(40 + rep).standard_normal(F.shape[2])
+            training = TrainingData(design_ids=ids, parameter_names=("theta_1", "theta_2"),
+                                    observable_ids=tuple(crn.OBSERVABLE_IDS), design=design,
+                                    outputs=crn.simulator(design) + F @ xi, output_se=np.linalg.norm(F, axis=2),
+                                    output_noise_factor=F)
+            emulator = _fit(training, seed=rep)
+            W, scale = emulator._state["components"], emulator._state["output_scale"]
+            part = np.sqrt(fraction) * private / scale[None, :, None]
+            whole = F / scale[None, :, None]
+            truth = (np.einsum("jl,ilr->ijr", W, part) ** 2).sum() / (np.einsum("jl,ilr->ijr", W, whole) ** 2).sum()
+            values.append((emulator._state["learned_independent_share"], truth, emulator._state["private_noise_share"]))
+        shares[fraction] = np.mean(values, axis=0)
+    assert shares[0.0][0] < 0.01
+    assert shares[0.0][2] < 0.02
+    learned, truth, private = shares[0.3]
+    assert 0.5 * truth < learned < 1.1 * truth
+    assert 0.25 < private < 0.4
+
+
+def test_emulators_from_the_previous_treatment_are_refused(dataset, tmp_path, monkeypatch):
+    """Saved by 0.5-0.8: their state has noise_KinvG, and their GPs reference SharedNoiseKernel, which no
+    longer exists, so unpickling them fails before the state can be read."""
+    import bayesian_pocketknife.emulator as emulator_module
+
+    emulator = _fit(dataset.training_data())
+    emulator._state["noise_KinvG"] = []
+    emulator.save(tmp_path / "old")
+    with pytest.raises(PocketknifeError, match="before 0.9"):
+        PCAGPEmulator.load(tmp_path / "old")
+
+    class SharedNoiseKernel:  # stands in for the removed class while the old emulator is saved
+        pass
+
+    SharedNoiseKernel.__qualname__ = "SharedNoiseKernel"
+    SharedNoiseKernel.__module__ = emulator_module.__name__
+    with monkeypatch.context() as patch:
+        patch.setattr(emulator_module, "SharedNoiseKernel", SharedNoiseKernel, raising=False)
+        emulator._state["gps"][0].kernel = SharedNoiseKernel()
+        emulator.save(tmp_path / "older")
+    assert not hasattr(emulator_module, "SharedNoiseKernel")
+    with pytest.raises(PocketknifeError, match="before 0.9"):
+        PCAGPEmulator.load(tmp_path / "older")
 
 
 @pytest.mark.slow

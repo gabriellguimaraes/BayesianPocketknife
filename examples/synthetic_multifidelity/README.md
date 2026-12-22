@@ -53,3 +53,16 @@ median relative RMSE (multifidelity against target alone) is:
 
 So the source helps most when target runs are fewest. With 8 runs both emulators are often
 overconfident (rms z 1.5 and 1.3).
+
+**Common random numbers.** `generate.py --out DIR --replicates 20` writes both fidelities as 20
+banks with common random numbers across each fidelity's runs (95% of the noise shared), noise
+6/10 of the measurement sd, and a configuration with `design_correlated_standard_errors` and both
+replicates files. `--shared` also gives the two fidelities the same random numbers. With
+`--shared`:
+- the run completes with no emulator warnings;
+- the target factor's leave-one-out error is 0.069, the private share added for held-out runs;
+- cross-validated χ²/m is 1.14, against 2.44 for the target runs alone (error ratio 0.40);
+- the truth lies on the 81% HPD contour.
+
+Over 10 noise realizations with 20 banks, the latent target predictions were calibrated whether or
+not the fidelities share random numbers (full χ²/m 1.08 and 0.99).

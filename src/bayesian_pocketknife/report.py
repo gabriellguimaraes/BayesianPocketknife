@@ -41,13 +41,16 @@ NOISY_ASSUMPTIONS = {
     "design_correlated_standard_errors": (
         "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors, "
         "correlated between observables and between design points (common random numbers) as given by the "
-        "supplied factor, treated as known. The projected noise covariance between design points is the "
-        "fixed GP observation noise of each retained component; the emulator covariance is the error "
-        "covariance of these per-component predictions, including the noise correlations between "
-        "components. The expected noise contribution to the centred training residuals is subtracted from "
-        "the truncation covariance. The emulator predicts the latent mean. Validation, cross-validation and "
-        "closure mocks compare held-out simulations with predictions of their noisy values, given the "
-        "training values their noise is correlated with."
+        "supplied factor. The noise shared between design points is a smooth function of the parameters "
+        "that the data cannot tell apart from the simulator: the emulator models the realized output (the "
+        "simulator plus this realization of the shared noise) as one function, with a learned noise term "
+        "independent between design points (capped at the supplied noise; left out of predictions) and the "
+        "training-residual truncation covariance, nothing subtracted. The latent prediction adds the realized "
+        "noise at each point, Phi(x) Phi(x)^T, with Phi the supplied factor averaged over nearby design points "
+        "(Gaussian kernel weights, length scales chosen by leave-one-out). Validation, cross-validation and "
+        "closure mocks compare held-out simulations that share the training random numbers with the emulated "
+        "realized output, plus their own noise not shared between runs (the share of "
+        "their supplied noise)."
     ),
 }
 ASSUMPTIONS = [
@@ -421,20 +424,37 @@ def _section_emulator(record: RunRecord) -> list[str]:
         shared = noise["mode"] == "design_correlated_standard_errors"
         source = (record.dataset.simulation_corr_info or {}) if record.dataset is not None else {}
         estimated = source.get("source") == "replicates"
-        lines.append(
-            (("Training noise: standard errors and noise correlation between design points estimated from "
-              f"{source.get('n_replicates')} {'banks' if source.get('kind') == 'banks' else 'bootstrap replicates'}"
-              if estimated else
-              "Training noise: supplied standard errors, correlated between design points (factor of rank "
-              f"{noise['noise_correlation']['rank']})")
-             + "; the projected noise covariance between design points is fixed GP observation noise. Mean noise "
-             if shared else
-             "Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise ")
-            + f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
-            f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
-            f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
-            f"contribution ({_fmt(noise['truncation_noise_trace_removed'], 3)})."
-        )
+        origin = (("Training noise: standard errors and noise correlation between design points estimated from "
+                   f"{source.get('n_replicates')} {'banks' if source.get('kind') == 'banks' else 'bootstrap replicates'}")
+                  if estimated else
+                  "Training noise: supplied standard errors, correlated between design points (factor of rank "
+                  f"{noise['noise_correlation']['rank']})")
+        if shared:
+            interpolation = noise["factor_interpolation"]
+            lines.append(
+                origin + "; the emulator models the realized output (the simulator plus this realization of the "
+                "shared noise), and the latent prediction adds the realized noise at each point, the factor "
+                "averaged over nearby design points (length scales "
+                + ", ".join(_fmt(v, 3) for v in interpolation["length_scales_unit_inputs"]) + " in unit inputs; "
+                f"leave-one-out error fraction {_fmt(interpolation['leave_one_out_error_fraction'], 3)}: the share "
+                "of a run's noise not shared with its neighbours, added for held-out runs that share the training "
+                "random numbers). Learned noise independent between design points: "
+                f"{_fmt(noise['independent_noise_share'], 3)} of the supplied noise in the retained components (by "
+                "component "
+                + ", ".join(_fmt(v, 3) for v in noise["independent_noise_share_by_component"]) + "). Mean noise "
+                f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
+                f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace'], 3)}, nothing "
+                "subtracted."
+                + (_source_noise_text(record, noise) if "source_independent_noise_share" in noise else "")
+            )
+        else:
+            lines.append(
+                "Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise "
+                f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
+                f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
+                f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
+                f"contribution ({_fmt(noise['truncation_noise_trace_removed'], 3)})."
+            )
     rows, notes = [], []
     for gp in meta["gaussian_processes"]:
         if "rho" in gp:  # multifidelity: the source GP, rho and the discrepancy GP
@@ -455,6 +475,8 @@ def _section_emulator(record: RunRecord) -> list[str]:
             row["noise / score variance"] = gp["training_noise_fraction_of_score_variance"]
         if "training_noise_mean_between_point_correlation" in gp:
             row["noise correlation between points"] = gp["training_noise_mean_between_point_correlation"]
+        if gp.get("independent_noise_cap_normalized"):
+            row["independent noise / its cap"] = gp["independent_noise_normalized"] / gp["independent_noise_cap_normalized"]
         row.update({f"length scale {k}": v for k, v in gp["length_scales_unit_inputs"].items()})
         row["log marginal likelihood"] = gp["log_marginal_likelihood"]
         row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
@@ -463,6 +485,17 @@ def _section_emulator(record: RunRecord) -> list[str]:
     lines += ["", markdown_table(pd.DataFrame(rows), 4), ""]
     lines += [f"- Note: {note}." for note in notes]
     return lines + ([""] if notes else [])
+
+
+def _source_noise_text(record: RunRecord, noise: dict) -> str:
+    """The multifidelity source runs' noise, for the emulator section."""
+    info = (record.dataset.source_simulation_corr_info or {}) if record.dataset is not None else {}
+    if info.get("source") == "replicates":
+        origin = f"estimated from {info.get('n_replicates')} {'banks' if info.get('kind') == 'banks' else 'bootstrap replicates'}"
+    else:
+        origin = f"a supplied factor of rank {noise['noise_correlation'].get('source_rank')}"
+    return (f" Source runs: noise {origin}, emulated the same way (their realized output); learned noise independent "
+            f"between runs: {_fmt(noise['source_independent_noise_share'], 3)} of their supplied noise.")
 
 
 def _section_validation(record: RunRecord) -> list[str]:

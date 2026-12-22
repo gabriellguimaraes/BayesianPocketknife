@@ -58,10 +58,11 @@ NOISE_MODES = (
 NOISE_FACTOR_DATASETS = ("design_id", "observable_id", "factor")
 NOISE_REPLICATE_DATASETS = ("design_id", "observable_id", "replicates")
 REPLICATE_KINDS = ("banks", "bootstrap")
-#: Replicates per design point below which the noise covariance between design points is estimated too
-#: poorly (decision 37: on the synthetic CRN example, RMS z 1.2-1.5 below it, within 0.05 of the
-#: exact covariance from it on, for 20 to 80 design points).
-MIN_REPLICATES_PER_DESIGN_POINT = 3
+#: Replicates below which the noise factor is estimated too poorly (decision 44, realized-output model:
+#: on the synthetic CRN example with 40 design points, full chi2/m 1.9 with 10 banks, 1.0-1.1 from 20;
+#: the toy of decision 43 agreed at 40 and 120 points).  Unlike decision 37's rule for the previous
+#: treatment (3 per design point), it does not grow with the design.
+MIN_REPLICATES = 20
 #: A simulated value further than this many standard errors from its replicates' mean is reported.
 REPLICATE_VALUE_Z_MAX = 4.0
 #: Validation points whose replicates correlate more than this between points (median over observables of
@@ -275,6 +276,12 @@ class Dataset:
     source_design: np.ndarray | None = None
     source_simulations: np.ndarray | None = None
     source_simulation_se: np.ndarray | None = None
+    #: The source runs' training-noise correlation between observables, noise factor (n_source, m, r) and
+    #: replicates, as simulation_corr, simulation_noise_factor and simulation_replicates are the target's.
+    source_simulation_corr: np.ndarray | None = None
+    source_simulation_noise_factor: np.ndarray | None = None
+    source_simulation_replicates: SimulationReplicates | None = None
+    source_simulation_corr_info: dict[str, Any] | None = None
     #: validation.source_counterparts: drop (default) or keep a held-out target point's source run.
     source_counterparts: str = "drop"
     simulation_corr_info: dict[str, Any] | None = None
@@ -368,6 +375,8 @@ class Dataset:
                 design=self.source_design,
                 outputs=self.source_simulations,
                 output_se=self.source_simulation_se,
+                output_corr=self.source_simulation_corr,
+                output_noise_factor=self.source_simulation_noise_factor,
             )
         return TrainingData(
             design_ids=self.design_ids,
@@ -1252,7 +1261,7 @@ def _replicate_noise(path: Path, replicates: np.ndarray, attrs: dict[str, Any], 
 
 def load_simulation_replicates(
     path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], values: np.ndarray,
-    banks_only: bool = False,
+    banks_only: bool = False, values_file: str = "simulations.csv",
 ) -> SimulationReplicates:
     """Read replicates of every simulated value (HDF5) and estimate the training noise from them.
 
@@ -1267,8 +1276,8 @@ def load_simulation_replicates(
       point (a paired bootstrap).  Their covariance is the value's: factor = (O_r - mean) / sqrt(R - 1).
 
     The standard errors are the lengths of the factor rows; ``simulations.csv`` must not repeat them.
-    The covariance between design points is estimated from R - 1 deviations: fewer than
-    ``MIN_REPLICATES_PER_DESIGN_POINT`` x n_design replicates give a warning (decision 37).
+    The factor is estimated from R - 1 deviations: fewer than ``MIN_REPLICATES`` replicates give a
+    warning (decision 44).
 
     With ``banks_only`` (``inputs.simulation_banks``: per-bank values for closure mocks, the noise
     coming from elsewhere) the kind must be ``banks``, there must be at least 2 of them, and the
@@ -1278,17 +1287,16 @@ def load_simulation_replicates(
     replicates, shape, attrs = _read_h5_cube(path, NOISE_REPLICATE_DATASETS, observable_ids, design_ids,
                                              "simulation replicates")
     kind, factor, se, z, far = _replicate_noise(path, replicates, attrs, values, design_ids, observable_ids,
-                                                banks_only=banks_only)
+                                                banks_only=banks_only, values_file=values_file)
     if not np.any(se > 0):
         _warn(f"{path}: all replicates agree; the training data are effectively deterministic")
     n, m, R = replicates.shape
-    minimum = MIN_REPLICATES_PER_DESIGN_POINT * n
+    minimum = MIN_REPLICATES
     if R < minimum and not banks_only:
         _warn(
-            f"{path}: {R} replicates for {n} design points. The noise covariance between design points is "
-            f"estimated from {R - 1} deviations, too few for {n} points: on the synthetic CRN example the "
-            "emulator was overconfident below about 3 replicates per design point (RMS z 1.2-1.5) and "
-            f"calibrated from there on. Use at least {minimum}, for example with a paired bootstrap"
+            f"{path}: {R} replicates. The noise factor is estimated from {R - 1} deviations, too few: on the "
+            "synthetic CRN example the emulator's covariance was overconfident with 10 banks (full chi2/m 1.9) "
+            f"and calibrated from 20. Use at least {minimum}, for example with a paired bootstrap"
         )
     info: dict[str, Any] = {
         "between_design_points": True,
@@ -1499,12 +1507,26 @@ def load_dataset(config: Config) -> Dataset:
         validation_points = load_validation_points(paths["validation_design"], paths["validation_simulations"],
                                                    paths["validation_replicates"], parameters, observable_ids)
     source_ids = source_design = source_simulations = source_se = None
+    source_corr = source_factor = source_replicates = source_info = None
     if "source_design" in paths:
         source_ids, source_design = load_design(paths["source_design"], [p for p in parameters if not p.is_scale],
                                                 role="source design")
+        source_from_replicates = "source_simulation_replicates" in paths
         source_simulations, source_se = load_simulations(paths["source_simulations"], source_ids, observable_ids,
-                                                         training_noise, role="source simulations",
-                                                         allow_constant=True)
+                                                         training_noise, replicates=source_from_replicates,
+                                                         role="source simulations", allow_constant=True)
+        if training_noise == "correlated_standard_errors":
+            source_corr, source_info = load_simulation_correlation(paths["source_simulation_correlation"],
+                                                                   observable_ids, source_ids)
+        elif source_from_replicates:
+            source_replicates = load_simulation_replicates(paths["source_simulation_replicates"], observable_ids,
+                                                           source_ids, source_simulations,
+                                                           values_file="source_simulations.csv")
+            source_se, source_factor = source_replicates.standard_error, source_replicates.noise_factor
+            source_info = source_replicates.info
+        elif training_noise == "design_correlated_standard_errors":
+            source_factor, source_info = load_simulation_noise_factor(paths["source_simulation_correlation"],
+                                                                      observable_ids, source_ids, source_se)
     return Dataset(
         parameters=parameters,
         design_ids=design_ids,
@@ -1525,6 +1547,10 @@ def load_dataset(config: Config) -> Dataset:
         source_design=source_design,
         source_simulations=source_simulations,
         source_simulation_se=source_se,
+        source_simulation_corr=source_corr,
+        source_simulation_noise_factor=source_factor,
+        source_simulation_replicates=source_replicates,
+        source_simulation_corr_info=source_info,
         source_counterparts=config.validation.source_counterparts,
         simulation_corr_info=simulation_corr_info,
         covariance_info=info,

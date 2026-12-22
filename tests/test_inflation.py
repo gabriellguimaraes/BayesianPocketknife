@@ -313,14 +313,14 @@ def test_closure_with_too_few_points_for_the_nested_cross_validation(example_dir
 # ----------------------------------------------------------------------------- the closure's linear check
 
 
-def _linear_setup(cov, error):
+def _linear_setup(cov, error, truth=(1.3, 0.4, 0.9)):
     """The scale-parameter stub problem at a truth, its simulated values off the prediction by ``error``."""
     stub = Stub(cov)
     prior = UniformPrior(["lam", "a", "mu"], (0.5, 0.0, 0.5), (2.0, 1.0, 2.0))
     powers = {"lam": np.array([0.0, 1.0, -1.0]), "mu": np.array([2.0, 0.0, 0.0])}
     dataset = SimpleNamespace(parameter_names=prior.names, measurement_cov=MEAS,
                               parameters=[SimpleNamespace(prior=d) for d in prior.distributions])
-    truth = np.array([1.3, 0.4, 0.9])
+    truth = np.array(truth, dtype=float)
     lam, a, mu = truth
     factors = np.array([mu**2, lam, 1 / lam])
     simulated = stub.predict([[a]]).mean[0] + error / factors
@@ -328,6 +328,20 @@ def _linear_setup(cov, error):
     problem = Problem(prior, stub, factors * simulated + draw, MEAS, scale_powers=powers)
     J = np.array([[0.0, mu**2, 2 * a * mu], [2 * a, 2 * lam, 0.0], [-(1 - a) / lam**2, -1 / lam, 0.0]])
     return problem, dataset, truth, simulated, draw, factors, J
+
+
+def test_linear_check_steps_a_scale_parameter_inside_its_support():
+    """A wide scale prior (lognormal, sigma 3: central 95 % width ~360) and a truth below the width-based
+    step: the step stays positive and the Jacobian is the exact one."""
+    from scipy import stats
+
+    from bayesian_pocketknife.closure import _linearized
+
+    problem, dataset, truth, _, _, _, J = _linear_setup(COV, np.zeros(3), truth=(0.02, 0.4, 0.9))
+    dataset.parameters[0] = SimpleNamespace(prior=stats.lognorm(s=3.0))
+    _, _, sigma, F, _, A = _linearized(problem, dataset, truth)
+    assert np.all(np.isfinite(F)) and np.all(np.isfinite(A))
+    np.testing.assert_allclose(F, J.T @ np.linalg.inv(sigma) @ J, rtol=1e-6)
 
 
 def test_linear_check_algebra():

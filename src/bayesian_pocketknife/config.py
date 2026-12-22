@@ -63,6 +63,11 @@ class InputsConfig(_Section):
     #: target fidelity, at which the analysis is made.
     source_design: str | None = None
     source_simulations: str | None = None
+    #: The source runs' training noise, as inputs.simulation_correlation and inputs.simulation_replicates are
+    #: the target's (same formats, the source design's IDs): their correlation between observables (CSV)
+    #: or noise factor (HDF5), or replicates from which BPK estimates it.
+    source_simulation_correlation: str | None = None
+    source_simulation_replicates: str | None = None
 
 
 class MultiFidelitySettings(_Section):
@@ -72,9 +77,8 @@ class MultiFidelitySettings(_Section):
     #: (Kennedy and O'Hagan).  nonlinear: target(x) = g(x, source(x)) (NARGP, Perdikaris et al. 2017;
     #: implementation emukit only).
     model: Literal["linear", "nonlinear"] = "linear"
-    #: builtin: BPK's own kernel on scikit-learn (training noise: deterministic or
-    #: independent_standard_errors).  emukit: Emukit's models (optional dependency,
-    #: pip install bayesian-pocketknife[emukit]; deterministic training data only).
+    #: builtin: BPK's own kernel on scikit-learn (every training-noise mode).  emukit: Emukit's models
+    #: (optional dependency, pip install bayesian-pocketknife[emukit]; deterministic training data only).
     implementation: Literal["builtin", "emukit"] = "builtin"
     #: Monte Carlo samples per prediction of the nonlinear model (Emukit's n_samples).
     samples: Annotated[int, Field(ge=10)] = 100
@@ -115,15 +119,11 @@ class PCAGPSettings(_Section):
         mf = self.multifidelity
         if mf is None:
             return self
-        supported = ("deterministic",) if mf.implementation == "emukit" else (
-            "deterministic", "independent_standard_errors")
-        if self.training_noise not in supported:
+        if mf.implementation == "emukit" and self.training_noise != "deterministic":
             raise ValueError(
-                f"training_noise {self.training_noise!r} is not supported with multifidelity emulation "
-                f"(implementation {mf.implementation}): use one of {list(supported)}"
-                + ("; Emukit's models take one noise level per fidelity, not per-point standard errors"
-                   if mf.implementation == "emukit" else "; noise correlated between observables or design "
-                   "points comes later (decision 43, phase 2)")
+                f"training_noise {self.training_noise!r} is not supported with multifidelity implementation "
+                "emukit: Emukit's models take one noise level per fidelity, not per-point standard errors; use "
+                "deterministic training data or implementation builtin"
             )
         return self
 
@@ -368,6 +368,33 @@ class Config(_Section):
             raise ValueError("closure.held_out_banks applies to design-point mocks; with closure.truths "
                              "'validation_points' the mocks' noise comes from their own replicates: remove it")
         multifidelity = self.emulator.settings.multifidelity
+        source_noise = [name for name in ("source_simulation_correlation", "source_simulation_replicates")
+                        if getattr(self.inputs, name) is not None]
+        if multifidelity is None and source_noise:
+            raise ValueError(f"{', '.join(f'inputs.{n}' for n in source_noise)} is given but emulator.settings."
+                             "multifidelity is not set; the source files go with multifidelity emulation only")
+        if multifidelity is not None:
+            if self.inputs.source_simulation_replicates is not None and noise != "design_correlated_standard_errors":
+                raise ValueError(
+                    f"inputs.source_simulation_replicates is given but emulator.settings.training_noise is {noise!r}; "
+                    "replicates are supported for 'design_correlated_standard_errors' only"
+                )
+            if len(source_noise) == 2:
+                raise ValueError("give either inputs.source_simulation_correlation or inputs."
+                                 "source_simulation_replicates, not both")
+            if correlated and not source_noise:
+                raise ValueError(
+                    f"emulator.settings.training_noise is {noise!r}, which both fidelities follow, but "
+                    "inputs.source_simulation_correlation is not given; supply the source runs' correlation file"
+                    + (" (or inputs.source_simulation_replicates)"
+                       if noise == "design_correlated_standard_errors" else "")
+                )
+            if not correlated and self.inputs.source_simulation_correlation is not None:
+                raise ValueError(
+                    "inputs.source_simulation_correlation is given but emulator.settings.training_noise is "
+                    f"{noise!r}; it is used with 'correlated_standard_errors' or 'design_correlated_standard_errors' "
+                    "only: remove the file entry"
+                )
         sources = [name for name in ("source_design", "source_simulations") if getattr(self.inputs, name) is not None]
         if multifidelity is not None and len(sources) < 2:
             missing = ", ".join(f"inputs.{n}" for n in ("source_design", "source_simulations") if n not in sources)
