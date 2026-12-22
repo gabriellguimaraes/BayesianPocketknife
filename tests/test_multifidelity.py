@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import shutil
 import warnings
@@ -26,7 +27,8 @@ from bayesian_pocketknife.multifidelity import (
     make_emulator,
 )
 from bayesian_pocketknife.runner import run_analysis
-from bayesian_pocketknife.validation import cross_validate
+from bayesian_pocketknife.sensitivity import sobol_bounds
+from bayesian_pocketknife.validation import cross_validate, posterior_coverage, validate_holdout
 
 from .conftest import ROOT, edit_yaml
 
@@ -67,6 +69,77 @@ def _gp(kernel, X, y, alpha=1e-10):
 
 def _level(X, level):
     return np.hstack([X, np.full((len(X), 1), float(level))])
+
+
+# --------------------------------------------------------------------------- the range it was trained on
+
+
+@pytest.fixture(scope="module")
+def narrow(mf):
+    """The example with its target runs on theta_1 in [0.2, 0.7] only; the source runs cover the prior."""
+    dataset = load_dataset(load_config(EXAMPLE / "config.yaml"))
+    target = dataset.design.copy()
+    target[:, 0] = 0.2 + 0.5 * target[:, 0]
+    training = dataclasses.replace(dataset.training_data(), design=target, outputs=mf.target_model(target))
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity=MultiFidelitySettings())
+    return dataclasses.replace(dataset, design=target), training, settings
+
+
+def test_extrapolation_is_judged_against_the_target_runs(narrow, tmp_path):
+    """Beyond the target runs the discrepancy is extrapolated, even where there are source runs."""
+    dataset, training, settings = narrow
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(settings, seed=1).fit(training)
+    lower, upper = emulator.training_bounds
+    np.testing.assert_array_equal(lower, training.design.min(axis=0))
+    np.testing.assert_array_equal(upper, training.design.max(axis=0))
+    both = np.vstack([training.design, training.source.design])
+    np.testing.assert_array_equal(emulator.input_bounds, [both.min(axis=0), both.max(axis=0)])
+
+    posterior = np.tile([[0.9, 1.0]], (50, 1))  # inside the source runs' range only
+    assert training.source.design[:, 0].max() > 0.9 > upper[0]
+    with pytest.warns(PocketknifeWarning, match="outside the emulator training bounds"):
+        assert posterior_coverage(posterior, dataset, emulator.training_bounds)["fraction_outside_training_bounds"] == 1
+    sobol = sobol_bounds(dataset, emulator).set_index("parameter")
+    assert (sobol.loc["theta_1", "lower"], sobol.loc["theta_1", "upper"]) == pytest.approx((lower[0], upper[0]))
+    assert emulator.metadata()["input_scaling"]["target_upper"] == upper.tolist()
+
+    emulator.save(tmp_path / "new")
+    np.testing.assert_array_equal(load_emulator(tmp_path / "new").training_bounds, [lower, upper])
+    for key in ("target_lower", "target_upper"):  # as saved before they were stored
+        del emulator._state[key]
+    emulator.save(tmp_path / "old")
+    with pytest.warns(PocketknifeWarning, match="saved without the range of its target runs"):
+        np.testing.assert_array_equal(load_emulator(tmp_path / "old").training_bounds, emulator.input_bounds)
+
+
+def test_held_out_points_beyond_the_target_runs_are_marked(narrow):
+    dataset, training, settings = narrow
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = validate_holdout(training, settings, 0.25, split_seed=2, fit_seed=1,
+                                  measurement_cov=dataset.measurement_cov)
+    held = result.by_point.set_index("design_id")["outside_training_bounds"]
+    rows = {i: x for i, x in zip(training.design_ids, training.design)}
+    kept = np.array([x for i, x in rows.items() if i not in held.index])
+    expected = {i: bool(np.any((rows[i] < kept.min(axis=0)) | (rows[i] > kept.max(axis=0)))) for i in held.index}
+    assert held.to_dict() == expected and any(expected.values()) and not all(expected.values())
+
+
+def test_the_comparison_with_the_target_runs_alone_is_without_inflation(narrow):
+    """An inflation factor belongs to the multifidelity emulator: applying it to one side only would favour it."""
+    dataset, training, settings = narrow
+    metrics = {}
+    for inflation in ("none", 4.0):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            metrics[inflation], _ = cross_validate(training, settings, folds=3, split_seed=1, fit_seed=2,
+                                                   measurement_cov=dataset.measurement_cov, inflation=inflation)
+    key = "likelihood_chi2_per_observable"
+    assert metrics[4.0][key] != pytest.approx(metrics["none"][key], rel=1e-3)
+    assert metrics[4.0]["multifidelity"] == pytest.approx(metrics["none"]["multifidelity"])
+    assert metrics[4.0]["multifidelity"][key] == pytest.approx(metrics["none"][key])
 
 
 # --------------------------------------------------------------------------- the kernel

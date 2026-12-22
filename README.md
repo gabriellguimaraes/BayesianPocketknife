@@ -700,8 +700,13 @@ design point with an emulator fitted without its fold. For each point it compute
 likelihood χ² per observable that the point's simulated outputs would produce as data at the
 true parameters, using the likelihood's own covariance:
 - the measurement covariance;
-- the emulator covariance, if `emulator_uncertainty` is on;
+- the emulator covariance, if `emulator_uncertainty` is on, times the factor
+  `likelihood.emulator_inflation` applies;
 - the point's own simulation noise.
+
+With a factor other than 1, the summary and `metrics.json` (`without_inflation`) also give the
+value without it. A `cross_validated` factor comes from these same points, so the check with it
+is not independent: use `bpk closure` to confirm the calibration.
 
 **Reading the result.**
 - **1** means the emulator error is as large as the likelihood assumes.
@@ -822,6 +827,10 @@ Consequences:
 Predictions use the target runs' mean. The truncation covariance comes from the target runs'
 residuals outside the basis. `pca_components` is checked against the number of target runs.
 
+**Extrapolation.** The discrepancy between the models is learned from the target runs, so beyond
+their range it is extrapolated even where there are source runs. The checks for posterior samples
+and held-out points outside the training bounds, and the Sobol ranges, use the target runs' range.
+
 **Validation.** The holdout and the cross-validation hold out target points:
 - **Counterparts.** By default (`validation.source_counterparts: drop`), the source run at a
   held-out point's parameters is held out too. The point is then predicted as a new parameter
@@ -875,8 +884,8 @@ Three questions, answered at the end of every `bpk run` (`sensitivity.enabled`) 
   (Sobol' sequences) and computes the indices with bootstrap confidence intervals.
   - The model is the emulator mean times the scale factors.
   - Parameters are drawn from their priors. Emulated parameters are restricted to the
-    emulator's training bounds (the prior truncated there); the prior probability removed
-    is reported.
+    emulator's training bounds (the prior truncated there; with multifidelity, the target
+    runs' range); the prior probability removed is reported.
 - **What's reported:**
   - indices for each observable and each principal component;
   - for each observable group and for `all`: the observables' indices, weighted by their

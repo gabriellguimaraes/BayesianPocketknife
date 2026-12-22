@@ -495,6 +495,8 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "source_design_ids": tuple(training.source.design_ids),
             "input_lower": prep["lower"],
             "input_upper": prep["upper"],
+            "target_lower": np.min(training.design, axis=0),
+            "target_upper": np.max(training.design, axis=0),
             "output_mean": prep["mean_T"],
             "source_output_mean": prep["mean_S"],
             "output_scale": prep["y_scale"],
@@ -546,6 +548,18 @@ class MultiFidelityEmulator(PCAGPEmulator):
         return gp, describe_autoregressive_gp(gp, j, seed, parameter_names, optimizer.runs)
 
     # ------------------------------------------------------------------ prediction
+
+    @property
+    def training_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """The range of the target runs.  The source runs may reach further (``input_bounds`` covers both),
+        but there the discrepancy between the fidelities is extrapolated."""
+        state = self._require_fitted()
+        if "target_lower" not in state:
+            warnings.warn("this multifidelity emulator was saved without the range of its target runs: the "
+                          "extrapolation checks use the range of the target and source runs together. Fit it "
+                          "again to check against the target runs", PocketknifeWarning, stacklevel=2)
+            return self.input_bounds
+        return np.array(state["target_lower"], dtype=float), np.array(state["target_upper"], dtype=float)
 
     def _gp_location(self, unit_X: np.ndarray) -> np.ndarray:
         """Prediction points are at the target fidelity: the scaled parameters and the fidelity column 1."""
@@ -607,7 +621,10 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "method": "training_bounds",
                 "lower": state["input_lower"].tolist(),
                 "upper": state["input_upper"].tolist(),
-                "note": "bounds of the target and source designs together; fixed at fit time",
+                "target_lower": [float(v) for v in state.get("target_lower", [])] or None,
+                "target_upper": [float(v) for v in state.get("target_upper", [])] or None,
+                "note": "lower, upper: bounds of the target and source designs together, fixed at fit time. "
+                "target_lower, target_upper: the target runs' alone, beyond which the emulator extrapolates",
             },
             "output_scaling": {
                 "method": self.settings.output_scaling,

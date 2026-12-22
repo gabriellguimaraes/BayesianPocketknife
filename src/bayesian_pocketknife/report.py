@@ -385,7 +385,8 @@ def _section_coverage(record: RunRecord) -> list[str]:
     if record.posterior_coverage is not None:
         pc = record.posterior_coverage
         lines.append(
-            f"Posterior samples outside the emulator training bounds: "
+            f"Posterior samples outside the emulator training bounds"
+            + (" (the target runs')" if record.dataset.source_design is not None else "") + ": "
             f"{_fmt(pc['fraction_outside_training_bounds'], 3)}."
         )
     return lines + [""]
@@ -546,10 +547,15 @@ def _section_validation(record: RunRecord) -> list[str]:
         lines.append(f"- Note: {note}.")
     if "cross_validation" in v:
         cv = v["cross_validation"]
+        plain = cv.get("without_inflation")
+        inflated = "" if plain is None else (
+            f", with the emulator covariance multiplied by {_fmt(cv['emulator_inflation']['applied'], 3)} as in the "
+            f"likelihood; without it {_fmt(plain['likelihood_chi2_per_observable'], 3)}, excess z = "
+            f"{_fmt(plain['excess_z'], 2)}")
         lines.append(
             f"- Cross-validation ({cv['folds']} folds, all {cv['n_points']} points): expected likelihood "
             f"chi2/m at the true parameters = {_fmt(cv['likelihood_chi2_per_observable'], 3)} (1 if the "
-            f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)})"
+            f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)}{inflated})"
             + (". **Posteriors are likely overconfident; check with `bpk closure`.**" if "warning" in cv else ".")
         )
         inflation = cv.get("emulator_inflation") or {}
@@ -589,7 +595,8 @@ def _section_validation(record: RunRecord) -> list[str]:
                 f"({mf['points_better_with_source']} of {mf['n_points']} points better with the source runs; "
                 f"paired log-ratio z = {_fmt(mf['log_ratio_z'], 2)}), likelihood "
                 f"chi2/m {_fmt(mf['likelihood_chi2_per_observable'], 3)} against "
-                f"{_fmt(mf['target_only_likelihood_chi2_per_observable'], 3)}: "
+                f"{_fmt(mf['target_only_likelihood_chi2_per_observable'], 3)}"
+                + ("" if plain is None else ", both without inflation") + ": "
                 + (f"**{mf['verdict']}**." if "warning" in mf else f"{mf['verdict']}.")
             )
         if "caveat" in cv:

@@ -55,6 +55,8 @@ THRESHOLDS = {
 #: Range searched for the emulator-covariance inflation factor; an estimate at an end means "at most"
 #: or "at least" that value.
 INFLATION_BRACKET = (1e-2, 1e2)
+#: Column of the cross-validation table with chi2/m at factor 1, present when the likelihood applies another.
+UNINFLATED_CHI2 = "uninflated_likelihood_chi2_per_observable"
 #: Relative step of the finite-difference Jacobian, as a fraction of each input's training range.
 JACOBIAN_STEP = 1e-4
 #: Singular values of the whitened Jacobian below this fraction of the largest are dropped (parameters
@@ -308,9 +310,9 @@ class DirectionTerms:
 def _prediction_jacobian(emulator: PCAGPEmulator, X: np.ndarray, noise_factor: np.ndarray | None,
                          mean: np.ndarray, scale_powers: Mapping[str, np.ndarray]) -> np.ndarray:
     """(n, m, p): central differences of the emulator mean in the emulated parameters (steps of
-    JACOBIAN_STEP times the training range, the noise factor held fixed), then one column per scale
+    JACOBIAN_STEP times the input range, the noise factor held fixed), then one column per scale
     parameter, power * mean (the derivative in its log at 1)."""
-    lower, upper = emulator.training_bounds
+    lower, upper = emulator.input_bounds
     h = JACOBIAN_STEP * (upper - lower)
     n, d = X.shape
     shifted = np.concatenate([X + sign * h[j] * np.eye(d)[j] for j in range(d) for sign in (1.0, -1.0)])
@@ -406,6 +408,27 @@ def applied_emulator_inflation(setting: str | float, cv_metrics: Mapping[str, An
     return 1.0 if estimate is None else max(1.0, float(estimate))
 
 
+def _likelihood_chi2(e: np.ndarray, S: np.ndarray, C: np.ndarray) -> dict[str, float]:
+    """One point's expected likelihood chi2 per observable at the true parameters, for the error ``e`` of the
+    prediction and its assumed covariance ``S``, and the part that tests S: with A = (C + S)^-1,
+    e^T A e, its expectation tr(A S) and its Gaussian variance."""
+    A = np.linalg.inv(C + S)
+    AS = A @ S
+    return {
+        "likelihood_chi2_per_observable": float((np.trace(A @ C) + e @ A @ e) / len(e)),
+        "emulator_term_observed": float(e @ A @ e),
+        "emulator_term_expected": float(np.trace(AS)),
+        "emulator_term_variance": float(2 * np.trace(AS @ AS)),
+    }
+
+
+def _likelihood_chi2_excess(table: pd.DataFrame, m: int) -> tuple[float, float | None]:
+    """chi2/m over the points (1 + the excess per observable) and the excess's z (None without assumed spread)."""
+    excess = float(table["emulator_term_observed"].sum() - table["emulator_term_expected"].sum())
+    sd = float(np.sqrt(table["emulator_term_variance"].sum()))
+    return 1.0 + excess / (len(table) * m), (excess / sd if sd > 0 else None)
+
+
 def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
                            scale_powers, noise_split: bool = False):
     """Fit one emulator per fold and predict its points; returns the per-point table rows, the
@@ -449,16 +472,11 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
                 S = prediction.cov[j] if emulator_uncertainty else noise_part[j]
             else:
                 S = noise[i] + (prediction.cov[j] if emulator_uncertainty else 0.0)
-            A = np.linalg.inv(C + S)
             e = training.outputs[i] - prediction.mean[j]
-            AS = A @ S
             rows.append({
                 "design_id": ids[i],
                 "fold": k,
-                "likelihood_chi2_per_observable": (np.trace(A @ C) + e @ A @ e) / m,
-                "emulator_term_observed": float(e @ A @ e),
-                "emulator_term_expected": float(np.trace(AS)),
-                "emulator_term_variance": float(2 * np.trace(AS @ AS)),
+                **_likelihood_chi2(e, S, C),
                 "squared_error_over_training_variance": float(np.mean((e / spread) ** 2)),
             })
             if emulator_uncertainty:
@@ -484,7 +502,8 @@ def _target_only_comparison(training, settings, folds, split_seed, fit_seed, mea
     Paired over design points: the log ratio of their squared errors (over the training variance, mean
     over observables), whose mean over points, over its standard error, is the test statistic; the
     log keeps a few large errors from swamping the comparison.  A significant excess is negative
-    transfer, and warned about.  Adds the target-only errors to ``table`` (as a column)."""
+    transfer, and warned about.  Adds the target-only errors to ``table`` (as a column).  chi2/m is without
+    inflation on both sides: the factor applied belongs to the multifidelity emulator."""
     rows = _cross_validation_pass(training.without_source(), target_only_settings(settings), folds, split_seed,
                                   fit_seed, measurement_cov, emulator_uncertainty, {})[0]
     alone = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
@@ -507,14 +526,15 @@ def _target_only_comparison(training, settings, folds, split_seed, fit_seed, mea
         "log_ratio_z": z,
         "points_better_with_source": int(np.sum(log_ratio < 0)),
         "n_points": n,
-        "likelihood_chi2_per_observable": float(table["likelihood_chi2_per_observable"].mean()),
+        "likelihood_chi2_per_observable": float(
+            table[UNINFLATED_CHI2 if UNINFLATED_CHI2 in table else "likelihood_chi2_per_observable"].mean()),
         "target_only_likelihood_chi2_per_observable": float(alone["likelihood_chi2_per_observable"].mean()),
         "note": "the same folds, fitted with and without the source runs (held-out target points' source "
         "counterparts " + ("dropped" if training.drop_source_counterparts else "kept") + "). Per point, the "
         "squared error over the training variance (mean over observables). error_ratio: RMS error with over "
         "without the source runs; typical_error_ratio: the same from the geometric mean of the per-point "
         "ratios; log_ratio_z: the mean per-point log ratio over its standard error (negative: the source runs "
-        "help). Points share their fold's emulator, so z is approximate",
+        "help). Points share their fold's emulator, so z is approximate. chi2/m: both without inflation",
     }
     if z is not None and z >= bound:
         out["verdict"] = "negative transfer"
@@ -578,10 +598,10 @@ def cross_validate(
 
     For every design point, predicted by an emulator fitted without its fold, with
     A = (C_meas + S)^-1 and S the covariance the likelihood assigns to (simulation - emulator mean)
-    (emulator covariance if included, plus the point's own simulation noise), the expected likelihood
-    chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a calibrated emulator its mean over
-    points is m (chi2/m = 1); an excess means the likelihood is too narrow there and the posterior is
-    likely overconfident.  Scale parameters are taken at 1.
+    (emulator covariance if included, times the inflation factor applied, plus the point's own simulation
+    noise), the expected likelihood chi2 at the true parameters is tr(A C_meas) + e^T A e.  Under a
+    calibrated emulator its mean over points is m (chi2/m = 1); an excess means the likelihood is too
+    narrow there and the posterior is likely overconfident.  Scale parameters are taken at 1.
 
     The same predictions also give the emulator-covariance inflation factor (decision 40,
     ``metrics["emulator_inflation"]``): the factor a on the emulator covariance at which the errors,
@@ -589,7 +609,9 @@ def cross_validate(
     prediction in, match their expected chi2.  chi2/m averages over all m observables and hides an
     excess in those few directions, which is what makes posteriors overconfident.  ``inflation`` is
     likelihood.emulator_inflation: the factor applied is recorded, and with 'none' a large,
-    significant estimate raises a warning.
+    significant estimate raises a warning.  When the factor applied is not 1, chi2/m and its warning use
+    it, and ``metrics["without_inflation"]`` holds the values at 1.  A cross-validated factor comes from
+    these same points, so chi2/m at it is not an independent check of the factor.
 
     With training noise correlated between design points, a point's noise is correlated with the
     noise of the other folds, so the emulator predicts the point's noisy value given them, and S is
@@ -603,13 +625,23 @@ def cross_validate(
     rows, terms, term_folds, ignored, split = _cross_validation_pass(
         training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
         dict(scale_powers or {}), noise_split=True)
-    table = pd.DataFrame(rows).sort_values("design_id").reset_index(drop=True)
-    excess = float(table["emulator_term_observed"].sum() - table["emulator_term_expected"].sum())
-    sd = float(np.sqrt(table["emulator_term_variance"].sum()))
-    # No assumed spread at all (deterministic data, emulator uncertainty off): any excess is significant.
-    z = excess / sd if sd > 0 else None
+    inflation_metrics = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation)
+    applied = inflation_metrics["applied"]
+    table = pd.DataFrame(rows)
+    without_inflation = None
+    if applied != 1.0:  # the emulator uncertainty is then in the likelihood: one term per row, in order
+        chi2, z = _likelihood_chi2_excess(table, m)
+        without_inflation = {"likelihood_chi2_per_observable": chi2, "excess_z": z}
+        table[UNINFLATED_CHI2] = table["likelihood_chi2_per_observable"]
+        inflated = pd.DataFrame([
+            _likelihood_chi2(t.residual, applied * t.emulator_cov + (0.0 if t.other_cov is None else t.other_cov), C)
+            for t in terms
+        ])
+        table[inflated.columns] = inflated
+    table = table.sort_values("design_id").reset_index(drop=True)
+    # z None: no assumed spread at all (deterministic data, emulator uncertainty off): any excess is significant.
+    chi2, z = _likelihood_chi2_excess(table, m)
     significant = z is None or z >= THRESHOLDS["cv_likelihood_chi2_excess_z_min"]
-    chi2 = 1.0 + excess / (n * m)
     worst = table.nlargest(min(3, n), "likelihood_chi2_per_observable")
     metrics: dict[str, Any] = {
         "folds": folds,
@@ -619,20 +651,24 @@ def cross_validate(
         "largest_points": dict(zip(worst["design_id"], worst["likelihood_chi2_per_observable"].round(3))),
         "emulator_uncertainty_in_likelihood": emulator_uncertainty,
         "note": "mean over design points (each predicted without its fold) of the likelihood chi2 per "
-        "observable expected at the true parameters, in the likelihood's covariance; 1 if the emulator "
-        "error is as large as the likelihood assumes. z: significance of the excess (Gaussian errors). "
-        "Scale parameters at 1",
+        "observable expected at the true parameters, in the likelihood's covariance (the emulator's times the "
+        "inflation factor applied); 1 if the emulator error is as large as the likelihood assumes. z: "
+        "significance of the excess (Gaussian errors). Scale parameters at 1",
     }
+    if without_inflation is not None:
+        metrics["without_inflation"] = without_inflation
     if chi2 - 1 > THRESHOLDS["cv_likelihood_chi2_excess_max"] and significant:
         z_text = "" if z is None else f" (excess z = {z:.1f})"
         metrics["warning"] = (
-            f"cross-validated emulator errors are larger than the likelihood assumes: expected likelihood "
+            f"cross-validated emulator errors are larger than the likelihood assumes"
+            + ("" if applied == 1.0 else f", even with the emulator covariance multiplied by {applied:.3g}")
+            + f": expected likelihood "
             f"chi2/m at the true parameters is {chi2:.2f} instead of 1{z_text}; posteriors are "
             "likely overconfident. Common with few design points per parameter; check with `bpk closure`"
             + ("" if emulator_uncertainty else ", or include the emulator uncertainty in the likelihood")
         )
         _warn(metrics["warning"])
-    metrics["emulator_inflation"] = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation)
+    metrics["emulator_inflation"] = inflation_metrics
     if split is not None:
         metrics["emulator_inflation"]["shared_noise"] = _noise_model_split(split, term_folds, C, folds)
     if training.source is not None:
@@ -895,15 +931,16 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
             "the range of S"
         )
 
-    lower, upper = emulator.training_bounds
+    lower, upper = emulator.input_bounds
     unit_train = (train.design - lower) / (upper - lower)
     unit_test = (test.design - lower) / (upper - lower)
+    lowest, highest = emulator.training_bounds
     nn_distance = cKDTree(unit_train).query(unit_test)[0]
     by_point = pd.DataFrame(
         {
             "design_id": test.design_ids,
             "nearest_training_distance_unit": nn_distance,
-            "outside_training_bounds": np.any((unit_test < 0) | (unit_test > 1), axis=1),
+            "outside_training_bounds": np.any((test.design < lowest) | (test.design > highest), axis=1),
             "retained_component_chi2": component_z2.sum(axis=1),
             "truncation_energy_standardized": energy,
         }
@@ -1056,7 +1093,8 @@ def design_coverage(dataset: Dataset, rng: np.random.Generator, n_samples: int =
 
 
 def posterior_coverage(samples: np.ndarray, dataset: Dataset, training_bounds) -> dict[str, Any]:
-    """Fraction of posterior samples outside the emulator's training bounds, and distance to design.
+    """Fraction of posterior samples outside the emulator's training bounds (with multifidelity, the target
+    runs'), and distance to design.
 
     ``samples`` hold all parameters; only the emulated ones are checked (scale parameters are not
     emulator inputs).

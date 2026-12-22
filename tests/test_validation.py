@@ -12,6 +12,7 @@ from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.errors import ConfigError, PocketknifeWarning
 from bayesian_pocketknife.validation import (
     THRESHOLDS,
+    UNINFLATED_CHI2,
     check_cross_validation_feasible,
     cross_validate,
     design_coverage,
@@ -147,6 +148,48 @@ def test_cross_validation_recomputed_for_one_point(dataset):
     e = training.outputs[i] - prediction.mean[0]
     expected = (np.trace(A @ C) + e @ A @ e) / dataset.n_observable
     assert row["likelihood_chi2_per_observable"] == pytest.approx(expected, rel=1e-8)
+
+
+def test_the_overconfidence_check_uses_the_inflation_the_likelihood_applies(dataset):
+    """Few design points: the emulator error exceeds its covariance.  Inflating the covariance in the likelihood
+    lowers chi2/m, recomputed here with S = factor x the emulator covariance, and ends the warning."""
+    from bayesian_pocketknife.emulator import PCAGPEmulator
+
+    training = dataset.training_data().subset(list(dataset.design_ids)[:12])
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1)
+    C = np.asarray(dataset.measurement_cov)
+
+    def run(inflation):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            metrics, table = cross_validate(training, settings, folds=4, split_seed=3, fit_seed=4,
+                                            measurement_cov=C, inflation=inflation)
+        return metrics, table, [str(w.message) for w in caught if "than the likelihood assumes" in str(w.message)]
+
+    plain, plain_table, plain_caught = run("none")
+    assert len(plain_caught) == 1 and "warning" in plain and "multiplied" not in plain["warning"]
+    assert "without_inflation" not in plain and UNINFLATED_CHI2 not in plain_table
+
+    weak, _, weak_caught = run(1.05)  # not enough: still flagged, saying what was applied
+    assert len(weak_caught) == 1 and "multiplied by 1.05" in weak["warning"]
+
+    factor = 50.0
+    metrics, table, caught = run(factor)
+    key = "likelihood_chi2_per_observable"
+    assert not caught and "warning" not in metrics
+    assert metrics[key] < weak[key] < plain[key]
+    assert metrics["without_inflation"] == {key: pytest.approx(plain[key]), "excess_z": pytest.approx(plain["excess_z"])}
+    np.testing.assert_allclose(table[UNINFLATED_CHI2], plain_table[key])
+    assert metrics[key] == pytest.approx(table[key].mean())
+
+    row = table.iloc[7]
+    emulator = PCAGPEmulator(settings, seed=int(np.random.SeedSequence(4).generate_state(4)[row["fold"]]))
+    emulator.fit(training.subset(table.loc[table["fold"] != row["fold"], "design_id"].tolist()))
+    i = list(training.design_ids).index(row["design_id"])
+    prediction = emulator.predict(training.design[i:i + 1])
+    A = np.linalg.inv(C + factor * prediction.cov[0])
+    e = training.outputs[i] - prediction.mean[0]
+    assert row[key] == pytest.approx((np.trace(A @ C) + e @ A @ e) / dataset.n_observable, rel=1e-8)
 
 
 def test_ignored_emulator_error_is_flagged(dataset):

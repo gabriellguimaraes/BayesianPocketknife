@@ -499,8 +499,8 @@ Limits (decision 43, phases 1 and 2):
 | `inference/posterior_samples.csv` | Samples after burn-in and thinning: `step, walker, <parameters>, log_prob, log_likelihood` |
 | `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
 | `inference/diagnostics.json` | `flags` (list of strings), `autocorrelation_time`, `effective_sample_size`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
-| `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` |
-| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation`, with `emulator_inflation` (`factor`, `factor_se`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
+| `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` (multifidelity: of the target runs) |
+| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor`, `factor_se`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
 | `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |
 | `coverage.json` | Prior support against design coverage (`prior_fraction_far_from_design`) |
 | `predictions/posterior_predictive.csv` | Per observable and `level` (`emulator_mean`, `latent`, `replicate`): mean, sd, quantiles, `measured`, `measurement_sd` |
@@ -590,7 +590,8 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   than the design makes the emulator extrapolate (see `coverage.json`, `extrapolation.json`).
 - **Small designs give overconfident posteriors.** GP hyperparameters are plug-in estimates.
   With 15 points for 2 parameters, joint 95% regions held the truth 88% of the time. The
-  cross-validation check warns when `likelihood_chi2_per_observable` > 1.10 with excess z ≥ 3.
+  cross-validation check warns when `likelihood_chi2_per_observable` (with the inflation the
+  likelihood applies) > 1.10 with excess z ≥ 3.
 - **χ²/m ≈ 1 does not prove the emulator error is right where it matters.** It averages over
   all observables; the posterior feels only the few directions the parameters move the
   prediction in. In a 50-point, 7-parameter application χ²/m was 1.014 while the error along

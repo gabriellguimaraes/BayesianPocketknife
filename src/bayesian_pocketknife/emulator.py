@@ -487,9 +487,15 @@ class PCAGPEmulator:
         return self._require_fitted()["observable_ids"]
 
     @property
-    def training_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+    def input_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """The bounds that scale the inputs to the unit box."""
         state = self._require_fitted()
         return state["input_lower"].copy(), state["input_upper"].copy()
+
+    @property
+    def training_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        """The range of the design points it was fitted on: outside it, the emulator extrapolates."""
+        return self.input_bounds
 
     @property
     def pca(self) -> PCA:
