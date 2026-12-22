@@ -21,6 +21,7 @@ from bayesian_pocketknife.data import (
     TrainingData,
     load_dataset,
     load_simulation_replicates,
+    read_saved_table,
 )
 from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeWarning
@@ -253,7 +254,7 @@ def test_identical_replicates_have_no_noise(crn, tmp_path, replicates):
     out = tmp_path / "same"
     crn.write_example(out, replicates=replicates)
     designs, observables, _, _ = _read(out / "simulation_replicates.h5")
-    table = pd.read_csv(out / "simulations.csv")
+    table = read_saved_table(out / "simulations.csv")
     values = table.set_index(["design_id", "observable_id"])["value"]
     same = np.array([[np.full(replicates, values[d, o]) for o in observables] for d in designs])
     _write(out / "simulation_replicates.h5", designs, observables, same)

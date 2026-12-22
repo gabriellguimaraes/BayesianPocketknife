@@ -13,7 +13,7 @@ import pytest
 
 from bayesian_pocketknife.closure import LEVELS, linear_check, run_closure
 from bayesian_pocketknife.config import PCAGPSettings, load_config
-from bayesian_pocketknife.data import load_dataset
+from bayesian_pocketknife.data import load_dataset, read_saved_table
 from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.errors import ConfigError, PocketknifeWarning
 from bayesian_pocketknife.likelihood import Problem, UniformPrior, gaussian_loglike
@@ -293,7 +293,7 @@ def test_closure_estimates_each_mock_emulators_own_factor(example_dir, tmp_path)
     estimates = {e["fold"]: e for e in info["emulators"]}
     assert all(e["applied"] == max(1.0, e["estimate"]) for e in estimates.values())
     assert len({e["estimate"] for e in estimates.values()}) == 5  # one nested cross-validation per fold
-    mocks = pd.read_csv(record.run_dir / "closure" / "mocks.csv")
+    mocks = read_saved_table(record.run_dir / "closure" / "mocks.csv")
     assert (mocks["emulator_inflation"] == mocks["fold"].map(lambda k: estimates[k]["applied"])).all()
     summary = (record.run_dir / "summary.md").read_text()
     assert "cross-validated factor" in summary and "## Linear check" in summary

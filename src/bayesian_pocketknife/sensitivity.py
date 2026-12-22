@@ -50,7 +50,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config, SensitivityConfig, load_config
-from .data import Dataset, load_dataset
+from .data import Dataset, load_dataset, read_saved_table
 from .errors import ConfigError, PocketknifeWarning
 from .jsonio import json_text
 
@@ -1041,7 +1041,7 @@ def run_sensitivity(
                 raise ConfigError(f"{run_dir} is not a run directory (no config/resolved.yaml)")
             _check_source_run(run_dir)
             config = load_config(resolved, output_root)
-            table = pd.read_csv(run_dir / "inference" / "posterior_samples.csv")
+            table = read_saved_table(run_dir / "inference" / "posterior_samples.csv")
             dataset = load_dataset(config)
             samples = table[list(dataset.parameter_names)].to_numpy()
         else:

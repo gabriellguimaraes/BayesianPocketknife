@@ -557,6 +557,15 @@ def _read_table(
     return table
 
 
+# pandas 3 reads every number exactly, and deprecates the option pandas 2 needs for it.
+_EXACT_NUMBERS = {} if int(pd.__version__.split(".")[0]) >= 3 else {"float_precision": "round_trip"}
+
+
+def read_saved_table(path: Path, **options: Any) -> pd.DataFrame:
+    """A CSV table that BPK wrote, with the very numbers that were saved."""
+    return pd.read_csv(path, **_EXACT_NUMBERS, **options)
+
+
 def _id_column(table: pd.DataFrame, column: str, path: Path) -> list[str]:
     values = [str(v) for v in table[column]]
     empty = [i + 2 for i, v in enumerate(values) if v == ""]

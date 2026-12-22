@@ -6,10 +6,11 @@ import shutil
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from bayesian_pocketknife.config import load_config
-from bayesian_pocketknife.data import load_dataset
+from bayesian_pocketknife.data import load_dataset, read_saved_table
 from bayesian_pocketknife.errors import InputError, PocketknifeWarning
 
 from .conftest import EXAMPLE, edit_text, edit_yaml
@@ -282,6 +283,17 @@ def test_numbers_are_parsed_exactly(example_dir):
     assert _parse_float(" 2.5e-3 ") == 2.5e-3
     for text in ["1_000", "1,5", "", "abc", "0x1p3"]:
         assert np.isnan(_parse_float(text)), text
+
+
+def test_saved_tables_are_read_back_exactly(tmp_path):
+    """pandas 2's default is off by up to 5e-13; the option that prevents it is deprecated in pandas 3."""
+    values = np.random.default_rng(5).random(2000) * 10
+    pd.DataFrame({"design_id": "007", "value": values}).to_csv(tmp_path / "table.csv", index=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        table = read_saved_table(tmp_path / "table.csv", dtype={"design_id": str})
+    np.testing.assert_array_equal(table["value"].to_numpy(), values)
+    assert set(table["design_id"]) == {"007"}
 
 
 def test_thousands_separators_are_rejected(example_dir):

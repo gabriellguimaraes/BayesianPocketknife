@@ -23,7 +23,7 @@ from scipy.linalg import block_diag, solve_triangular, svd
 from scipy.spatial import cKDTree
 
 from .config import PCAGPSettings
-from .data import Dataset, TrainingData, ValidationPoints
+from .data import Dataset, TrainingData, ValidationPoints, read_saved_table
 from .emulator import (
     PCAGPEmulator,
     Prediction,
@@ -242,8 +242,7 @@ class ValidationResult:
                                 component_mean=arrays["component_mean"], component_var=arrays["component_var"])
 
         def table(name: str) -> pd.DataFrame:
-            return pd.read_csv(directory / name, dtype={"design_id": str, "observable_id": str},
-                               float_precision="round_trip")
+            return read_saved_table(directory / name, dtype={"design_id": str, "observable_id": str})
 
         cross_validation = directory / "cross_validation.csv"
         return cls(
