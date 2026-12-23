@@ -356,6 +356,26 @@ CRN_MF = dict(pca_components=3, optimizer_restarts=1, training_noise="design_cor
               multifidelity={"model": "linear"})
 
 
+def test_independent_target_runs_beside_a_source_with_common_random_numbers(mf):
+    """One noise mode serves both fidelities, so independent target runs come with a block-diagonal factor: the
+    noise term is computed from the target runs' own covariances, and equals the whole factor's."""
+    training = _bank_runs(mf, 20, shared=False, rep=0)
+    n, m = training.outputs.shape
+    factor = np.zeros((n, m, n * m))
+    for i in range(n):
+        factor[i, :, i * m:(i + 1) * m] = np.diag(training.output_se[i])
+    training = dataclasses.replace(training, output_noise_factor=factor)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(PCAGPSettings(**CRN_MF), seed=1).fit(training)
+    state, points = emulator._state, mf.latin_hypercube(6, 3)
+    assert state["noise_own_covariances"].shape == (n, m, m)
+    fast, fast_marginal = emulator.predict(points), emulator.predict_marginal(points)
+    state["noise_own_covariances"] = None
+    np.testing.assert_allclose(fast.cov, emulator.predict(points).cov, rtol=1e-10)
+    np.testing.assert_allclose(fast_marginal[1], emulator.predict_marginal(points)[1], rtol=1e-10)
+
+
 def test_common_random_numbers_at_both_fidelities(mf):
     """Each fidelity's realized output is emulated with its own learned independent noise; the latent target
     prediction adds the target runs' realized noise, a target simulation sharing the training random numbers

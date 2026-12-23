@@ -567,9 +567,12 @@ class PCAGPEmulator:
         """Phi(x), (n, m, r) in standardized units: the training noise factor averaged over the design
         points near each point (Gaussian kernel weights, length scales chosen by leave-one-out, see
         :func:`_factor_length_scales`), an estimate of the shared noise at x."""
+        return np.einsum("pi,ilr->plr", self._factor_weights(unit_X), self._require_fitted()["noise_factor_train"])
+
+    def _factor_weights(self, unit_X: np.ndarray) -> np.ndarray:
+        """Weights (n, n_train) of the design points' noise factors in Phi(x)."""
         state = self._require_fitted()
-        weights = _kernel_weights(state["noise_train_inputs"], unit_X, state["factor_length_scales"])
-        return np.einsum("pi,ilr->plr", weights, state["noise_factor_train"])
+        return _kernel_weights(state["noise_train_inputs"], unit_X, state["factor_length_scales"])
 
     def _component_predictions(self, unit_X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """GP predictive means and variances of the retained scores at scaled points, each (n, k)."""
@@ -601,6 +604,11 @@ class PCAGPEmulator:
         diagonal (n, m) for "var", or (latent only) the scores' xi coefficients W_j Phi (n, k, r) for
         "coefficients".  Phi (n m r numbers) is never held for all points: they are processed in
         chunks, so many points with a high-rank factor fit in memory.
+
+        When no two design points share a column of the factor (independent runs given in this format, for
+        example beside source runs with common random numbers), the cross terms of Phi Phi^T are zero and it
+        is sum_i w_i(x)^2 F_i F_i^T: the design points' own covariances (``noise_own_covariances``) give it
+        without the factor, whose rank then grows with the design.
         """
         state = self._require_fitted()
         u, v = self._component_predictions(unit_X)
@@ -620,10 +628,17 @@ class PCAGPEmulator:
         r = state["noise_rank"]
         shapes = {"cov": (n, m, m), "var": (n, m), "coefficients": (n, k, r)}
         noise = np.empty(shapes[output])
-        # Per point: Phi (m x r), and the distances to the training points (n_train x n_parameter).
-        chunk = max(1, SHARED_CHUNK_ELEMENTS // max(m * r, state["noise_train_inputs"].size))
+        own = state.get("noise_own_covariances") if output != "coefficients" else None
+        if own is not None and output == "var":
+            own = np.einsum("ill->il", own)
+        # Per point: Phi (m x r) unless it is not needed, and the distances to the training points
+        # (n_train x n_parameter).
+        chunk = max(1, SHARED_CHUNK_ELEMENTS // max(m * r if own is None else 1, state["noise_train_inputs"].size))
         for start in range(0, n, chunk):
             rows = slice(start, start + chunk)
+            if own is not None:
+                noise[rows] = np.tensordot(self._factor_weights(unit_X[rows]) ** 2, own, axes=1)
+                continue
             Phi = self._local_factor(unit_X[rows])
             if output == "cov":
                 noise[rows] = np.einsum("plr,pqr->plq", Phi, Phi)
@@ -1219,6 +1234,14 @@ def _factor_length_scales(unit_X: np.ndarray, F: np.ndarray) -> tuple[np.ndarray
     return np.exp(best), float(error(best))
 
 
+def _own_noise_covariances(F: np.ndarray) -> np.ndarray | None:
+    """The design points' noise covariances F_i F_i^T, (n, m, m), if every column of the factor F (n, m, r)
+    belongs to at most one design point (no noise is shared); otherwise None."""
+    if np.any(np.any(F != 0, axis=1).sum(axis=0) > 1):
+        return None
+    return np.einsum("ilr,iqr->ilq", F, F)
+
+
 def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, score_noise: np.ndarray,
                           independent: np.ndarray) -> dict[str, Any]:
     """State of the realized-output model (design_correlated_standard_errors, decision 44): the
@@ -1238,6 +1261,7 @@ def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, scor
     learned = float(np.clip(independent.sum() / run_noise, 0.0, 1.0)) if run_noise > 0 else 0.0
     return {
         "noise_factor_train": F,
+        "noise_own_covariances": _own_noise_covariances(F),
         "noise_train_inputs": unit_X,
         "factor_length_scales": length_scales,
         "factor_leave_one_out_error": loo,

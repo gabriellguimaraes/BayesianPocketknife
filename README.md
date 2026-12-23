@@ -833,6 +833,10 @@ Consequences:
     per fidelity, the latent target prediction was calibrated either way (full χ²/m 0.99–1.16, RMS
     z 0.93–1.11) and more accurate than the target runs alone (relative error 0.033 against
     0.038).
+  - Common random numbers at one fidelity only: give the other's runs a factor in which every run
+    has columns of its own (zero in the other runs' columns): run i's columns hold L_i, with
+    L_i L_iᵀ its noise covariance. When no two runs share a column, predictions use the runs' own
+    noise covariances, so the size of such a factor does not slow the sampling down.
 
 **PCA basis.** Both fidelities share one basis:
 - each fidelity is centred on its own mean;

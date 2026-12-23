@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import shutil
 import warnings
@@ -412,10 +413,7 @@ def test_noise_private_to_each_design_point_is_learned_as_independent(crn, datas
     training = dataset.training_data()
     n, m = training.outputs.shape
     R = np.full((m, m), 0.4) + 0.6 * np.eye(m)
-    L = np.linalg.cholesky(R)
-    factor = np.zeros((n, m, n * m))
-    for i in range(n):
-        factor[i, :, i * m:(i + 1) * m] = training.output_se[i][:, None] * L
+    factor = _private_factor(training)
     outputs = crn.simulator(training.design) + factor @ np.random.default_rng(8).standard_normal(n * m)
     base = {k: getattr(training, k) for k in ("design_ids", "parameter_names", "observable_ids", "design",
                                                "output_se")}
@@ -429,6 +427,67 @@ def test_noise_private_to_each_design_point_is_learned_as_independent(crn, datas
     noise = np.diagonal(new.noise_covariance(points), axis1=1, axis2=2)
     assert np.all(noise < 0.5 * b.sd**2)
     assert np.max(np.abs(a.mean - b.mean) / a.sd) < 0.5
+
+
+def _private_factor(training):
+    """A block-diagonal factor: every design point's noise in columns of its own, correlated between observables."""
+    n, m = training.outputs.shape
+    L = np.linalg.cholesky(np.full((m, m), 0.4) + 0.6 * np.eye(m))
+    factor = np.zeros((n, m, n * m))
+    for i in range(n):
+        factor[i, :, i * m:(i + 1) * m] = training.output_se[i][:, None] * L
+    return factor
+
+
+def _assert_noise_term_is_the_local_factors(emulator, points):
+    """Phi Phi^T, computed here from the whole factor, is the noise term of every kind of prediction."""
+    state = emulator._state
+    scale, Phi = state["output_scale"], _local_factor(emulator, points)
+    noise = np.einsum("plr,pqr->plq", Phi, Phi) * np.outer(scale, scale)
+    np.testing.assert_allclose(emulator.noise_covariance(points), noise, rtol=1e-10, atol=1e-14 * noise.max())
+    prediction = emulator.predict(points)
+    W, (_, v) = state["components"], emulator.predict_components(points)
+    expected = (np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"]) * np.outer(scale, scale) + noise
+    np.testing.assert_allclose(prediction.cov, expected, rtol=1e-9, atol=1e-13 * np.abs(expected).max())
+    np.testing.assert_allclose(emulator.predict_marginal(points)[1], prediction.sd**2, rtol=1e-10)
+
+
+def test_private_noise_needs_only_the_design_points_own_covariances(dataset, tmp_path, monkeypatch):
+    """When no noise is shared between design points, Phi Phi^T is the weighted sum of the points' own covariances;
+    one shared column is enough to need the whole factor. Emulators saved without the covariances still work."""
+    import bayesian_pocketknife.emulator as emulator_module
+
+    training = dataset.training_data()
+    factor = _private_factor(training)
+    points = np.vstack([training.design[:3] + 0.01, [[0.2, 0.4], [0.6, 1.5], [0.9, 0.9], [0.4, 1.1]]])
+    private = _fit(dataclasses.replace(training, output_noise_factor=factor))
+    own = private._state["noise_own_covariances"]
+    F = factor / private._state["output_scale"][None, :, None]
+    np.testing.assert_allclose(own, np.einsum("ilr,iqr->ilq", F, F), rtol=1e-12)
+    _assert_noise_term_is_the_local_factors(private, points)
+    whole = private.predict(points)
+
+    # The whole factor is not touched, whatever the number of points per chunk.
+    with monkeypatch.context() as patch:
+        patch.setattr(PCAGPEmulator, "_local_factor", lambda *args: pytest.fail("the whole factor was averaged"))
+        patch.setattr(emulator_module, "SHARED_CHUNK_ELEMENTS", 3 * training.design.size)  # 3 points
+        np.testing.assert_allclose(private.predict(points).cov, whole.cov, rtol=1e-12)
+        np.testing.assert_allclose(private.predict_marginal(points)[1], whole.sd**2, rtol=1e-10)
+
+    private.save(tmp_path / "emulator")
+    loaded = PCAGPEmulator.load(tmp_path / "emulator")
+    np.testing.assert_array_equal(loaded.predict(points).cov, whole.cov)
+    del loaded._state["noise_own_covariances"]
+    np.testing.assert_allclose(loaded.predict(points).cov, whole.cov, rtol=1e-10)
+
+    # The first column now belongs to two design points.
+    shared = factor.copy()
+    shared[1, :, 0] = shared[0, :, 0]
+    mixed = _fit(dataclasses.replace(training, output_noise_factor=shared,
+                                     output_se=np.sqrt((shared**2).sum(axis=2))))
+    assert mixed._state["noise_own_covariances"] is None
+    _assert_noise_term_is_the_local_factors(mixed, points)
+    assert _fit(training)._state["noise_own_covariances"] is None  # the example's common random numbers
 
 
 def test_independent_share_tracks_the_noise_not_shared_between_runs(crn):

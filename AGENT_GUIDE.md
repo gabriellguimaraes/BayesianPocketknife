@@ -489,7 +489,10 @@ With noisy runs, both fidelities follow `training_noise`, and the source runs ne
 files (`source_simulation_correlation`, or `source_simulation_replicates` for CRN). With CRN
 banks at both fidelities, nothing says whether they share random numbers: BPK emulates each
 fidelity's realized output, which works either way (example: `generate.py --out DIR
---replicates 20 [--shared]`).
+--replicates 20 [--shared]`). If only one fidelity used CRN, keep
+`design_correlated_standard_errors` and give the other a `simulation_correlation.h5` in which
+every run has its own columns, zero for all other runs (`factor[i, :, i*m:(i+1)*m]` = a square
+root of run i's noise covariance).
 
 **Calibration.** `bpk closure` (recipe 5.6) and `emulator_inflation: cross_validated` work as with one
 fidelity; the mocks are held-out target runs or validation points of the target model. With few
