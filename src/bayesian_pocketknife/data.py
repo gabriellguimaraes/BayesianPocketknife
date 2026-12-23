@@ -751,9 +751,11 @@ def resolve_scale_powers(
     return powers
 
 
-def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design") -> tuple[tuple[str, ...], np.ndarray]:
+def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design",
+                allow_constant: bool = False) -> tuple[tuple[str, ...], np.ndarray]:
     """Read ``design.csv`` (or another table of its format, named ``role`` in messages); return sorted design
-    IDs and the design matrix."""
+    IDs and the design matrix.  ``allow_constant`` (source runs) turns the error for a parameter with one value
+    in the whole design into a warning."""
     path = Path(path)
     names = [p.name for p in parameters]
     table = _read_table(
@@ -771,7 +773,11 @@ def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design
     design = design[order]
 
     constant = [names[j] for j in range(len(names)) if np.ptp(design[:, j]) == 0.0]
-    if constant:
+    if constant and allow_constant:
+        # The source model may not have one of the target's parameters, or may have been run at one value of it.
+        _warn(f"{path}: parameter column(s) {_preview(constant)} are constant across these runs; only the target "
+              "runs inform the emulator of their effect")
+    elif constant:
         raise InputError(
             f"{path}: parameter column(s) {_preview(constant)} are constant across the design; "
             "a fixed parameter cannot be emulated or inferred (fixed parameters are not supported yet)"
@@ -1552,7 +1558,7 @@ def load_dataset(config: Config) -> Dataset:
     source_corr = source_factor = source_replicates = source_info = None
     if "source_design" in paths:
         source_ids, source_design = load_design(paths["source_design"], [p for p in parameters if not p.is_scale],
-                                                role="source design")
+                                                role="source design", allow_constant=True)
         if config.validation.source_counterparts == "drop":
             _warn_almost_matching(paths["source_design"], design, source_design)
         source_from_replicates = "source_simulation_replicates" in paths

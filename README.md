@@ -137,7 +137,7 @@ All paths are resolved relative to the configuration file.
 | `validation_design.csv` | With `closure.truths: validation_points` only ([Closure at validation points](#closure-at-validation-points)): the columns of `design.csv`, for points simulated apart from the design; all inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value`, every point × observable; no `standard_error` |
 | `validation_replicates.h5` | Same: replicates of every value, in the format of `simulation_replicates.h5` (`kind: banks` or `bootstrap`), from which each point's noise covariance is estimated |
-| `source_design.csv` | With `emulator.settings.multifidelity` only ([Multifidelity emulation](#multifidelity-emulation)): the source model's runs, in the format of `design.csv`; their own points, which may include the design's |
+| `source_design.csv` | With `emulator.settings.multifidelity` only ([Multifidelity emulation](#multifidelity-emulation)): the source model's runs, in the format of `design.csv`; their own points, which may include the design's. A parameter may be constant over the source runs, also at a value outside the prior (a source model without it), with a warning: only the design's runs then inform its effect |
 | `source_simulations.csv` | Same: the source runs' values, in the format of `simulations.csv` (`standard_error` with the noisy modes, except with source replicates). An observable may be constant over the source runs, with a warning |
 | `source_simulation_correlation.h5` / `.csv` | Same, with `correlated_standard_errors` (CSV) or `design_correlated_standard_errors` (HDF5): the source runs' noise, in the format of `simulation_correlation` |
 | `source_simulation_replicates.h5` | Same, with `design_correlated_standard_errors`, instead of the above: the source runs' replicates, in the format of `simulation_replicates.h5` |
@@ -172,7 +172,7 @@ The loader rejects:
 - invalid priors (for example a normal prior on an emulated parameter without `minimum` and
   `maximum`);
 - incomplete tables;
-- constant observables or parameters;
+- constant observables or parameters (over the source runs they only warn);
 - repeated design points (combine replicated runs into one value and its standard error);
 - unsupported columns, such as a `standard_error` column while `training_noise` is
   `deterministic`. Uncertainties are never dropped silently.

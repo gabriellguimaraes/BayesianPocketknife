@@ -490,6 +490,37 @@ def test_a_source_observable_may_be_constant(tmp_path, mf):
     assert np.all(np.isfinite(emulator.predict(mf.latin_hypercube(5, 2)).mean))
 
 
+def test_a_source_parameter_may_be_constant(tmp_path, mf):
+    """The source may never vary one of the target's parameters (a value outside the target's range included): only
+    the target runs then say what it does.  The same column in the target's design is still an error."""
+    config_path = _config(tmp_path, lambda c: None)
+    table = config_path.parent / "source_design.csv"
+    design = pd.read_csv(table, dtype={"design_id": str})
+    name = design.columns[-1]
+    low = pd.read_csv(config_path.parent / "design.csv")[name].min()
+    design[name] = low - 0.1
+    design.to_csv(table, index=False)
+    with pytest.warns(PocketknifeWarning, match=f"{name}.* constant across these runs; only the target runs"):
+        dataset = load_dataset(load_config(config_path))
+    column = dataset.training_data().parameter_names.index(name)
+    assert np.all(dataset.source_design[:, column] == low - 0.1)
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity={"model": "linear"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        emulator = make_emulator(settings, seed=1).fit(dataset.training_data())
+    # The scaling covers both fidelities, and the emulator interpolates the target runs, whose values depend on it.
+    assert emulator.input_bounds[0][column] == low - 0.1
+    residual = emulator.predict(dataset.design).mean - dataset.simulations
+    assert np.all(residual.std(axis=0) < 0.1 * dataset.simulations.std(axis=0))
+
+    target = config_path.parent / "design.csv"
+    design = pd.read_csv(target, dtype={"design_id": str})
+    design[name] = low
+    design.to_csv(target, index=False)
+    with pytest.raises(PocketknifeError, match=f"{name}.* constant across the design"):
+        load_dataset(load_config(config_path))
+
+
 # --------------------------------------------------------------------------- configuration
 
 
