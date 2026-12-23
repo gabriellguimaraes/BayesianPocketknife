@@ -21,7 +21,8 @@ also correlates the noise between design points (common random numbers): an HDF5
 the correlation of all design points and observables in factored form (see
 :func:`load_simulation_noise_factor`), or replicates of every value (banks or bootstrap
 replicates) from which BPK estimates the standard errors and that factor (see
-:func:`load_simulation_replicates`).
+:func:`load_simulation_replicates`).  A factor file in which no two runs share a column describes
+independent runs, and is turned into one correlation matrix per run.
 With ``deterministic`` a ``standard_error`` column is rejected rather than ignored.
 """
 
@@ -31,7 +32,7 @@ import csv
 import warnings
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -148,7 +149,8 @@ class TrainingData:
     #: Standard errors of the simulated values (training noise), or None if deterministic.
     output_se: np.ndarray | None = None
     #: Noise correlation between observables: (m, m) shared by all points, (n_design, m, m) per point,
-    #: or None (independent noise).
+    #: or None (independent noise).  With design_correlated_standard_errors: these runs share no noise
+    #: (see :meth:`recognize_independent_runs`).
     output_corr: np.ndarray | None = None
     #: Noise correlated between design points too, (n_design, m, r) in output units: the noise of
     #: value (i, l) is F[i, l] . xi with xi ~ N(0, I_r) shared by all design points, so
@@ -233,12 +235,45 @@ class TrainingData:
         drop = matching_points(self.design, np.asarray(points, dtype=float)).any(axis=1)
         return self.subset([d for d, out in zip(self.design_ids, drop) if not out]) if drop.any() else self
 
+    def recognize_independent_runs(self) -> TrainingData:
+        """These data, with a noise factor that no two runs share given as per-run correlations instead.
+
+        If every column of ``output_noise_factor`` belongs to at most one run, no noise is shared: the
+        same noise is then ``output_se`` with the runs' own ``output_corr`` (n, m, m), and is treated as
+        such.  The source runs are looked at separately, so either fidelity may be the independent one.
+        """
+        source = None if self.source is None else self.source.recognize_independent_runs()
+        corr = None
+        if self.output_noise_factor is not None:
+            corr = independent_run_correlations(self.output_noise_factor)
+        if corr is None:
+            return self if source is self.source else replace(self, source=source)
+        return replace(self, output_corr=corr, output_noise_factor=None, source=source)
+
     def without_source(self) -> TrainingData:
         """The target runs alone (for a target-only emulator)."""
         return TrainingData(design_ids=self.design_ids, parameter_names=self.parameter_names,
                             observable_ids=self.observable_ids, design=self.design, outputs=self.outputs,
                             output_se=self.output_se, output_corr=self.output_corr,
                             output_noise_factor=self.output_noise_factor)
+
+
+def independent_run_correlations(factor: np.ndarray) -> np.ndarray | None:
+    """The noise correlations between observables of each run, (n, m, m), if no two runs share a column of the
+    noise factor (n, m, r); None if any two do."""
+    factor = np.asarray(factor, dtype=float)
+    used = np.any(factor != 0, axis=1)  # (n, r)
+    if np.any(used.sum(axis=0) > 1):
+        return None
+    n, m, _ = factor.shape
+    corr = np.empty((n, m, m))
+    for i in range(n):  # a run's own columns only: there are about n m in all
+        rows = factor[i][:, used[i]]
+        norm = np.sqrt((rows**2).sum(axis=1, keepdims=True))
+        unit = np.divide(rows, norm, out=np.zeros_like(rows), where=norm > 0)
+        corr[i] = unit @ unit.T
+        np.fill_diagonal(corr[i], 1.0)  # also where the noise is zero
+    return corr
 
 
 def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = SAME_POINT_TOLERANCE) -> np.ndarray:
@@ -284,6 +319,7 @@ class Dataset:
     #: Standard errors of the simulated values (n_design, n_observable), or None if deterministic.
     simulation_se: np.ndarray | None = None
     #: Training-noise correlation between observables: (m, m) shared, (n_design, m, m) per point, or None.
+    #: Per point also with design_correlated_standard_errors, when no two runs share noise in the factor given.
     simulation_corr: np.ndarray | None = None
     #: Training noise correlated between design points: (n_design, n_observable, r), see TrainingData.
     simulation_noise_factor: np.ndarray | None = None
@@ -1251,6 +1287,22 @@ def load_simulation_noise_factor(
     return _readonly(se[:, :, None] * unit), info
 
 
+def _load_design_correlated_noise(
+    path: Path, observable_ids: Sequence[str], design_ids: Sequence[str], simulation_se: np.ndarray
+) -> tuple[np.ndarray | None, np.ndarray | None, dict[str, Any]]:
+    """The noise factor of :func:`load_simulation_noise_factor`, or if no two runs share noise in it, the
+    runs' own correlations between observables: (correlations or None, factor or None, summary)."""
+    factor, info = load_simulation_noise_factor(path, observable_ids, design_ids, simulation_se)
+    corr = independent_run_correlations(factor)
+    if corr is None:
+        return None, factor, info
+    return _readonly(corr), None, info | {
+        "between_design_points": False,
+        "independent_runs": "no two runs share a column of the factor: their noise is independent, and is "
+        "treated as known noise of each run (as with correlated_standard_errors), not as common random numbers",
+    }
+
+
 @dataclass(frozen=True, eq=False)
 class SimulationReplicates:
     """Replicates of every simulated value and what BPK estimates from them (see
@@ -1529,7 +1581,7 @@ def load_dataset(config: Config) -> Dataset:
         simulation_se, simulation_noise_factor = replicates.standard_error, replicates.noise_factor
         simulation_corr_info = replicates.info
     elif training_noise == "design_correlated_standard_errors":
-        simulation_noise_factor, simulation_corr_info = load_simulation_noise_factor(
+        simulation_corr, simulation_noise_factor, simulation_corr_info = _load_design_correlated_noise(
             paths["simulation_correlation"], observable_ids, design_ids, simulation_se
         )
     banks = None
@@ -1575,8 +1627,8 @@ def load_dataset(config: Config) -> Dataset:
             source_se, source_factor = source_replicates.standard_error, source_replicates.noise_factor
             source_info = source_replicates.info
         elif training_noise == "design_correlated_standard_errors":
-            source_factor, source_info = load_simulation_noise_factor(paths["source_simulation_correlation"],
-                                                                      observable_ids, source_ids, source_se)
+            source_corr, source_factor, source_info = _load_design_correlated_noise(
+                paths["source_simulation_correlation"], observable_ids, source_ids, source_se)
     return Dataset(
         parameters=parameters,
         design_ids=design_ids,

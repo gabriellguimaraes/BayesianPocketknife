@@ -119,9 +119,33 @@ def _prior_assumption(parameters) -> str:
     return f"Independent priors (truncated ones renormalized): {described}."
 
 
+def _treated_noise(record: RunRecord) -> tuple[str, str]:
+    """How the noise of the design runs and of the source runs was treated: the configured mode, except that runs
+    which share no noise under design_correlated_standard_errors are treated as independent ones."""
+    mode, d = record.config.emulator.settings.training_noise, record.dataset
+    if mode != "design_correlated_standard_errors":
+        return mode, mode
+    return tuple("correlated_standard_errors" if corr is not None else mode
+                 for corr in (d.simulation_corr, d.source_simulation_corr))
+
+
+def _noise_assumption(record: RunRecord) -> str | None:
+    mode, source_mode = _treated_noise(record)
+    text = NOISY_ASSUMPTIONS.get(mode)
+    if record.dataset.source_design is None or mode == source_mode:
+        return text
+    if source_mode == "design_correlated_standard_errors":
+        return text + (
+            " This describes the target runs. The source runs' noise is also correlated between runs (common random "
+            "numbers): their realized output, the simulator plus this realization of the shared noise, is emulated, "
+            "with a learned noise term independent between runs."
+        )
+    return text + (" This describes the target runs. The source runs share no noise: theirs is known noise, "
+                   "independent between runs.")
+
+
 def assumptions(record: RunRecord) -> list[str]:
-    mode = record.config.emulator.settings.training_noise
-    noisy = NOISY_ASSUMPTIONS.get(mode)
+    noisy = _noise_assumption(record)
     result = [noisy if a is DETERMINISTIC_ASSUMPTION and noisy else a for a in ASSUMPTIONS]
     result[0] = _prior_assumption(record.dataset.parameters)
     mf = record.config.emulator.settings.multifidelity
@@ -382,6 +406,9 @@ def _section_inputs(record: RunRecord) -> list[str]:
         f"{d.n_parameter} parameters, {d.n_observable} observables, {d.n_design} design points "
         f"({pre['n_train']} training / {pre['n_test']} held out). Measurement covariance: "
         f"`{d.measurement_cov_mode}`. Training noise: `{pre.get('training_noise', 'deterministic')}`."
+        + (f" The {' and '.join(pre['runs_that_share_no_noise'])} runs share no noise (no two have a common column in "
+           "their factor), so they are treated as independent runs, not as common random numbers."
+           if "runs_that_share_no_noise" in pre else "")
     )
     if "simulation_se_over_measurement_sd" in pre:
         r = pre["simulation_se_over_measurement_sd"]
@@ -510,7 +537,7 @@ def _section_emulator(record: RunRecord) -> list[str]:
                 f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
                 f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace'], 3)}, nothing "
                 "subtracted."
-                + (_source_noise_text(record, noise) if "source_independent_noise_share" in noise else "")
+                + _source_noise_text(record, noise)
             )
         else:
             lines.append(
@@ -519,6 +546,7 @@ def _section_emulator(record: RunRecord) -> list[str]:
                 f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
                 f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
                 f"contribution ({_fmt(noise['truncation_noise_trace_removed'], 3)})."
+                + _source_noise_text(record, noise)
             )
     rows, notes = [], []
     for gp in meta["gaussian_processes"]:
@@ -553,13 +581,21 @@ def _section_emulator(record: RunRecord) -> list[str]:
 
 
 def _source_noise_text(record: RunRecord, noise: dict) -> str:
-    """The multifidelity source runs' noise, for the emulator section."""
+    """The multifidelity source runs' noise, for the emulator section (empty where it is treated as the target's
+    known noise is)."""
+    if "source_independent_noise_share" not in noise:
+        return (" Source runs: they share no noise; their supplied standard errors are fixed per-run GP observation "
+                "noise." if noise["mode"] != noise.get("source_mode", noise["mode"]) else "")
     info = (record.dataset.source_simulation_corr_info or {}) if record.dataset is not None else {}
     if info.get("source") == "replicates":
         origin = f"estimated from {info.get('n_replicates')} {'banks' if info.get('kind') == 'banks' else 'bootstrap replicates'}"
     else:
-        origin = f"a supplied factor of rank {noise['noise_correlation'].get('source_rank')}"
-    return (f" Source runs: noise {origin}, emulated the same way (their realized output); learned noise independent "
+        correlation = noise["noise_correlation"]
+        rank = correlation["source"]["rank"] if "source" in correlation else correlation.get("source_rank")
+        origin = f"a supplied factor of rank {rank}"
+    how = ("emulated the same way (their realized output)" if noise["mode"] == "design_correlated_standard_errors"
+           else "correlated between runs, so their realized output is emulated")
+    return (f" Source runs: noise {origin}, {how}; learned noise independent "
             f"between runs: {_fmt(noise['source_independent_noise_share'], 3)} of their supplied noise.")
 
 

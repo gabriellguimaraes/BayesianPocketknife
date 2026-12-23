@@ -13,6 +13,7 @@ import h5py
 import numpy as np
 import pytest
 
+from bayesian_pocketknife.cli import main
 from bayesian_pocketknife.closure import NoisyTarget, mock_problem
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
@@ -405,89 +406,157 @@ def test_factor_length_scales_minimize_the_leave_one_out_error(dataset):
     assert np.all(np.diag(w) == 0)
 
 
-def test_noise_private_to_each_design_point_is_learned_as_independent(crn, dataset):
-    """Values whose noise is private to each design point (a block-diagonal factor, correlated only between
-    observables): the GPs learn most of it as independent noise, the latent noise term is small (averaging
-    private noise over neighbours cancels it), and predictions agree with correlated_standard_errors within
-    a fraction of their sd."""
+def _independent_runs(crn, dataset):
+    """The example's design with independent runs, some of them 5 times noisier: (data with a factor in which every
+    run has columns of its own, the same data with one correlation matrix per run)."""
     training = dataset.training_data()
     n, m = training.outputs.shape
+    se = training.output_se * np.where(np.arange(n) % 5 == 0, 5.0, 1.0)[:, None]
     R = np.full((m, m), 0.4) + 0.6 * np.eye(m)
-    factor = _private_factor(training)
-    outputs = crn.simulator(training.design) + factor @ np.random.default_rng(8).standard_normal(n * m)
-    base = {k: getattr(training, k) for k in ("design_ids", "parameter_names", "observable_ids", "design",
-                                               "output_se")}
-    base["outputs"] = outputs
-    old = _fit(TrainingData(**base, output_corr=R), mode="correlated_standard_errors", restarts=3)
-    new = _fit(TrainingData(**base, output_noise_factor=factor), restarts=3)
-    assert new._state["learned_independent_share"] > 0.5
-    assert new._state["private_noise_share"] > 0.9  # no run's noise is predicted by its neighbours
-    points = np.array([[0.2, 0.4], [0.6, 1.5], [0.9, 0.9]])
-    a, b = old.predict(points), new.predict(points)
-    noise = np.diagonal(new.noise_covariance(points), axis1=1, axis2=2)
-    assert np.all(noise < 0.5 * b.sd**2)
-    assert np.max(np.abs(a.mean - b.mean) / a.sd) < 0.5
-
-
-def _private_factor(training):
-    """A block-diagonal factor: every design point's noise in columns of its own, correlated between observables."""
-    n, m = training.outputs.shape
-    L = np.linalg.cholesky(np.full((m, m), 0.4) + 0.6 * np.eye(m))
     factor = np.zeros((n, m, n * m))
     for i in range(n):
-        factor[i, :, i * m:(i + 1) * m] = training.output_se[i][:, None] * L
-    return factor
+        factor[i, :, i * m:(i + 1) * m] = se[i][:, None] * np.linalg.cholesky(R)
+    outputs = crn.simulator(training.design) + factor @ np.random.default_rng(8).standard_normal(n * m)
+    data = dataclasses.replace(training, outputs=outputs, output_se=se, output_noise_factor=factor)
+    return data, dataclasses.replace(data, output_noise_factor=None, output_corr=np.broadcast_to(R, (n, m, m)).copy())
 
 
-def _assert_noise_term_is_the_local_factors(emulator, points):
-    """Phi Phi^T, computed here from the whole factor, is the noise term of every kind of prediction."""
-    state = emulator._state
-    scale, Phi = state["output_scale"], _local_factor(emulator, points)
-    noise = np.einsum("plr,pqr->plq", Phi, Phi) * np.outer(scale, scale)
-    np.testing.assert_allclose(emulator.noise_covariance(points), noise, rtol=1e-10, atol=1e-14 * noise.max())
-    prediction = emulator.predict(points)
-    W, (_, v) = state["components"], emulator.predict_components(points)
-    expected = (np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"]) * np.outer(scale, scale) + noise
-    np.testing.assert_allclose(prediction.cov, expected, rtol=1e-9, atol=1e-13 * np.abs(expected).max())
-    np.testing.assert_allclose(emulator.predict_marginal(points)[1], prediction.sd**2, rtol=1e-10)
+def assert_same_fit(a, b):
+    """Two predictions from fits to the same data up to rounding, which moves the point where the
+    hyperparameter optimizer stops: equal within 1e-4 of the standard deviations."""
+    sd = b.sd
+    assert np.max(np.abs(a.mean - b.mean) / sd) < 1e-4
+    assert np.max(np.abs(a.cov - b.cov) / (sd[:, :, None] * sd[:, None, :])) < 1e-4
 
 
-def test_private_noise_needs_only_the_design_points_own_covariances(dataset, tmp_path, monkeypatch):
-    """When no noise is shared between design points, Phi Phi^T is the weighted sum of the points' own covariances;
-    one shared column is enough to need the whole factor. Emulators saved without the covariances still work."""
-    import bayesian_pocketknife.emulator as emulator_module
+def test_runs_that_share_no_noise_are_treated_as_independent(crn, dataset, tmp_path):
+    """A factor in which no two runs have a common column says that the runs are independent: every result is that
+    of correlated_standard_errors with the runs' own correlations.  Each run keeps its own precision, the noise is
+    taken out of the truncation covariance, and none of it is added to the latent prediction."""
+    by_factor, by_run = _independent_runs(crn, dataset)
+    usual = _fit(by_run, mode="correlated_standard_errors")
+    new = _fit(by_factor)
+    assert new.training_noise == "correlated_standard_errors" and new.semantics == usual.semantics
+    np.testing.assert_allclose(new.noise_correlation, by_run.output_corr, atol=1e-12)
+    for a, b in zip(new._state["gps"], usual._state["gps"]):
+        np.testing.assert_allclose(a.alpha, b.alpha, rtol=1e-10)
+        assert np.ptp(a.alpha) > 10 * a.alpha.min()  # the noisier runs weigh less
+    points = np.array([[0.2, 0.4], [0.6, 1.5], [0.9, 0.9]])
+    a, b = new.predict(points), usual.predict(points)
+    assert_same_fit(a, b)
+    np.testing.assert_allclose(new.predict_marginal(points)[1], a.sd**2, rtol=1e-10)
+    np.testing.assert_allclose(new.truncation_cov, usual.truncation_cov, atol=1e-10 * np.abs(b.cov).max())
+    scale = b.sd[:, :, None, None] * b.sd[None, None, :, :]
+    assert np.max(np.abs(new.joint_covariance(points) - usual.joint_covariance(points)) / scale) < 1e-4
+    draws = [e.sample_component_functions(points, 5, np.random.default_rng(2)) for e in (new, usual)]
+    assert np.max(np.abs(draws[0] - draws[1]) / np.sqrt(b.component_var)) < 1e-3
+    noise = new.metadata()["training_noise"]
+    assert "share a column" in noise["independent_runs"] and "independent_runs" not in usual.metadata()["training_noise"]
+    assert "P mean(N_i) P is subtracted" in new.metadata()["truncation"]["definition"]
+    new.save(tmp_path / "emulator")
+    np.testing.assert_array_equal(PCAGPEmulator.load(tmp_path / "emulator").predict(points).cov, a.cov)
 
-    training = dataset.training_data()
-    factor = _private_factor(training)
-    points = np.vstack([training.design[:3] + 0.01, [[0.2, 0.4], [0.6, 1.5], [0.9, 0.9], [0.4, 1.1]]])
-    private = _fit(dataclasses.replace(training, output_noise_factor=factor))
-    own = private._state["noise_own_covariances"]
-    F = factor / private._state["output_scale"][None, :, None]
-    np.testing.assert_allclose(own, np.einsum("ilr,iqr->ilq", F, F), rtol=1e-12)
-    _assert_noise_term_is_the_local_factors(private, points)
-    whole = private.predict(points)
 
-    # The whole factor is not touched, whatever the number of points per chunk.
-    with monkeypatch.context() as patch:
-        patch.setattr(PCAGPEmulator, "_local_factor", lambda *args: pytest.fail("the whole factor was averaged"))
-        patch.setattr(emulator_module, "SHARED_CHUNK_ELEMENTS", 3 * training.design.size)  # 3 points
-        np.testing.assert_allclose(private.predict(points).cov, whole.cov, rtol=1e-12)
-        np.testing.assert_allclose(private.predict_marginal(points)[1], whole.sd**2, rtol=1e-10)
+def test_validation_of_runs_that_share_no_noise(crn, dataset):
+    """Held-out independent runs add their own noise once, apart from the emulator covariance that an inflation
+    factor multiplies: the same checks as with correlated_standard_errors."""
+    by_factor, by_run = _independent_runs(crn, dataset)
+    C, results = dataset.measurement_cov, []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for data, mode in ((by_factor, SHARED), (by_run, "correlated_standard_errors")):
+            holdout = validate_holdout(data, _settings(mode=mode), fraction=0.2, split_seed=1, fit_seed=2,
+                                       measurement_cov=C)
+            assert not holdout.prediction_includes_target_noise
+            assert "expected_from_target_noise" in holdout.metrics["error_vs_measurement"]
+            metrics, table = cross_validate(data, _settings(mode=mode), folds=4, split_seed=1, fit_seed=2,
+                                            measurement_cov=C)
+            results.append((holdout, metrics, table))
+    (a, a_cv, a_table), (b, b_cv, b_table) = results
+    np.testing.assert_allclose(a.comparison_sd, b.comparison_sd, rtol=1e-4)
+    assert a.metrics["marginal"]["rms_z"] == pytest.approx(b.metrics["marginal"]["rms_z"], rel=1e-4)
+    np.testing.assert_allclose(a_table["likelihood_chi2_per_observable"], b_table["likelihood_chi2_per_observable"],
+                               rtol=1e-4)
+    assert a_cv["emulator_inflation"]["factor"] == pytest.approx(
+        b_cv["emulator_inflation"]["factor"], rel=1e-3)
 
-    private.save(tmp_path / "emulator")
-    loaded = PCAGPEmulator.load(tmp_path / "emulator")
-    np.testing.assert_array_equal(loaded.predict(points).cov, whole.cov)
-    del loaded._state["noise_own_covariances"]
-    np.testing.assert_allclose(loaded.predict(points).cov, whole.cov, rtol=1e-10)
 
-    # The first column now belongs to two design points.
-    shared = factor.copy()
-    shared[1, :, 0] = shared[0, :, 0]
-    mixed = _fit(dataclasses.replace(training, output_noise_factor=shared,
-                                     output_se=np.sqrt((shared**2).sum(axis=2))))
-    assert mixed._state["noise_own_covariances"] is None
-    _assert_noise_term_is_the_local_factors(mixed, points)
-    assert _fit(training)._state["noise_own_covariances"] is None  # the example's common random numbers
+def test_one_shared_column_makes_the_noise_shared(crn, dataset):
+    """Two runs with a common column share noise: the realized-output treatment is used.  If one of them is held out,
+    the others share none; predicting its noisy value then adds all of its noise."""
+    data, _ = _independent_runs(crn, dataset)
+    factor = data.output_noise_factor.copy()
+    factor[1, :, 0] = factor[0, :, 0]
+    data = dataclasses.replace(data, output_noise_factor=factor, output_se=np.sqrt((factor**2).sum(axis=2)))
+    assert data.recognize_independent_runs() is data
+    shared = _fit(data)
+    assert shared.training_noise == SHARED and shared._state["noise_rank"] == factor.shape[2]
+    assert np.abs(shared.noise_covariance(data.design[:2])).max() > 0
+
+    rest = _fit(data.subset(data.design_ids[1:]))
+    assert rest.training_noise == "correlated_standard_errors"
+    F, point = factor[:1], data.design[:1]
+    latent, noisy = rest.predict(point), rest.predict(point, noise_factor=F)
+    own = np.einsum("plr,pqr->plq", F, F)
+    np.testing.assert_allclose(noisy.mean, latent.mean)
+    np.testing.assert_allclose(noisy.cov - latent.cov, own, rtol=1e-8, atol=1e-12 * own.max())
+    np.testing.assert_allclose(rest.noise_covariance(point, F), own, rtol=1e-10)
+    assert np.all(rest.noise_covariance(point) == 0)
+    W, scale = rest._state["components"], rest._state["output_scale"]
+    scores = np.einsum("jl,lq,jq->j", W / scale, own[0], W / scale)
+    np.testing.assert_allclose(noisy.component_var - latent.component_var, scores[None], rtol=1e-6)
+    np.testing.assert_allclose(rest.predict_components(point, F)[1], noisy.component_var)
+    with pytest.raises(PocketknifeError, match="noise factor must have shape"):
+        rest.predict(point, noise_factor=F[:, :-1])
+    with warnings.catch_warnings():  # every split, also those that hold out one of the pair
+        warnings.simplefilter("ignore")
+        for uncertainty in (True, False):
+            metrics, _ = cross_validate(data, _settings(), folds=data.n_design // 2, split_seed=1, fit_seed=2,
+                                        measurement_cov=dataset.measurement_cov, emulator_uncertainty=uncertainty)
+            assert np.isfinite(metrics["likelihood_chi2_per_observable"])
+
+
+def test_a_factor_file_without_shared_columns_describes_independent_runs(crn_dir, tmp_path, capsys):
+    """From the files to the report.  A zero standard error needs no direction in the factor."""
+    plain = load_dataset(load_config(crn_dir / "config.yaml"))
+    assert plain.simulation_corr is None and plain.simulation_noise_factor is not None
+    table = (crn_dir / "simulations.csv").read_text().splitlines()
+    fields = table[1].split(",")
+    table[1] = ",".join(fields[:-1] + ["0.0"])  # the standard error of one value
+    (crn_dir / "simulations.csv").write_text("\n".join(table) + "\n")
+    n, m = plain.simulations.shape
+    factor = np.zeros((n, m, n * m))
+    R = np.full((m, m), 0.4) + 0.6 * np.eye(m)
+    for i in range(n):
+        factor[i, :, i * m:(i + 1) * m] = np.linalg.cholesky(R)
+    l = plain.observable_ids.index(fields[table[0].split(",").index("observable_id")])
+    i = plain.design_ids.index(fields[table[0].split(",").index("design_id")])
+    factor[i, l] = 0
+    _write_factor(crn_dir / "simulation_correlation.h5", plain.design_ids, plain.observable_ids, factor)
+
+    def change(config):
+        config["run"]["output_root"] = str(tmp_path / "results")
+        config["emulator"]["settings"]["optimizer_restarts"] = 0
+        config["inference"]["settings"].update(nwalkers=8, nsteps=120, discard=40)
+        config["predictions"] = {"posterior_draws": 50}
+        config["sensitivity"] = {"samples": 256, "constraint_points": 20}
+
+    edit_yaml(crn_dir / "config.yaml", change)
+    dataset = load_dataset(load_config(crn_dir / "config.yaml"))
+    assert dataset.simulation_noise_factor is None and dataset.simulation_corr.shape == (n, m, m)
+    expected = np.broadcast_to(R, (n, m, m)).copy()
+    expected[i, l], expected[i, :, l] = np.eye(m)[l], np.eye(m)[l]
+    np.testing.assert_allclose(dataset.simulation_corr, expected, atol=1e-12)
+    assert dataset.simulation_corr_info["between_design_points"] is False
+    assert main(["validate", str(crn_dir / "config.yaml")]) == 0
+    assert "the design runs share no noise" in capsys.readouterr().out
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(crn_dir / "config.yaml")
+    summary = (record.run_dir / "summary.md").read_text()
+    assert record.status == "completed" and record.emulator.training_noise == "correlated_standard_errors"
+    assert "The design runs share no noise" in summary and "fixed per-point GP observation noise" in summary
+    assert "one matrix per design point" in summary and "realized output" not in summary
 
 
 def test_independent_share_tracks_the_noise_not_shared_between_runs(crn):

@@ -456,6 +456,20 @@ full correlation matrix would grow as (n·m)².
       f.create_dataset("factor", data=factor)
   ```
 
+#### Independent runs in this format
+
+If no two runs share a column of the factor (each column is nonzero for at most one design point),
+the runs share no noise, and BPK treats them as `correlated_standard_errors` with one correlation
+matrix per run: each run's noise is known GP observation noise, its expected contribution is
+subtracted from the truncation covariance, and the latent prediction has no noise term.
+`bpk validate` and the report say so. For one fidelity that mode is the simpler way to give the same
+noise; the format matters when only one of two fidelities uses common random numbers.
+
+Zeros must be exact: the test is on the columns, not on the correlations they give. The
+eigenvectors of a block-diagonal correlation matrix can mix the runs; use one Cholesky factor per
+run instead. The file has n·m columns, (n·m)² numbers: 30 MB for 60 runs of 32 observables, 20 GB
+for 500 runs of 100.
+
 #### From replicates (banks or bootstrap)
 
 Instead of a factor and standard errors, give replicates of every simulated value, and BPK
@@ -833,10 +847,11 @@ Consequences:
     per fidelity, the latent target prediction was calibrated either way (full χ²/m 0.99–1.16, RMS
     z 0.93–1.11) and more accurate than the target runs alone (relative error 0.033 against
     0.038).
-  - Common random numbers at one fidelity only: give the other's runs a factor in which every run
-    has columns of its own (zero in the other runs' columns): run i's columns hold L_i, with
-    L_i L_iᵀ its noise covariance. When no two runs share a column, predictions use the runs' own
-    noise covariances, so the size of such a factor does not slow the sampling down.
+  - Common random numbers at one fidelity only: keep `design_correlated_standard_errors`, and give
+    the other fidelity's runs a factor in which every run has columns of its own (zero in the other
+    runs' columns): run i's columns hold L_i, with L_i L_iᵀ its noise covariance. These runs are then
+    treated as independent ones, as with `correlated_standard_errors`
+    ([below](#independent-runs-in-this-format)); the other fidelity is not affected.
 
 **PCA basis.** Both fidelities share one basis:
 - each fidelity is centred on its own mean;
@@ -1097,7 +1112,7 @@ or bootstrap replicates), each mock instead holds out a group of g of the B bank
 - its emulator is fitted without the mock's fold, on the values without those banks,
   (B · value − their sum) / (B − g);
   - with the noise estimated from the banks, its noise is re-estimated from the other banks;
-  - otherwise it is the supplied noise factor times √(B / (B − g));
+  - otherwise it is the supplied noise times √(B / (B − g));
 - its data are the held-out banks' mean at the design point, plus measurement noise;
 - its likelihood adds that mean's noise covariance, estimated without those banks.
 
@@ -1257,7 +1272,7 @@ With D = diag(s):
   - m is the target runs' mean, and s their common scale;
   - S_trunc comes from the target runs' residuals;
   - with noise correlated between runs, each fidelity has its own white-noise level, and Φ and π
-    are the target runs'.
+    are the target runs'. A fidelity whose runs share no noise has fixed observation noise instead.
 - **What the covariance describes.** C_emulator is the uncertainty about the simulator
   output at θ. It excludes measurement noise.
 
@@ -1349,8 +1364,10 @@ the other parameters.
 With `design_correlated_standard_errors`, `emulator.predict(points)` predicts the latent output
 as always, and `emulator.predict(points, noise_factor=F)` (F of shape (n_point, m, r), in output
 units) predicts simulated values that share the training random numbers and whose noise has
-factor F, such as held-out design points (`data.simulation_noise_factor[rows]`). Emulators of
-this mode saved before 0.9 must be fitted again.
+factor F, such as held-out design points (`data.simulation_noise_factor[rows]`). If the runs share no
+noise ([independent runs](#independent-runs-in-this-format)), `data.simulation_noise_factor` is None,
+`data.simulation_corr` holds their own correlation matrices, and `emulator.training_noise` is
+`correlated_standard_errors`. Emulators of this mode saved before 0.9 must be fitted again.
 
 `bpk.make_emulator(settings, seed)` builds the emulator the settings describe: `PCAGPEmulator`,
 or with `settings.multifidelity` a `MultiFidelityEmulator` (Emukit: `EmukitMultiFidelityEmulator`).

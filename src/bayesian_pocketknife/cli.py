@@ -26,6 +26,9 @@ def _print_check(result) -> None:
               f"{'dropped' if mf['source_counterparts'] == 'drop' else 'kept'}")
     print(f"  PCA components: {s['pca_components']}")
     print(f"  training noise: {s['training_noise']}")
+    if "runs_that_share_no_noise" in s:
+        print(f"    the {' and '.join(s['runs_that_share_no_noise'])} runs share no noise (no common column in their "
+              "factor): treated as independent runs, not as common random numbers")
     print(f"  output scaling before PCA: {s['output_scaling']}")
     if "simulation_se_over_measurement_sd" in s:
         r = s["simulation_se_over_measurement_sd"]

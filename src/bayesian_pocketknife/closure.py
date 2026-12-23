@@ -180,6 +180,9 @@ class BankHoldout:
       with covariance (B - g) / g F_i F_i^T from that leave-group-out factor (the targets' own banks
       never enter it).
 
+    With a supplied factor in which no two runs share noise, the dataset holds the runs' own noise
+    covariances N_i instead (``Dataset.simulation_corr``), which are scaled in the same way.
+
     The likelihood then compares data and the latent emulator as for independent noise.
 
     Multifidelity: source runs whose banks used the held-out banks' random numbers would bring that noise back
@@ -209,7 +212,8 @@ class BankHoldout:
         return [b for b in range(self.n_banks) if b not in held]
 
     def noise_factor(self, dataset: Dataset, group: int, rows=slice(None)) -> np.ndarray:
-        """Noise factor of the leave-group-out values at ``rows``, (n, m, r), output units."""
+        """Noise factor of the leave-group-out values at ``rows``, (n, m, r), output units (runs that share
+        noise only)."""
         B, g = self.n_banks, self.size
         if dataset.noise_from_banks:
             return self._estimated_factor(dataset.bank_values.replicates[rows], group)
@@ -221,17 +225,22 @@ class BankHoldout:
         left = self.n_banks - self.size
         return (rest - rest.mean(axis=-1, keepdims=True)) / np.sqrt(left * (left - 1))
 
-    def _without_group(self, data: TrainingData, replicates: np.ndarray, factor: np.ndarray,
+    def _independent_runs(self, dataset: Dataset) -> bool:
+        return not dataset.noise_from_banks and dataset.simulation_noise_factor is None
+
+    def _without_group(self, data: TrainingData, replicates: np.ndarray, factor: np.ndarray | None,
                        group: int) -> TrainingData:
-        """``data`` with the leave-group-out values and their noise."""
+        """``data`` with the leave-group-out values and their noise (``factor`` None: that of independent runs)."""
         B, g = self.n_banks, self.size
         values = (B * data.outputs - replicates[:, :, list(self.groups[group])].sum(axis=2)) / (B - g)
+        if factor is None:
+            return replace(data, outputs=values, output_se=data.output_se * np.sqrt(B / (B - g)))
         return replace(data, outputs=values, output_se=np.sqrt((factor**2).sum(axis=2)), output_noise_factor=factor)
 
     def training(self, dataset: Dataset, group: int, design_ids: list[str]) -> TrainingData:
         """Training data of the emulator for ``group``, restricted to ``design_ids``."""
-        data = self._without_group(dataset.training_data(), dataset.bank_values.replicates,
-                                   self.noise_factor(dataset, group), group)
+        factor = None if self._independent_runs(dataset) else self.noise_factor(dataset, group)
+        data = self._without_group(dataset.training_data(), dataset.bank_values.replicates, factor, group)
         paired = dataset.paired_source_banks
         if paired is not None:
             data = replace(data, source=self._without_group(
@@ -242,6 +251,8 @@ class BankHoldout:
         """Simulated data of a mock at design point ``row`` and their noise covariance, (m,) and (m, m)."""
         B, g = self.n_banks, self.size
         value = dataset.bank_values.replicates[row][:, list(self.groups[group])].mean(axis=1)
+        if self._independent_runs(dataset):
+            return value, B / g * _target_noise_cov(dataset, row)
         F = self.noise_factor(dataset, group, slice(row, row + 1))[0]
         return value, (B - g) / g * (F @ F.T)
 
@@ -578,7 +589,7 @@ def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, auto
         "automatic": automatic,
         "groups": [list(g) for g in holdout.groups],
         "training_noise": "re-estimated from the other banks" if dataset.noise_from_banks
-        else "the supplied noise factor times sqrt(B / (B - g))",
+        else "the supplied noise times sqrt(B / (B - g))",
         "mock_noise_variance_over_measurement": {"median": median, "max": float(ratios.max())},
         **source,
         "caveats": caveats,

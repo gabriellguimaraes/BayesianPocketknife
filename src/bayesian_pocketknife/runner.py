@@ -172,6 +172,12 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         "moves": _describe_moves([(m.type, m.weight) for m in config.inference.settings.moves]),
         "on_diagnostic_flags": config.inference.settings.on_diagnostic_flags,
     }
+    if settings.training_noise == "design_correlated_standard_errors":
+        # Run sets whose factor file has no column shared by two runs: treated as independent runs.
+        independent = [name for name, corr in (("design", dataset.simulation_corr),
+                                               ("source", dataset.source_simulation_corr)) if corr is not None]
+        if independent:
+            summary["runs_that_share_no_noise"] = independent
     if settings.multifidelity is not None:
         from .multifidelity import nested_fraction
 

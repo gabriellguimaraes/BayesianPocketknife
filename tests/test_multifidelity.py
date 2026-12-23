@@ -41,6 +41,7 @@ from bayesian_pocketknife.validation import cross_validate, posterior_coverage, 
 
 from .conftest import ROOT, edit_yaml
 from .test_closure import FAST
+from .test_design_noise import _write_factor, assert_same_fit
 from .test_validation_points import _use_validation_points, _write_h5
 
 EXAMPLE = ROOT / "examples" / "synthetic_multifidelity"
@@ -356,24 +357,126 @@ CRN_MF = dict(pca_components=3, optimizer_restarts=1, training_noise="design_cor
               multifidelity={"model": "linear"})
 
 
-def test_independent_target_runs_beside_a_source_with_common_random_numbers(mf):
-    """One noise mode serves both fidelities, so independent target runs come with a block-diagonal factor: the
-    noise term is computed from the target runs' own covariances, and equals the whole factor's."""
-    training = _bank_runs(mf, 20, shared=False, rep=0)
-    n, m = training.outputs.shape
+def _own_columns(data):
+    """``data`` as independent runs: a factor in which every run has columns of its own, zero for the others."""
+    n, m = data.outputs.shape
     factor = np.zeros((n, m, n * m))
     for i in range(n):
-        factor[i, :, i * m:(i + 1) * m] = np.diag(training.output_se[i])
-    training = dataclasses.replace(training, output_noise_factor=factor)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        emulator = make_emulator(PCAGPSettings(**CRN_MF), seed=1).fit(training)
-    state, points = emulator._state, mf.latin_hypercube(6, 3)
-    assert state["noise_own_covariances"].shape == (n, m, m)
-    fast, fast_marginal = emulator.predict(points), emulator.predict_marginal(points)
-    state["noise_own_covariances"] = None
-    np.testing.assert_allclose(fast.cov, emulator.predict(points).cov, rtol=1e-10)
-    np.testing.assert_allclose(fast_marginal[1], emulator.predict_marginal(points)[1], rtol=1e-10)
+        factor[i, :, i * m:(i + 1) * m] = np.diag(data.output_se[i])
+    return dataclasses.replace(data, output_noise_factor=factor)
+
+
+def _own_correlations(data):
+    n, m = data.outputs.shape
+    return dataclasses.replace(data, output_noise_factor=None, output_corr=np.broadcast_to(np.eye(m), (n, m, m)).copy())
+
+
+def _fit_quietly(training, **settings):
+    return _quiet(make_emulator(PCAGPSettings(**{**CRN_MF, **settings}), seed=1).fit, training)
+
+
+def test_independent_runs_at_both_fidelities_given_as_factors(mf):
+    """Neither fidelity shares noise between its runs: the same emulator as with correlated_standard_errors."""
+    training = _bank_runs(mf, 20, shared=False, rep=0)
+    a = _fit_quietly(dataclasses.replace(_own_columns(training), source=_own_columns(training.source)))
+    b = _fit_quietly(dataclasses.replace(_own_correlations(training), source=_own_correlations(training.source)),
+                     training_noise="correlated_standard_errors")
+    points = mf.latin_hypercube(6, 3)
+    assert_same_fit(a.predict(points), b.predict(points))
+    assert a.training_noise == b.training_noise == "correlated_standard_errors" and a.semantics == b.semantics
+    assert "source_independent_noise_share" not in a.metadata()["training_noise"]
+
+
+def test_common_random_numbers_at_one_fidelity_only(mf):
+    """Each fidelity's noise is treated by whether its own runs share it.  Independent runs: known noise of each
+    run on the kernel's diagonal, none learned.  Shared noise: a learned level, only the jitter on the diagonal."""
+    training = _bank_runs(mf, 20, shared=False, rep=0)
+    noisier = np.where(np.arange(training.n_design) % 4 == 0, 3.0, 1.0)[:, None]
+    training = dataclasses.replace(training, output_se=training.output_se * noisier,
+                                   output_noise_factor=training.output_noise_factor * noisier[:, :, None])
+    nS, points = training.source.n_design, mf.latin_hypercube(6, 3)
+    jitter = PCAGPSettings(**CRN_MF).jitter
+    fitted = {}
+    for name, data in (("target", _own_columns(training)),  # the independent fidelity
+                       ("source", dataclasses.replace(training, source=_own_columns(training.source)))):
+        emulator = fitted[name] = _fit_quietly(data)
+        state, runs = emulator._state, data if name == "target" else data.source
+        W, scale = state["components"], state["output_scale"]
+        rescale = 1.0 if name == "target" or state["source_output_rescale"] is None else state["source_output_rescale"]
+        projected = (runs.output_se * rescale / scale) ** 2 @ (W**2).T  # (run, component)
+        for j, (gp, info) in enumerate(zip(state["gps"], state["gp_info"])):
+            own, other = (gp.alpha[nS:], gp.alpha[:nS]) if name == "target" else (gp.alpha[:nS], gp.alpha[nS:])
+            np.testing.assert_allclose(own, jitter + projected[:, j] / state["score_sd"][j] ** 2, rtol=1e-8)
+            np.testing.assert_array_equal(other, jitter)
+            shared = "source" if name == "target" else "target"
+            assert info["independent_noise_normalized"][name] is None
+            assert info["independent_noise_cap_normalized"][name] is None
+            assert 0 < info["independent_noise_normalized"][shared] <= info["independent_noise_cap_normalized"][shared]
+        noise = emulator.metadata()["training_noise"]
+        assert "share a column" in noise["noise_correlation"][name]["independent_runs"]
+        assert noise["noise_correlation"][shared]["rank"] == 20
+        assert f"The {shared} runs' noise is also correlated between runs" in noise["model"]
+        assert f"The {name} runs share no noise" in noise["model"]
+
+    # Independent target runs: the latent prediction has no noise term, the truncation covariance leaves the runs'
+    # noise out, and a simulation adds all of its own.
+    emulator = fitted["target"]
+    state = emulator._state
+    assert emulator.training_noise == "correlated_standard_errors" and state["noise_rank"] is None
+    assert np.all(emulator.noise_covariance(points) == 0)
+    info = state["training_noise_info"]
+    assert info["truncation_noise_trace_removed"] > 0 and 0 <= info["source_independent_noise_share"] <= 1
+    assert np.trace(emulator.truncation_cov_standardized) < info["truncation_trace_uncorrected"]
+    v, W, scale = emulator.predict_components(points)[1], state["components"], state["output_scale"]
+    latent = emulator.predict(points)
+    np.testing.assert_allclose(latent.cov, (np.einsum("ki,pk,kj->pij", W, v, W) + state["truncation_cov"])
+                               * np.outer(scale, scale), rtol=1e-8, atol=1e-12 * np.abs(latent.cov).max())
+    F = _own_columns(training).output_noise_factor[:6]
+    np.testing.assert_allclose(emulator.predict(points, noise_factor=F).cov - latent.cov,
+                               np.einsum("plr,pqr->plq", F, F), rtol=1e-6, atol=1e-10 * np.abs(latent.cov).max())
+    joint = emulator.joint_covariance(points)
+    np.testing.assert_allclose(joint[1, :, 1, :], latent.cov[1], rtol=1e-8)
+
+    # Independent source runs: the target keeps its realized noise.
+    emulator = fitted["source"]
+    assert emulator.training_noise == "design_correlated_standard_errors" and emulator._state["noise_rank"] == 20
+    assert np.all(np.einsum("pll->pl", emulator.noise_covariance(points)) > 0)
+    assert "source_independent_noise_share" not in emulator._state["training_noise_info"]
+
+
+def test_an_analysis_with_common_random_numbers_at_the_source_only(mf, tmp_path):
+    """From the files to the report and the closure study."""
+    out = tmp_path / "mf"
+    mf.write_example(out, replicates=20)
+    dataset = _quiet(load_dataset, load_config(out / "config.yaml"))
+    n, m = dataset.simulations.shape
+    factor = _own_columns(dataset.training_data()).output_noise_factor
+    _write_factor(out / "simulation_correlation.h5", dataset.design_ids, dataset.observable_ids, factor)
+    pd.DataFrame({"design_id": np.repeat(dataset.design_ids, m), "observable_id": np.tile(dataset.observable_ids, n),
+                  "value": dataset.simulations.ravel(), "standard_error": dataset.simulation_se.ravel()}
+                 ).to_csv(out / "simulations.csv", index=False)
+    config = _closure_config(out, tmp_path / "results")
+
+    def change(c):
+        c["inputs"].pop("simulation_replicates")
+        c["inputs"]["simulation_correlation"] = "simulation_correlation.h5"
+        c["inference"]["settings"] = dict(FAST)
+        c["predictions"] = {"posterior_draws": 50}
+        c["sensitivity"] = {"samples": 256, "constraint_points": 20}
+
+    edit_yaml(config, change)
+    record = _quiet(run_analysis, config)
+    assert record.status == "completed" and record.preflight["runs_that_share_no_noise"] == ["design"]
+    assert record.dataset.simulation_corr is not None and record.dataset.source_simulation_noise_factor is not None
+    text = (record.run_dir / "summary.md").read_text()
+    assert "The design runs share no noise" in text and "fixed per-point GP observation noise" in text
+    assert "estimated from 20 banks, correlated between runs, so their realized output is emulated" in text
+    assert "This describes the target runs. The source runs' noise is also correlated between runs" in text
+    assert not record.validation.prediction_includes_target_noise
+    closure = _quiet(run_closure, config)
+    assert closure.status == "completed"
+    assert "the likelihood adds the target point's own simulation noise covariance" in (
+        closure.run_dir / "summary.md").read_text()
 
 
 def test_common_random_numbers_at_both_fidelities(mf):

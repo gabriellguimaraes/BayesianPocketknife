@@ -88,7 +88,7 @@ parameters:
 | `observables.csv` | `observable_id,label,unit`, optional `group`, any extra metadata columns. `group` selects scale-parameter targets and sensitivity groups; no group means its own group |
 | `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic` and there is no `simulation_replicates` file. Every design × observable pair exactly once. Observables constant over the design are rejected |
 | `simulation_correlation.csv` | `training_noise: correlated_standard_errors` only. `observable_id_i,observable_id_j,correlation`, every ordered pair including the diagonal (1). Add a `design_id` column for one matrix per design point (then every point is required). Symmetric and positive semidefinite |
-| `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error` |
+| `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error`. If no two design points share a (nonzero) column, the runs are treated as independent, as with per-point `correlated_standard_errors` |
 | `simulation_replicates.h5` | `design_correlated_standard_errors` only, instead of `simulation_correlation.h5` and `standard_error` (BPK estimates both). Datasets `design_id` (n,), `observable_id` (m,), `replicates` (n, m, R ≥ 2), and root attribute `kind` (no other attributes): `banks` (bank b uses the same random numbers at every design point) or `bootstrap` (a paired bootstrap: the same resampled events at every point). `value` stays your estimate (bank mean or pooled); one more than 4 standard errors from its replicate mean warns. Fewer than 20 replicates warns (recipe 5.5) |
 | `simulation_banks.h5` | Optional, `design_correlated_standard_errors` with a factor or bootstrap replicates: per-bank values in the replicates format, `kind: banks`, used only for closure from held-out banks (recipe 5.6). Rejected when `simulation_replicates` already holds banks |
 | `measurements.csv` | `observable_id,value,standard_error` with `likelihood.measurement_covariance: diagonal_from_standard_errors`; `observable_id,value` with `full` (a `standard_error` column is then rejected). Every observable required |
@@ -491,8 +491,9 @@ banks at both fidelities, nothing says whether they share random numbers: BPK em
 fidelity's realized output, which works either way (example: `generate.py --out DIR
 --replicates 20 [--shared]`). If only one fidelity used CRN, keep
 `design_correlated_standard_errors` and give the other a `simulation_correlation.h5` in which
-every run has its own columns, zero for all other runs (`factor[i, :, i*m:(i+1)*m]` = a square
-root of run i's noise covariance).
+every run has its own columns, exactly zero for all other runs (`factor[i, :, i*m:(i+1)*m]` = a
+Cholesky factor of run i's noise covariance). BPK recognizes this and treats that fidelity's runs as
+independent, with each run's own precision (`bpk validate` prints "the design runs share no noise").
 
 **Calibration.** `bpk closure` (recipe 5.6) and `emulator_inflation: cross_validated` work as with one
 fidelity; the mocks are held-out target runs or validation points of the target model. With few

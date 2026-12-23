@@ -371,6 +371,30 @@ def test_leave_group_out_with_a_supplied_factor(rep_dir):
     np.testing.assert_allclose(cov, B / g * F @ F.T, rtol=1e-12)
 
 
+def test_leave_group_out_with_independent_runs(rep_dir):
+    """The same scaling of the runs' own noise covariances, when the supplied factor has no column in common to two
+    runs (the dataset then holds a correlation matrix per run)."""
+    from dataclasses import replace
+
+    dataset = load_dataset(load_config(rep_dir / "config.yaml"))
+    n, m = dataset.simulations.shape
+    corr = np.broadcast_to(np.full((m, m), 0.3) + 0.7 * np.eye(m), (n, m, m))
+    independent = replace(dataset, simulation_replicates=None, simulation_banks=dataset.bank_values,
+                          simulation_noise_factor=None, simulation_corr=corr)
+    banks = dataset.bank_values.replicates
+    B, g = banks.shape[2], 10
+    plan = BankHoldout.plan(B, g, seed=1)
+    training = plan.training(independent, 0, list(dataset.design_ids))
+    held = list(plan.groups[0])
+    np.testing.assert_allclose(training.outputs, np.delete(banks, held, axis=2).mean(axis=2), rtol=1e-10)
+    np.testing.assert_allclose(training.output_se, dataset.simulation_se * np.sqrt(B / (B - g)))
+    assert training.output_noise_factor is None and training.output_corr is not None
+    value, cov = plan.target(independent, 0, 7)
+    np.testing.assert_allclose(value, banks[7][:, held].mean(axis=1))
+    se = dataset.simulation_se[7]
+    np.testing.assert_allclose(cov, B / g * corr[7] * np.outer(se, se), rtol=1e-12)
+
+
 def test_mocks_from_held_out_banks_use_the_latent_emulator(rep_dir):
     dataset = load_dataset(load_config(rep_dir / "config.yaml"))
     emulator = _fit(dataset.training_data())

@@ -289,6 +289,7 @@ def validate_holdout(
     measurement_cov: np.ndarray | None = None,
 ) -> ValidationResult:
     """Fit on a holdout training subset and evaluate predictions on the held-out points."""
+    training = _with_noise_as_treated(training, settings)
     train_ids, test_ids = holdout_split(training.design_ids, fraction, split_seed)
     train, test = training.subset(train_ids), training.subset(test_ids)
     emulator = make_emulator(settings, seed=fit_seed).fit(train, output_scale_for(settings, measurement_cov))
@@ -314,6 +315,14 @@ def validate_holdout(
         component_truth=component_truth,
         prediction_includes_target_noise=shared,
     )
+
+
+def _with_noise_as_treated(training: TrainingData, settings: PCAGPSettings) -> TrainingData:
+    """``training`` with the noise in the form the emulators treat it in: runs that share no noise under
+    design_correlated_standard_errors have their own correlations, and held-out ones add their own noise."""
+    if settings.training_noise != "design_correlated_standard_errors":
+        return training
+    return training.recognize_independent_runs()
 
 
 def _noise_covariances(data: TrainingData) -> np.ndarray:
@@ -710,6 +719,7 @@ def cross_validate(
     leaves in the latent emulator mean, which the likelihood ignores: its size is measured instead
     (``ignored_noise_error``, at each fold's held-out points) and reported in a warning.
     """
+    training = _with_noise_as_treated(training, settings)
     n, m = training.outputs.shape
     C = np.asarray(measurement_cov)
     rows, terms, term_folds, ignored, split = _cross_validation_pass(
@@ -1068,7 +1078,7 @@ def _holdout_metrics(emulator, train, test, prediction, component_truth, residua
     metrics: dict[str, Any] = {
         "n_train": train.n_design,
         "n_test": n_test,
-        "training_noise": emulator.training_noise,
+        "training_noise": "design_correlated_standard_errors" if included else emulator.training_noise,
         "n_observable": m,
         "pca_components": k,
         "marginal": {
