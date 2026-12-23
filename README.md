@@ -721,7 +721,7 @@ is not independent: use `bpk closure` to confirm the calibration.
   emulator fails, often at the edges of the design.
 
 **When it warns:**
-- add design points;
+- add design points (with source runs: target runs);
 - or check the actual calibration with `bpk closure`;
 - with `emulator_uncertainty: false`, the warning also means the emulator error should be
   included.
@@ -770,6 +770,14 @@ the errors, projected on those directions, match their expected χ²:
 
   The posteriors widened by at most 12 %. The joint check at the validation points alone was
   inconclusive (factor 1.17, 95 % interval 0.90–1.60).
+- **Few runs per parameter make the factor rough.** Each fold's emulator has fewer points than
+  the final one, which matters most when points are few. On random smooth test functions of
+  three and five parameters (14 designs per size, five folds), the factor applied was more than
+  1.5 times the one that 200 independent points needed in 14–79 % of the designs with 6 runs
+  per parameter, 0–21 % with 10, and at most 7 % with 15 or more. Below 10 runs per emulated
+  parameter (with source runs: target runs) BPK therefore says that the factor is rough. The
+  covariance without a factor is often too small there as well: with 6 runs, by more than 1.5
+  times in 7–93 % of the designs. Only more runs settle it.
 - **Use.** The factor is a calibration, not a cure. Prefer adding design points; when that is
   not possible, use `cross_validated` and report the result with and without it. It assumes
   one common factor for the GP and truncation terms (and, with shared noise, the noise-model
@@ -881,14 +889,30 @@ which need the `emukit` extra, on the same PCA basis:
 - **Calibration.** The likelihood χ²/m is 1.17, against 2.34 for the target runs alone.
 - **Size.** Over random designs, the relative RMSE falls from 0.26 to 0.054 with 8 target runs,
   and from 0.10 to 0.044 with 12. With 24 target runs the two are about equal.
+- **Closure.** At 30 validation points the posteriors are calibrated without inflation. The
+  cross-validated factor, 2.3 from 12 target runs, is larger than those points need.
 
-**Current limits** (decision 43, phases 1 and 2):
+**Closure studies.** `bpk closure` works as with one fidelity ([Closure studies](#closure-studies)):
+- **Design-point mocks** are held-out target runs. Each fold's emulator gets the other target
+  runs and the source runs, without those at held-out target points
+  (`validation.source_counterparts`). A study that would leave any fit fewer than two source
+  runs is refused before anything is fitted.
+- **Held-out banks.** When the source replicates are banks too, and as many as the target's,
+  the same banks are held out of the source runs, because the two fidelities may share random
+  numbers. Otherwise the source runs keep all their banks, and the summary says so. On the toy
+  with shared random numbers the choice made no measurable difference, even with four times the
+  simulation noise: noise common to all source runs shifts the source model as a whole, and the
+  discrepancy takes that out.
+- **Validation points** need the covariance between points, so the `nonlinear` model is refused.
+- **Cost.** Emukit's `nonlinear` model is slow: about 8 minutes for 12 design-point mocks on the
+  toy, against half a minute for `builtin`.
+
+**Current limits** (decisions 43 and 45):
 - **Fidelities.** Two.
 - **Training noise.** Every mode for `builtin`; `deterministic` for `emukit`.
-- **Unavailable.** `bpk closure` and `likelihood.emulator_inflation: cross_validated`. The
-  cross-validation still reports the inflation factor, and you can set it as a number.
 - **Few target runs.** Hyperparameters are plug-in estimates, as for one fidelity, so with very
-  few target runs the predictions are often overconfident. The cross-validation check says so.
+  few target runs the predictions are often overconfident. The cross-validation check says so,
+  but the factor it estimates is itself rough below about 10 target runs per parameter.
 
 ## Sensitivity analysis
 
@@ -989,7 +1013,8 @@ How it works:
 1. **Folds.** The design points are split into `folds` folds. Each fold gets an emulator
    fitted on the other folds, so a mock's truth is never in its emulator's training set.
 2. **Mocks.**
-   - Each mock takes a design point inside the prior: its parameters are the truth.
+   - Each mock takes a design point (with source runs: a target run) inside the prior: its
+     parameters are the truth.
    - Scale parameters get a truth drawn from their prior and multiply the outputs.
    - The mock data are the simulated outputs plus a draw from the measurement covariance.
    - With noisy training data, the point's own simulation noise is added to the mock's
@@ -1366,9 +1391,8 @@ The suite checks:
   is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
   understated emulator error by one common, cross-validated factor; it does not model which
   terms are understated.
-- **Multifidelity.** There are two fidelities. There is no closure study and no cross-validated
-  inflation yet (see
-  [Multifidelity emulation](#multifidelity-emulation)).
+- **Multifidelity.** There are two fidelities, and Emukit's models take deterministic runs only
+  (see [Multifidelity emulation](#multifidelity-emulation)).
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
   Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single

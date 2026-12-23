@@ -620,13 +620,12 @@ def _section_validation(record: RunRecord) -> list[str]:
             f"{_fmt(plain['excess_z'], 2)}"
             + ("" if cv["likelihood_chi2_per_observable"] is not None else
                "; n/a: the version that wrote this run computed it without the factor only"))
-        multifidelity = record.config.emulator.settings.multifidelity is not None
         lines.append(
             f"- Cross-validation ({cv['folds']} folds, all {cv['n_points']} points): expected likelihood "
             f"chi2/m at the true parameters = {_fmt(cv['likelihood_chi2_per_observable'], 3)} (1 if the "
             f"emulator error is as large as the likelihood assumes; excess z = {_fmt(cv['excess_z'], 2)}{inflated})"
             + ("." if "warning" not in cv else ". **Posteriors are likely overconfident; "
-               + ("see the warning for what to do.**" if multifidelity else "check with `bpk closure`.**"))
+               "check with `bpk closure`.**")
         )
         inflation = cv.get("emulator_inflation") or {}
         if inflation.get("factor") is not None:
@@ -640,8 +639,7 @@ def _section_validation(record: RunRecord) -> list[str]:
                 f"Applied in the likelihood: {_fmt(inflation['applied'], 3)} "
                 f"(`likelihood.emulator_inflation: {inflation['setting']}`)"
                 + ("." if "warning" not in inflation else
-                   ". **Posteriors are likely overconfident; "
-                   + ("see the warning for what to do.**" if multifidelity else "consider `cross_validated`.**")
+                   ". **Posteriors are likely overconfident; consider `cross_validated`.**"
                    if inflation["setting"] == "none" else
                    ". **The factor stopped at the largest one searched: posteriors may be overconfident.**")
             )

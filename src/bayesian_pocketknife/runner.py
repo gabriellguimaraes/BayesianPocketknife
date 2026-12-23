@@ -62,6 +62,8 @@ from .validation import (
     check_cross_validation_feasible,
     check_holdout_feasible,
     check_source_runs_left,
+    few_runs_for_inflation,
+    few_runs_text,
     cross_validate,
     design_coverage,
     holdout_size,
@@ -135,6 +137,13 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         warnings.warn(f"cross-validation check skipped (default {cv_folds} folds are infeasible here): {error}",
                       PocketknifeWarning, stacklevel=2)
         cv_folds, cv_infeasible = None, True
+    n_emulated = len(dataset.emulated_names)
+    if (cross_validation and config.likelihood.emulator_inflation == "cross_validated"
+            and few_runs_for_inflation(dataset.n_design, n_emulated)):
+        warnings.warn(
+            f"likelihood.emulator_inflation is 'cross_validated': with {few_runs_text(dataset.n_design, n_emulated)}, so "
+            "posteriors may be wider than needed. Compare with the result without it; closure at validation points "
+            "(closure.truths: validation_points) measures the factor needed", PocketknifeWarning, stacklevel=2)
     nwalkers = config.inference.settings.nwalkers
     move_types = [m.type for m in config.inference.settings.moves]
     needed = minimum_walkers(dataset.n_parameter, move_types)

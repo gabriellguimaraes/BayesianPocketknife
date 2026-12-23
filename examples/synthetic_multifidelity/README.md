@@ -55,6 +55,28 @@ median relative RMSE (multifidelity against target alone) is:
 So the source helps most when target runs are fewest. With 8 runs both emulators are often
 overconfident (rms z 1.5 and 1.3).
 
+**Closure.** `bpk closure` with `closure: {folds: 4, inference: {nsteps: 3000, discard: 1000}}` takes
+about half a minute with `--jobs 3`. Joint coverage at 50/68/90/95 %, averaged over measurement
+draws, without inflation and with `emulator_inflation: cross_validated`:
+
+| Mocks | Without | With | Factors applied |
+| --- | --- | --- | --- |
+| 12 held-out target runs | 0.40/0.57/0.80/0.87 | 0.61/0.78/0.95/0.98 | 4.9–15 |
+| the same, `--nested` | | 0.61/0.78/0.95/0.98 | 8.8–16 |
+| 12, held-out banks (`--replicates 20 --shared`) | 0.39/0.56/0.78/0.85 | 0.65/0.80/0.95/0.97 | 5.8–11 |
+| 30 validation points (not part of the example) | 0.51/0.69/0.91/0.95 | 0.52/0.70/0.91/0.96 | 2.3 |
+
+- The held-out target runs make the emulator look worse than it is: each fold's emulator has only 9
+  of the 12 target runs, and without inflation the study comes out overconfident.
+- The validation points test the emulator of the analysis itself. It is calibrated without
+  inflation: they need a factor of 0.57 (95 % interval 0.39–1.15) on its covariance.
+- The cross-validated factor, 2.3, is larger than that, and `bpk closure` flags it. With 12 target
+  runs for two parameters it is a rough estimate, as `bpk validate` warns. The posteriors barely
+  change, because the emulator error is a small part of the total here.
+
+No coverage verdict is flagged: with 12 mocks only gross miscalibration would be. The table shows the
+direction, not precise values.
+
 **Common random numbers.** `generate.py --out DIR --replicates 20` writes both fidelities as 20
 banks with common random numbers across each fidelity's runs (95% of the noise shared), noise
 6/10 of the measurement sd, and a configuration with `design_correlated_standard_errors` and both

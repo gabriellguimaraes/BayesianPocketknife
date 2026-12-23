@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.9.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.10.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -25,7 +25,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.9.0
+bpk --version                       # bpk 0.10.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -191,7 +191,7 @@ closure:                       # read only by `bpk closure`
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `emulator.settings.multifidelity` (null) | With source runs (recipe 5.9): `{model: linear}` (builtin; `implementation: emukit` cross-checks it with Emukit's model) or `{model: nonlinear, implementation: emukit}` for a source related to the target nonlinearly. `validation.source_counterparts` (`drop`): whether a held-out target point's source run at the same parameters is held out too; keep `drop` |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
-| `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without |
+| `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without. Below 10 (target) runs per emulated parameter the factor is rough, more often too large than too small, and BPK warns |
 | `closure` | `truths` (`design_points`; `validation_points` uses the `validation_*` inputs, recipe 5.6), `mocks` (min(100, design points inside the prior, or validation points)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
 | `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
 
@@ -491,11 +491,17 @@ banks at both fidelities, nothing says whether they share random numbers: BPK em
 fidelity's realized output, which works either way (example: `generate.py --out DIR
 --replicates 20 [--shared]`).
 
-Limits (decision 43, phases 1 and 2):
+**Calibration.** `bpk closure` (recipe 5.6) and `emulator_inflation: cross_validated` work as with one
+fidelity; the mocks are held-out target runs or validation points of the target model. With few
+target runs prefer validation points (`closure.truths: validation_points`): they test the
+analysis's own emulator, while each fold's emulator has fewer target runs, and the cross-validated
+factor is rough below 10 target runs per parameter. With as many source banks as target banks, a
+bank study holds the same banks out of both.
+
+Limits (decisions 43 and 45):
 - the same training-noise mode for both fidelities (Emukit: `deterministic` only);
-- no `bpk closure` and no `emulator_inflation: cross_validated`; when the run warns, add target runs or set
-  `emulator_inflation` to the factor it names;
-- the nonlinear model needs `sensitivity.emulator_draws: 0`.
+- the nonlinear model needs `sensitivity.emulator_draws: 0`, and has no closure at validation points;
+- every closure fold needs at least two source runs left once those at held-out target points are dropped.
 
 ## 6. Outputs
 
@@ -606,7 +612,8 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   prediction in. In a 50-point, 7-parameter application χ²/m was 1.04 while the error along
   those directions was 1.45 ± 0.14 times the emulator covariance, and closure was jointly
   overconfident. The run warns from `cross_validation.emulator_inflation` (factor ≥ 1.2,
-  excess z ≥ 3); `likelihood.emulator_inflation: cross_validated` corrects it.
+  excess z ≥ 3); `likelihood.emulator_inflation: cross_validated` corrects it, roughly when there
+  are fewer than 10 (target) runs per emulated parameter.
 - **Reading outputs with pandas:** pass `dtype={"design_id": str}` to keep zeros in `001`.
 - **Sensitivity is best effort in `bpk run`:** a failure only warns (retry with `--run`).
 

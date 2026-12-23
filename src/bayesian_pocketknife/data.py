@@ -383,6 +383,15 @@ class Dataset:
         """Whether the training noise was estimated from the banks themselves."""
         return self.simulation_replicates is not None and self.simulation_replicates.kind == "banks"
 
+    @property
+    def paired_source_banks(self) -> SimulationReplicates | None:
+        """The source runs' banks if there are as many as the target's (:attr:`bank_values`), else None.  Bank b
+        may then use the same random numbers at both fidelities, which nothing in the inputs declares."""
+        source, target = self.source_simulation_replicates, self.bank_values
+        if source is None or target is None or source.kind != "banks":
+            return None
+        return source if source.replicates.shape[2] == target.replicates.shape[2] else None
+
     def truth_vector(self) -> np.ndarray | None:
         if self.truth is None:
             return None

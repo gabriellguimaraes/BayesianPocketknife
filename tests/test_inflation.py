@@ -104,13 +104,22 @@ def test_applied_factor():
 def test_an_understated_emulator_error_warns_unless_inflated():
     terms, C = _terms(np.random.default_rng(3), 300, 3.0)
     folds = np.arange(300) % 5
-    warned = _inflation_metrics(terms, folds, C, 5, True, "none")
+    warned = _inflation_metrics(terms, folds, C, 5, True, "none", 100, 2)
     assert warned["factor"] > 2 and warned["excess_z"] > 3 and "warning" in warned and warned["applied"] == 1.0
     assert len(warned["per_fold"]) == 5 and 0 < warned["factor_se"] < 1
-    applied = _inflation_metrics(terms, folds, C, 5, True, "cross_validated")
+    applied = _inflation_metrics(terms, folds, C, 5, True, "cross_validated", 100, 2)
     assert "warning" not in applied and applied["applied"] == pytest.approx(applied["factor"])
-    off = _inflation_metrics(terms, folds, C, 5, False, "none")
+    off = _inflation_metrics(terms, folds, C, 5, False, "none", 100, 2)
     assert off["factor"] is None and off["applied"] == 1.0 and "not estimated" in off["note"]
+
+
+def test_a_factor_from_few_runs_per_parameter_is_called_rough():
+    terms, C = _terms(np.random.default_rng(3), 300, 3.0)
+    folds = np.arange(300) % 5
+    for n_runs, few in ((19, True), (20, False)):  # 10 per parameter
+        result = _inflation_metrics(terms, folds, C, 5, True, "none", n_runs, 2)
+        assert ("rough estimate" in result["note"]) == few and ("rough estimate" in result["warning"]) == few
+        assert result["runs_per_parameter"] == n_runs / 2
 
 
 # ----------------------------------------------------------------------------- cross-validation
@@ -392,13 +401,13 @@ def test_a_factor_beyond_the_search_is_reported_as_a_limit():
     assert inflation_text(100.0) == "at least 100" and inflation_text(0.01, ".2f") == "at most 0.01"
     assert inflation_text(1.234, ".2f") == "1.23" and inflation_text(None) == "none"
     for setting in ("none", "cross_validated"):
-        result = _inflation_metrics(big, folds, C, 5, True, setting)
+        result = _inflation_metrics(big, folds, C, 5, True, setting, 100, 2)
         assert result["factor_at_limit"] == "upper" and result["factor_se"] is None
         assert "at least 100" in result["warning"]
-    result = _inflation_metrics(small, folds, C, 5, True, "cross_validated")
+    result = _inflation_metrics(small, folds, C, 5, True, "cross_validated", 100, 2)
     assert result["factor_at_limit"] == "lower" and result["applied"] == 1.0 and "warning" not in result
     ordinary, C = _terms(np.random.default_rng(3), 100, 3.0)
-    assert "factor_at_limit" not in _inflation_metrics(ordinary, np.arange(100) % 5, C, 5, True, "none")
+    assert "factor_at_limit" not in _inflation_metrics(ordinary, np.arange(100) % 5, C, 5, True, "none", 100, 2)
 
 
 def test_the_factor_does_not_depend_on_the_parameters_units(dataset):

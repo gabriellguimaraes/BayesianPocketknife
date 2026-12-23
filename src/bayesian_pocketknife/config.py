@@ -235,7 +235,7 @@ class InferenceConfig(_Section):
 
 class ClosureConfig(_Section):
     """Closure (calibration) study (``bpk closure``): held-out design points or validation points as mock truths.
-    Not available with multifidelity emulation."""
+    With multifidelity emulation the design points are the target runs (decision 45)."""
 
     #: design_points: held-out design points, each emulated without its fold.  validation_points: the
     #: points of inputs.validation_*, simulated apart from the design, emulated by the full-design
@@ -410,9 +410,6 @@ class Config(_Section):
                              "the source runs, or remove the file entries")
         if multifidelity is None and self.validation.source_counterparts != "drop":
             raise ValueError("validation.source_counterparts applies to multifidelity emulation only; remove it")
-        if multifidelity is not None and self.likelihood.emulator_inflation == "cross_validated":
-            raise ValueError("likelihood.emulator_inflation 'cross_validated' is not available with multifidelity "
-                             "emulation yet (decision 43, phase 3); the cross-validation still reports the factor")
         # Whatever sensitivity.enabled says: `bpk sensitivity` runs the analysis regardless.
         if (multifidelity is not None and multifidelity.model == "nonlinear"
                 and self.sensitivity.emulator_draws > 0):

@@ -75,10 +75,14 @@ from .validation import (
     INFLATION_BRACKET,
     applied_emulator_inflation,
     check_cross_validation_feasible,
+    check_source_runs_left,
     cross_validated_inflation,
+    few_runs_for_inflation,
+    few_runs_text,
     inflation_limit,
     inflation_text,
     interval_text,
+    require_source_runs,
     validation_point_check,
     whitened_svd,
 )
@@ -115,6 +119,8 @@ class ClosureRecord(RunRecord):
     inflation: dict[str, Any] | None = None
     #: The joint check at the validation points (closure.truths: validation_points).
     point_check: dict[str, Any] | None = None
+    #: Multifidelity: the fewest and most source runs in the mock emulators' training data.
+    source_runs: tuple[int, int] | None = None
 
 
 # --------------------------------------------------------------------------- planning
@@ -175,6 +181,14 @@ class BankHoldout:
       never enter it).
 
     The likelihood then compares data and the latent emulator as for independent noise.
+
+    Multifidelity: source runs whose banks used the held-out banks' random numbers would bring that noise back
+    into the training data.  Nothing in the inputs says whether they do, so with as many source banks as target
+    banks (:attr:`Dataset.paired_source_banks`) the same ones are held out of the source values; if they are
+    independent, that costs only their share of the source statistics.  Otherwise the source runs stay as they
+    are, taken as independent.  (Noise common to all source runs mostly moves the source model as a whole, which
+    the discrepancy, fitted to target runs without that noise, takes out again: on the multifidelity example the
+    choice made no measurable difference, decision 45.)
     """
 
     groups: tuple[tuple[int, ...], ...]
@@ -198,18 +212,30 @@ class BankHoldout:
         """Noise factor of the leave-group-out values at ``rows``, (n, m, r), output units."""
         B, g = self.n_banks, self.size
         if dataset.noise_from_banks:
-            rest = np.asarray(dataset.bank_values.replicates[rows])[..., self._others(group)]
-            return (rest - rest.mean(axis=-1, keepdims=True)) / np.sqrt((B - g) * (B - g - 1))
+            return self._estimated_factor(dataset.bank_values.replicates[rows], group)
         return np.asarray(dataset.simulation_noise_factor[rows]) * np.sqrt(B / (B - g))
+
+    def _estimated_factor(self, replicates: np.ndarray, group: int) -> np.ndarray:
+        """Noise factor of the mean of the banks that ``group`` leaves, estimated from their spread."""
+        rest = np.asarray(replicates)[..., self._others(group)]
+        left = self.n_banks - self.size
+        return (rest - rest.mean(axis=-1, keepdims=True)) / np.sqrt(left * (left - 1))
+
+    def _without_group(self, data: TrainingData, replicates: np.ndarray, factor: np.ndarray,
+                       group: int) -> TrainingData:
+        """``data`` with the leave-group-out values and their noise."""
+        B, g = self.n_banks, self.size
+        values = (B * data.outputs - replicates[:, :, list(self.groups[group])].sum(axis=2)) / (B - g)
+        return replace(data, outputs=values, output_se=np.sqrt((factor**2).sum(axis=2)), output_noise_factor=factor)
 
     def training(self, dataset: Dataset, group: int, design_ids: list[str]) -> TrainingData:
         """Training data of the emulator for ``group``, restricted to ``design_ids``."""
-        B, g = self.n_banks, self.size
-        held = list(self.groups[group])
-        values = (B * dataset.simulations - dataset.bank_values.replicates[:, :, held].sum(axis=2)) / (B - g)
-        factor = self.noise_factor(dataset, group)
-        data = replace(dataset.training_data(), outputs=values, output_se=np.sqrt((factor**2).sum(axis=2)),
-                       output_noise_factor=factor)
+        data = self._without_group(dataset.training_data(), dataset.bank_values.replicates,
+                                   self.noise_factor(dataset, group), group)
+        paired = dataset.paired_source_banks
+        if paired is not None:
+            data = replace(data, source=self._without_group(
+                data.source, paired.replicates, self._estimated_factor(paired.replicates, group), group))
         return data.subset(design_ids)
 
     def target(self, dataset: Dataset, group: int, row: int) -> tuple[np.ndarray, np.ndarray]:
@@ -245,7 +271,7 @@ def resolve_held_out_banks(config: Config, dataset: Dataset) -> int:
             "'banks', or inputs.simulation_banks"
         )
     n_banks = banks.replicates.shape[2]
-    needed = 2 if dataset.noise_from_banks else 1
+    needed = 2 if dataset.noise_from_banks or dataset.paired_source_banks is not None else 1
     if size is None:
         ratio = float(np.median(np.asarray(dataset.simulation_se) ** 2 / np.diag(np.asarray(dataset.measurement_cov))))
         groups = n_banks if ratio <= 0 else int(np.clip(round(1 / ratio), min(MIN_BANK_GROUPS, n_banks), n_banks))
@@ -259,15 +285,13 @@ def resolve_held_out_banks(config: Config, dataset: Dataset) -> int:
         raise ConfigError(
             f"closure.held_out_banks = {size} leaves {n_banks - size} of {n_banks} banks for the emulators; "
             f"at least {needed} are needed"
-            + (" (their noise is estimated from the remaining banks)" if dataset.noise_from_banks else "")
+            + (" (their noise is estimated from the remaining banks)" if needed == 2 else "")
         )
     return size
 
 
 def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tuple[int, EmceeSettings]:
     """Check that the study is feasible; returns the number of mocks and the mock sampler settings."""
-    if config.emulator.settings.multifidelity is not None:
-        raise ConfigError("closure studies with multifidelity emulation are not available yet (decision 43, phase 3)")
     settings = config.closure_inference_settings()
     if config.closure.truths == "validation_points":
         return _validation_preflight(config, dataset, mocks, settings)
@@ -287,6 +311,13 @@ def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tu
                 "likelihood.emulator_inflation is 'cross_validated': each mock emulator estimates its factor by "
                 f"cross-validating its {dataset.n_design - largest_fold} training points, but {error}"
             ) from None
+        n_emulated, left = len(dataset.emulated_names), dataset.n_design - largest_fold
+        if few_runs_for_inflation(left, n_emulated) and not few_runs_for_inflation(dataset.n_design, n_emulated):
+            warnings.warn(
+                f"closure: each mock emulator's inflation factor comes from its own training points: with "
+                f"{few_runs_text(left, n_emulated)}. The analysis's factor comes from {dataset.n_design} runs and is "
+                "likely smaller, so the study may look more conservative than the analysis is",
+                PocketknifeWarning, stacklevel=2)
     available = int(_inside_prior(dataset).sum())
     if available == 0:
         raise ConfigError("no design point lies inside the prior support; there are no mock truths")
@@ -305,13 +336,36 @@ def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tu
             f"the mock analyses use nwalkers = {settings.nwalkers} (inference.settings with closure.inference); "
             f"at least {needed} are needed"
         )
+    if config.emulator.settings.multifidelity is not None:
+        _check_source_runs(config, dataset, n_mocks)
     return n_mocks, settings
+
+
+def _check_source_runs(config: Config, dataset: Dataset, n_mocks: int) -> None:
+    """Multifidelity: reject a study that leaves a mock emulator, or one of its nested cross-validation fits,
+    fewer than two source runs."""
+    training = dataset.training_data()
+    folds = config.closure.folds
+    plan = plan_folds(dataset, n_mocks, folds, derive_seeds(config.run.seed)["closure"])
+    for k in sorted(set(plan.loc[plan["mock"] >= 0, "fold"])):
+        ids = plan.loc[plan["fold"] != k, "design_id"].tolist()
+        name = f"fold {k + 1} of closure.folds = {folds}"
+        require_source_runs(training, ids, name)
+        if config.likelihood.emulator_inflation == "cross_validated":
+            check_source_runs_left(training.subset(ids), config.validation.fraction,
+                                   config.validation.cross_validation_folds, config.validation.seed,
+                                   within=f" within {name}")
 
 
 def _validation_preflight(config: Config, dataset: Dataset, mocks: int | None,
                           settings: EmceeSettings) -> tuple[int, EmceeSettings]:
     """closure_preflight for validation points: one emulator on the full design (its pca_components and
     cross-validation are checked by the run's preflight)."""
+    mf = config.emulator.settings.multifidelity
+    if mf is not None and mf.model == "nonlinear":
+        raise ConfigError(
+            "closure.truths: validation_points needs the emulator's covariance between the points, which the nonlinear "
+            "multifidelity model does not give; use closure.truths: design_points, or multifidelity.model: linear")
     available = dataset.validation_points.n_point
     requested = mocks if mocks is not None else config.closure.mocks
     n_mocks = min(DEFAULT_MOCKS, available) if requested is None else int(requested)
@@ -495,6 +549,13 @@ def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, auto
             f"the analysis's {holdout.n_banks}: it is more overconfident than the analysis's emulator, so the study "
             "is pessimistic" + (" (the analysis itself also has too few)" if holdout.n_banks < MIN_REPLICATES else "")
         )
+    source = {}
+    if dataset.source_design is not None:
+        source["source_banks"] = (
+            "the same banks are held out of the source runs, in case the two fidelities share random numbers"
+            if dataset.paired_source_banks is not None else
+            "the source runs keep all their banks, and their noise is taken as independent of the target's: they do "
+            f"not come as {holdout.n_banks} banks, so none can be matched to the held-out ones")
     return {
         "n_banks": holdout.n_banks,
         "banks_per_mock": holdout.size,
@@ -503,6 +564,7 @@ def _bank_info(dataset: Dataset, holdout: BankHoldout, mocks: pd.DataFrame, auto
         "training_noise": "re-estimated from the other banks" if dataset.noise_from_banks
         else "the supplied noise factor times sqrt(B / (B - g))",
         "mock_noise_variance_over_measurement": {"median": median, "max": float(ratios.max())},
+        **source,
         "caveats": caveats,
         "note": "mock data = mean of the held-out banks at the design point; its noise is independent of the "
         "emulator's training noise, unlike real data it is not zero, and the likelihood includes it",
@@ -1134,6 +1196,9 @@ def _fold_emulators(record: ClosureRecord) -> tuple[dict, dict]:
                           "fit_seed": int(np.random.SeedSequence([seed, 5, k, g + 1]).generate_state(1)[0]),
                           "measurement_cov": dataset.measurement_cov, "scale_powers": dataset.scale_powers}
             fits.append((settings, fit_seed, data, output_scale, nested))
+        if dataset.source_design is not None:
+            left = [data.source.n_design for _, _, data, _, _ in fits]
+            record.source_runs = (min(left), max(left))
         fitted = _fit_emulators(fits, record.jobs)
         emulators = {key: emulator for key, (emulator, _) in zip(keys, fitted)}
         inflations = {key: applied_emulator_inflation(setting, None if setting != "cross_validated"
@@ -1194,7 +1259,8 @@ def _validation_emulator(record: ClosureRecord) -> tuple[dict, dict]:
             [(settings, record.seeds["emulator_final"], dataset.training_data(), output_scale, nested)], 1)
         applied = applied_emulator_inflation(setting, None if setting != "cross_validated"
                                              else {"emulator_inflation": {"factor": estimate}})
-        logger.info("emulator fitted on all %d design points", dataset.n_design)
+        logger.info("emulator fitted on all %d design points%s", dataset.n_design,
+                    "" if dataset.source_design is None else f" and {dataset.n_source} source runs")
         if setting != "none":
             record.inflation = {
                 "setting": setting,
@@ -1436,8 +1502,10 @@ def _validation_intro(record: ClosureRecord) -> list[str]:
     scale = any(p.is_scale for p in d.parameters)
     lines = [
         f"{record.n_mocks} mocks from validation points ({check['n_points']} given), simulated apart from the "
-        f"{d.n_design} design points with random numbers of their own, all emulated by the emulator fitted on the "
-        "whole design (as `bpk run` fits it). Mock data: each point's simulated values"
+        f"{d.n_design} {'design points' if d.source_design is None else 'target runs'} with random numbers of their "
+        "own, all emulated by the emulator fitted on the whole design"
+        + ("" if d.source_design is None else f" and the {d.n_source} source runs")
+        + " (as `bpk run` fits it). Mock data: each point's simulated values"
         + (" times scale factors drawn from the prior" if scale else "")
         + " plus a draw from the measurement covariance; the likelihood adds the point's own simulation noise "
         "covariance, estimated from its replicates.",
@@ -1498,13 +1566,26 @@ def write_closure_summary(record: ClosureRecord) -> Path:
 
     d, cal, s = record.dataset, record.calibration, record.inference_settings
     lines = [f"# Closure study: {record.config.run.name}", ""]
+    source = ""
+    if record.source_runs is not None:
+        from .multifidelity import nested_fraction
+
+        fewest, most = record.source_runs
+        if not nested_fraction(d.design, d.source_design)[0]:
+            source = f", with all {d.n_source} source runs, none of them at a target run's parameters"
+        elif record.config.validation.source_counterparts == "drop":
+            source = (f", with {fewest if fewest == most else f'{fewest} to {most}'} of the {d.n_source} source runs: "
+                      "those at held-out target points are dropped")
+        else:
+            source = f", with all {d.n_source} source runs, those at held-out target points included"
     if record.point_check is not None:
         lines += _validation_intro(record)
     else:
         lines.append(
-            f"{cal['n_mocks']} mocks from held-out design points ({int(record.folds['inside_prior'].sum())} of "
+            f"{cal['n_mocks']} mocks from held-out {'target runs' if source else 'design points'} "
+            f"({int(record.folds['inside_prior'].sum())} of "
             f"{d.n_design} lie inside the prior), {record.config.closure.folds}-fold emulators "
-            f"(each mock is emulated without its own fold). Mock data: simulated outputs"
+            f"(each mock is emulated without its own fold{source}). Mock data: simulated outputs"
             + (f" from {record.bank_holdout.size} held-out bank(s) of {record.bank_holdout.n_banks} (their mean; each "
                "mock's emulator is fitted on the other banks, so the mock's simulation noise is independent of its "
                "training noise)" if record.bank_holdout is not None else "")
@@ -1534,7 +1615,7 @@ def write_closure_summary(record: ClosureRecord) -> Path:
                   + (" (automatic)" if info["automatic"] else "") + f", in {len(info['groups'])} groups; the "
                   f"emulators' training noise is {info['training_noise']}. The mocks' simulation noise has "
                   f"{ratio['median']:.2g}x the measurement variance (median; up to {ratio['max']:.2g}x); real data "
-                  "have none."]
+                  "have none." + (f" Source runs: {info['source_banks']}." if "source_banks" in info else "")]
         lines += [f"- **Caveat:** {caveat}." for caveat in info["caveats"]]
     if cal.get("weighting"):
         lines += ["", f"Prior weighting: the priors of the emulated parameters are not uniform, so each mock is "

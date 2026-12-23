@@ -47,6 +47,9 @@ THRESHOLDS = {
     "cv_likelihood_chi2_excess_max": 0.10,
     "cv_likelihood_chi2_excess_z_min": 3.0,
     "cv_inflation_factor_max": 1.2,
+    # Below this many (target) runs per emulated parameter the cross-validated factor is a rough estimate, more
+    # often too large than too small (decision 45).
+    "cv_inflation_runs_per_parameter_min": 10,
     # Multifidelity against target-only cross-validated errors: |z| of the paired difference for a verdict.
     "multifidelity_difference_z": 2.0,
     # Two-sided normal quantile of the factor interval at validation points (95 %).
@@ -120,9 +123,20 @@ def check_cross_validation_feasible(n_design: int, n_observable: int, folds: int
 # --------------------------------------------------------------------------- holdout
 
 
-def check_source_runs_left(training: TrainingData, fraction: float, folds: int | None, split_seed: int) -> None:
+def require_source_runs(training: TrainingData, train_ids: Sequence[str], name: str) -> None:
+    """Reject a multifidelity fit on ``train_ids`` with fewer than two source runs left."""
+    left = training.subset(train_ids).source.n_design
+    if left < 2:
+        raise ConfigError(f"{name} leaves {left} source run(s) to fit with, and multifidelity emulation needs at "
+                          "least 2: those at held-out target points are dropped (validation.source_counterparts: "
+                          "drop). Add source runs, or set it to 'keep'")
+
+
+def check_source_runs_left(training: TrainingData, fraction: float, folds: int | None, split_seed: int,
+                           within: str = "") -> None:
     """Multifidelity: reject a holdout (``folds`` None) or cross-validation that leaves a fit fewer than two
-    source runs, once those at the held-out target points are dropped."""
+    source runs, once those at the held-out target points are dropped.  ``within`` names the fit whose training
+    points these are, if it is not the analysis's."""
     ids = np.array(training.design_ids)
     if folds is None:
         kept = [("the holdout", list(holdout_split(training.design_ids, fraction, split_seed)[0]))]
@@ -131,11 +145,18 @@ def check_source_runs_left(training: TrainingData, fraction: float, folds: int |
         kept = [(f"fold {k + 1} of validation.cross_validation_folds = {folds}", ids[fold != k].tolist())
                 for k in range(folds)]
     for name, train_ids in kept:
-        left = training.subset(train_ids).source.n_design
-        if left < 2:
-            raise ConfigError(f"{name} leaves {left} source run(s) to fit with, and multifidelity emulation needs at "
-                              "least 2: those at held-out target points are dropped (validation.source_counterparts: "
-                              "drop). Add source runs, or set it to 'keep'")
+        require_source_runs(training, train_ids, name + within)
+
+
+def few_runs_for_inflation(n_runs: int, n_emulated: int) -> bool:
+    """Whether the cross-validated inflation factor of a design of ``n_runs`` is only a rough estimate."""
+    return n_runs < THRESHOLDS["cv_inflation_runs_per_parameter_min"] * n_emulated
+
+
+def few_runs_text(n_runs: int, n_emulated: int) -> str:
+    return (f"{n_runs} runs for {n_emulated} emulated parameter(s), fewer than "
+            f"{THRESHOLDS['cv_inflation_runs_per_parameter_min']} per parameter, a cross-validated factor is a rough "
+            "estimate, more often too large than too small")
 
 
 @dataclass(eq=False)
@@ -484,17 +505,14 @@ def _likelihood_chi2_excess(table: pd.DataFrame, m: int) -> tuple[float, float |
     return 1.0 + excess / (len(table) * m), (excess / sd if sd > 0 else None)
 
 
-def _remedy(multifidelity: bool, emulator_uncertainty: bool, needed: float | None, applied: float) -> str:
-    """What to do about emulator errors larger than the likelihood assumes.  Closure studies and
-    'cross_validated' are not available with source runs."""
-    if not multifidelity:
-        return "check with `bpk closure`" + ("" if emulator_uncertainty else
-                                             ", or include the emulator uncertainty in the likelihood")
+def _remedy(multifidelity: bool, emulator_uncertainty: bool) -> str:
+    """What to do about emulator errors larger than the likelihood assumes."""
+    options = ["check with `bpk closure`"]
+    if multifidelity:
+        options.append("add target runs")
     if not emulator_uncertainty:
-        return "add target runs, or include the emulator uncertainty in the likelihood"
-    if needed is not None and needed > applied and inflation_limit(needed) is None:
-        return f"add target runs, or set likelihood.emulator_inflation: {needed:.2f} (the factor cross-validated here)"
-    return "add target runs"
+        options.append("include the emulator uncertainty in the likelihood")
+    return ", ".join(options[:-1]) + (", or " if len(options) > 1 else "") + options[-1]
 
 
 def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
@@ -698,7 +716,7 @@ def cross_validate(
         training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
         dict(scale_powers or {}), noise_split=True)
     inflation_metrics = _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation,
-                                           multifidelity=training.source is not None)
+                                           training.n_design, len(training.parameter_names))
     applied = inflation_metrics["applied"]
     table = pd.DataFrame(rows)
     without_inflation = None
@@ -739,7 +757,7 @@ def cross_validate(
             f"chi2/m at the true parameters is {chi2:.2f} instead of 1{z_text}; posteriors are "
             "likely overconfident. Common with few "
             + ("design points" if training.source is None else "target runs") + " per parameter; "
-            + _remedy(training.source is not None, emulator_uncertainty, inflation_metrics["factor"], applied)
+            + _remedy(training.source is not None, emulator_uncertainty)
         )
         _warn(metrics["warning"])
     metrics["emulator_inflation"] = inflation_metrics
@@ -763,8 +781,8 @@ def cross_validate(
     return metrics, table
 
 
-def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation,
-                       multifidelity: bool = False) -> dict[str, Any]:
+def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflation, n_runs: int,
+                       n_emulated: int) -> dict[str, Any]:
     if not emulator_uncertainty:
         return {"factor": None, "setting": inflation, "applied": 1.0,
                 "note": "not estimated: the likelihood leaves out the emulator covariance"}
@@ -778,6 +796,10 @@ def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflat
         "independent points: errors of one fold's emulator are correlated, so z overstates the significance); "
         "per fold and a leave-one-fold-out standard error. Applied: max(1, a) with 'cross_validated'"
     )
+    result["runs_per_parameter"] = n_runs / n_emulated
+    few = few_runs_for_inflation(n_runs, n_emulated)
+    if few:
+        result["note"] += f". With {few_runs_text(n_runs, n_emulated)}"
     factor, z = result["factor"], result["excess_z"]
     if (inflation == "none" and factor is not None and factor >= THRESHOLDS["cv_inflation_factor_max"]
             and z is not None and z >= THRESHOLDS["cv_likelihood_chi2_excess_z_min"]):
@@ -787,8 +809,8 @@ def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflat
             f"{inflation_text(factor, '.2f')}" + ("" if se is None else f" +- {se:.2f}")
             + f" times the emulator covariance (excess "
             f"z = {z:.1f} at 1); posteriors are likely overconfident"
-            + (". likelihood.emulator_inflation: cross_validated multiplies the emulator covariance by this factor"
-               if not multifidelity else "; " + _remedy(True, True, factor, 1.0))
+            + ". likelihood.emulator_inflation: cross_validated multiplies the emulator covariance by this factor"
+            + (f"; with {few_runs_text(n_runs, n_emulated)}" if few else "")
         )
     elif inflation == "cross_validated" and inflation_limit(factor) == "upper":
         result["warning"] = (

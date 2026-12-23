@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.base import clone
 from sklearn.gaussian_process import GaussianProcessRegressor
@@ -18,7 +19,7 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 import bayesian_pocketknife.multifidelity as multifidelity
 import bayesian_pocketknife.runner as runner
 import bayesian_pocketknife.validation as validation
-from bayesian_pocketknife.closure import run_closure
+from bayesian_pocketknife.closure import BankHoldout, _bank_info, closure_preflight, plan_folds, run_closure
 from bayesian_pocketknife.config import Config, MultiFidelitySettings, PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator
@@ -39,6 +40,8 @@ from bayesian_pocketknife.sensitivity import sobol_bounds
 from bayesian_pocketknife.validation import cross_validate, posterior_coverage, validate_holdout
 
 from .conftest import ROOT, edit_yaml
+from .test_closure import FAST
+from .test_validation_points import _use_validation_points, _write_h5
 
 EXAMPLE = ROOT / "examples" / "synthetic_multifidelity"
 HAS_EMUKIT = importlib.util.find_spec("emukit") is not None and importlib.util.find_spec("GPy") is not None
@@ -514,7 +517,6 @@ def _config(tmp_path, change):
      "go with multifidelity emulation only"),
     (lambda c: c["emulator"]["settings"].update(training_noise="independent_standard_errors")
      or c["emulator"]["settings"]["multifidelity"].update(implementation="emukit"), "one noise level per fidelity"),
-    (lambda c: c["likelihood"].update(emulator_inflation="cross_validated"), "phase 3"),
     (lambda c: c["emulator"]["settings"]["multifidelity"].update(samples=50), "nonlinear model only"),
     # `bpk sensitivity` runs whatever sensitivity.enabled says.
     (lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear", implementation="emukit")
@@ -606,14 +608,18 @@ def test_a_multifidelity_run(mf_run):
     assert "Multifidelity PCA-GP (builtin, linear model) fitted on 12 target runs" in summary
     assert "Multifidelity against the target runs alone" in summary
     assert "(section _section" not in summary and "were multiplied by the target's spread" not in summary
-    # The method described is the one used, and no advice points to what source runs rule out.
+    # The method described is the one used.
     assert "target = rho x source + discrepancy" in summary and "one independent GP per" not in summary
     assert "estimated from the target runs' residuals" in summary
     cv = record.validation.metrics["cross_validation"]
     assert "warning" in cv  # 12 target runs: chi2/m 1.17 with an excess z above 3
     texts = summary + (run_dir / "status.json").read_text() + (run_dir / "validation" / "metrics.json").read_text()
-    assert "check with `bpk closure`" not in texts and "consider `cross_validated`" not in texts
-    assert "cross_validated multiplies" not in texts and "add target runs" in cv["warning"]
+    assert "check with `bpk closure`, or add target runs" in cv["warning"] and "check with `bpk closure`" in summary
+    # 6 target runs per parameter: the factor is not recommended without saying how rough it is.
+    inflation = cv["emulator_inflation"]
+    assert inflation["runs_per_parameter"] == 6 and "12 runs for 2 emulated parameter(s)" in inflation["note"]
+    assert ("warning" in inflation) == ("cross_validated multiplies" in texts)
+    assert "warning" not in inflation or "rough estimate" in inflation["warning"]
 
 
 def test_the_summary_names_the_runs_it_is_about(mf_run):
@@ -637,10 +643,153 @@ def test_the_summary_names_the_runs_it_is_about(mf_run):
     assert any("target(x) = g(x, source(x))" in t for t in texts) and not any("rho x source" in t for t in texts)
 
 
-def test_closure_is_refused_with_multifidelity(mf_run):
-    _, config = mf_run
-    with pytest.raises(ConfigError, match="phase 3"):
-        run_closure(config, mocks=2)
+# --------------------------------------------------------------------------- closure studies (decision 45)
+
+
+def _closure_config(directory, results, **closure):
+    """The example there with a fast closure study."""
+    def change(config):
+        config["run"]["output_root"] = str(results)
+        config["emulator"]["settings"]["optimizer_restarts"] = 0
+        config["closure"] = {"mocks": 3, "folds": 4, "inference": dict(FAST), **closure}
+
+    edit_yaml(directory / "config.yaml", change)
+    return directory / "config.yaml"
+
+
+def _quiet(function, *args, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return function(*args, **kwargs)
+
+
+@pytest.mark.slow
+def test_closure_at_target_runs(mf, tmp_path):
+    """Nested source runs: each fold drops those at its held-out target runs, or keeps them if told to; the
+    inflation factor is cross-validated within each fold."""
+    mf.write_example(tmp_path / "nested", nested=True)
+    config = _closure_config(tmp_path / "nested", tmp_path / "results")
+    edit_yaml(config, lambda c: c["likelihood"].update(emulator_inflation="cross_validated"))
+    record = _quiet(run_closure, config)
+    n_source = record.dataset.n_source
+    assert record.status == "completed" and record.source_runs == (n_source - 3, n_source - 3)
+    summary = (record.run_dir / "summary.md").read_text()
+    assert "3 mocks from held-out target runs (12 of 12 lie inside the prior)" in summary
+    assert f"with {n_source - 3} of the {n_source} source runs: those at held-out target points are dropped" in summary
+    assert record.inflation is not None and all(f >= 1 for f in record.mocks["emulator_inflation"])
+    edit_yaml(config, lambda c: (c["validation"].update(source_counterparts="keep"),
+                                 c["likelihood"].update(emulator_inflation="none")))
+    kept = _quiet(run_closure, config)
+    assert kept.source_runs == (n_source, n_source)
+    assert "source runs, those at held-out target points included" in (kept.run_dir / "summary.md").read_text()
+
+
+def test_closure_needs_two_source_runs_in_every_fold(mf, tmp_path):
+    """Checked before anything is fitted, in the mock emulators and in their nested cross-validation."""
+    mf.write_example(tmp_path / "mf", n_source=13, nested=True)  # a source run at every target run
+    config = _closure_config(tmp_path / "mf", tmp_path / "results", folds=2)
+    dataset = _quiet(load_dataset, load_config(config))
+
+    def check(keep, **changes):
+        """Keep the source runs at the target runs ``keep`` only."""
+        rows = [int(np.flatnonzero((dataset.source_design == dataset.design[k]).all(axis=1))[0]) for k in keep]
+        few = dataclasses.replace(dataset, source_design=dataset.source_design[rows],
+                                  source_design_ids=tuple(dataset.source_design_ids[i] for i in rows),
+                                  source_simulations=dataset.source_simulations[rows])
+        edit_yaml(config, lambda c: [c[section].update(values) for section, values in changes.items()])
+        return _quiet(closure_preflight, load_config(config), few, 12)
+
+    plan = plan_folds(dataset, 12, 2, runner.derive_seeds(12345)["closure"])
+    first, second = (np.flatnonzero(plan["fold"] == k) for k in (0, 1))
+    with pytest.raises(ConfigError, match="fold 1 of closure.folds = 2 leaves 1 source run"):
+        check([*first, second[0]])
+    assert check([*first[:2], *second[:2]])[0] == 12
+    with pytest.raises(ConfigError, match="cross_validation_folds = 2 within fold . of closure.folds = 2 leaves"):
+        check([*first[:2], *second[:2]], likelihood={"emulator_inflation": "cross_validated"},
+              validation={"cross_validation_folds": 2}, emulator={"settings": {
+                  **load_config(config).emulator.settings.model_dump(exclude_none=True), "pca_components": 2}})
+
+
+def _validation_files(mf, out, n=4, replicates=24):
+    """Validation points of the example: target runs elsewhere, each with bootstrap replicates."""
+    rng = np.random.default_rng(5)
+    X = rng.uniform(0.1, 0.9, size=(n, 2))
+    X = np.array([p[2] for p in mf.PARAMETERS]) + X * np.array([p[3] - p[2] for p in mf.PARAMETERS])
+    Y, ids = mf.target_model(X), [f"v{i}" for i in range(n)]
+    noise = 0.01 * np.abs(Y)[:, :, None] * rng.standard_normal((*Y.shape, replicates))
+    noise -= noise.mean(axis=2, keepdims=True)
+    rows = ["design_id," + ",".join(p[0] for p in mf.PARAMETERS)]
+    rows += [f"{i}," + ",".join(repr(float(v)) for v in x) for i, x in zip(ids, X)]
+    (out / "validation_design.csv").write_text("\n".join(rows) + "\n")
+    rows = ["design_id,observable_id,value"]
+    rows += [f"{i},{o},{float(v)!r}" for i, y in zip(ids, Y) for o, v in zip(mf.OBSERVABLE_IDS, y)]
+    (out / "validation_simulations.csv").write_text("\n".join(rows) + "\n")
+    _write_h5(out / "validation_replicates.h5", ids, mf.OBSERVABLE_IDS, Y[:, :, None] + noise, kind="bootstrap")
+
+
+def test_closure_at_validation_points(mf, tmp_path):
+    out = tmp_path / "mf"
+    mf.write_example(out)
+    _validation_files(mf, out)
+    config = _closure_config(out, tmp_path / "results")
+    edit_yaml(config, _use_validation_points)
+    record = _quiet(run_closure, config)
+    assert record.status == "completed" and record.point_check["n_points"] == 4
+    assert "apart from the 12 target runs" in (record.run_dir / "summary.md").read_text()
+    assert "and the 60 source runs (as `bpk run` fits it)" in (record.run_dir / "summary.md").read_text()
+    # The nonlinear model has no covariance between points: refused before a run directory is made.
+    edit_yaml(config, lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear",
+                                                                                  implementation="emukit"))
+    nonlinear = load_config(config)
+    with pytest.raises(ConfigError, match="nonlinear multifidelity model does not give"):
+        _quiet(closure_preflight, nonlinear, load_dataset(nonlinear), None)
+
+
+@pytest.mark.parametrize("source_banks", [20, 10])
+def test_held_out_banks_of_the_source_runs(mf, tmp_path, source_banks):
+    """As many source banks as target banks: the same ones are held out, values and noise.  Otherwise the
+    source runs are untouched, and the summary says so."""
+    out = tmp_path / "mf"
+    mf.write_example(out, replicates=20, shared=True)
+    config = _closure_config(out, tmp_path / "results", held_out_banks=5)
+    dataset = _quiet(load_dataset, load_config(config))
+    if source_banks != 20:
+        banks = dataset.source_simulation_replicates
+        fewer = dataclasses.replace(banks, replicates=banks.replicates[:, :, :source_banks])
+        dataset = dataclasses.replace(dataset, source_simulation_replicates=fewer)
+    assert (dataset.paired_source_banks is not None) == (source_banks == 20)
+    holdout = BankHoldout.plan(20, 5, seed=3)
+    ids = list(dataset.design_ids[2:])
+    data = holdout.training(dataset, 1, ids)
+    others = [b for b in range(20) if b not in holdout.groups[1]]
+    whole = dataset.training_data().subset(ids)
+    replicates = {"target": np.asarray(dataset.simulation_replicates.replicates)[2:]}
+    np.testing.assert_allclose(data.outputs, replicates["target"][..., others].mean(axis=2), rtol=1e-10)
+    if source_banks == 20:
+        rest = np.asarray(dataset.source_simulation_replicates.replicates)[..., others]
+        np.testing.assert_allclose(data.source.outputs, rest.mean(axis=2), rtol=1e-10)
+        F = data.source.output_noise_factor
+        np.testing.assert_allclose(F[3] @ F[3].T, np.cov(rest[3]) / 15, rtol=1e-8)
+        np.testing.assert_allclose(data.source.output_se, np.sqrt((F**2).sum(axis=2)))
+    else:
+        np.testing.assert_array_equal(data.source.outputs, whole.source.outputs)
+        np.testing.assert_array_equal(data.source.output_noise_factor, whole.source.output_noise_factor)
+    mocks = pd.DataFrame({"mock": [0], "bank_group": [0]}, index=[2])
+    text = _bank_info(dataset, holdout, mocks, False)["source_banks"]
+    assert ("the same banks are held out" in text) == (source_banks == 20)
+    assert ("keep all their banks" in text) == (source_banks != 20)
+
+
+def test_cross_validated_inflation_with_source_runs(mf, tmp_path):
+    """Allowed, and with few target runs per parameter the inputs check says that the factor is rough."""
+    mf.write_example(tmp_path / "few")
+    mf.write_example(tmp_path / "enough", n_target=20)
+    for name, n, told in (("few", 12, True), ("enough", 20, False)):
+        config = tmp_path / name / "config.yaml"
+        edit_yaml(config, lambda c: c["likelihood"].update(emulator_inflation="cross_validated"))
+        texts = [w for w in check_inputs(config).warnings if "a cross-validated factor is a rough estimate" in w]
+        assert bool(texts) == told, name
+        assert not told or f"{n} runs for 2 emulated parameter(s)" in texts[0]
 
 
 def test_every_validation_warning_is_in_the_metrics(mf_run, tmp_path, monkeypatch):
@@ -662,15 +811,12 @@ def test_every_validation_warning_is_in_the_metrics(mf_run, tmp_path, monkeypatc
     assert {"negative transfer (test)", "a caveat (test)"} <= set(record.validation.metrics["warnings"])
 
 
-@pytest.mark.parametrize("needed, uncertainty, applied, expected", [
-    (2.0, True, 1.0, "add target runs, or set likelihood.emulator_inflation: 2.00 (the factor cross-validated here)"),
-    (2.0, True, 3.0, "add target runs"),
-    (100.0, True, 1.0, "add target runs"),
-    (None, False, 1.0, "add target runs, or include the emulator uncertainty in the likelihood"),
-])
-def test_advice_with_source_runs(needed, uncertainty, applied, expected):
-    assert validation._remedy(True, uncertainty, needed, applied) == expected
-    assert "bpk closure" in validation._remedy(False, uncertainty, needed, applied)
+def test_advice_with_source_runs():
+    include = "include the emulator uncertainty in the likelihood"
+    assert validation._remedy(True, True) == "check with `bpk closure`, or add target runs"
+    assert validation._remedy(True, False) == f"check with `bpk closure`, add target runs, or {include}"
+    assert validation._remedy(False, True) == "check with `bpk closure`"
+    assert validation._remedy(False, False) == f"check with `bpk closure`, or {include}"
 
 
 def test_warnings_of_the_comparison_fits_say_so(mf, monkeypatch):
