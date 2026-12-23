@@ -904,6 +904,13 @@ which need the `emukit` extra, on the same PCA basis:
   simulation noise: noise common to all source runs shifts the source model as a whole, and the
   discrepancy takes that out.
 - **Validation points** need the covariance between points, so the `nonlinear` model is refused.
+  **Don't run the source model at them.** The study tests the emulator of `bpk run`, trained on every
+  source run, and at a point with its own source run that emulator knows more than elsewhere. On
+  rough toy functions with 16 target and 20 other source runs, its error at such points was 0.25
+  measurement sd against 0.32 elsewhere, while the factor they needed was larger (1.60 against
+  1.08), because the stated covariance shrinks more than the error. With 60 other source runs both
+  differences were small (0.22 against 0.24, 1.16 against 1.03). `bpk closure` warns about such points (not with
+  `source_counterparts: keep`), and the summary counts them.
 - **Cost.** Emukit's `nonlinear` model is slow: about 8 minutes for 12 design-point mocks on the
   toy, against half a minute for `builtin`.
 

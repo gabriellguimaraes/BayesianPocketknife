@@ -47,7 +47,7 @@ from joblib import Parallel, delayed
 from scipy import stats
 
 from .config import Config, EmceeSettings, load_config
-from .data import MIN_REPLICATES, Dataset, TrainingData, load_dataset
+from .data import MIN_REPLICATES, Dataset, TrainingData, load_dataset, matching_points
 from .emulator import (
     PCAGPEmulator,
     check_pca_components,
@@ -379,6 +379,14 @@ def _validation_preflight(config: Config, dataset: Dataset, mocks: int | None,
             f"the mock analyses use nwalkers = {settings.nwalkers} (inference.settings with closure.inference); "
             f"at least {needed} are needed"
         )
+    with_source = _points_with_source_runs(dataset)
+    if with_source and config.validation.source_counterparts == "drop":
+        warnings.warn(
+            f"closure: {with_source} of {available} validation points also have a source run at the same parameters, "
+            "and the emulator is trained on it. The emulator knows more there than elsewhere, so these points do not "
+            "represent the rest of the parameter space: its errors tend to be smaller there, and the inflation factor "
+            "they need can still come out larger. Use validation points without source runs",
+            PocketknifeWarning, stacklevel=2)
     needed_bytes = JOINT_CHECK_BYTES * (available * dataset.n_observable) ** 2
     free = _available_memory()
     if free is not None and needed_bytes > 0.8 * free:
@@ -388,6 +396,14 @@ def _validation_preflight(config: Config, dataset: Dataset, mocks: int | None,
             "study without a message. Use fewer validation points, or a computer with more memory",
             PocketknifeWarning, stacklevel=2)
     return n_mocks, settings
+
+
+def _points_with_source_runs(dataset: Dataset) -> int | None:
+    """Validation points with a source run at the same parameters (None without source runs).  They stay in the
+    training data whatever ``validation.source_counterparts`` says: the study tests the emulator of ``bpk run``."""
+    if dataset.source_design is None:
+        return None
+    return int(matching_points(dataset.validation_points.design, dataset.source_design).any(axis=1).sum())
 
 
 def _available_memory() -> int | None:
@@ -1282,6 +1298,8 @@ def _validation_emulator(record: ClosureRecord) -> tuple[dict, dict]:
         # Without the emulator uncertainty the likelihood gives the emulator covariance factor 0.
         in_likelihood = applied if config.likelihood.emulator_uncertainty else 0.0
         record.point_check = validation_point_check(emulator, dataset, in_likelihood)
+        if dataset.source_design is not None:
+            record.point_check["points_with_source_run"] = _points_with_source_runs(dataset)
         table = pd.DataFrame(record.point_check["points"])
         table.insert(1, "mock", record.folds["mock"].to_numpy())
         table.to_csv(run_dir / "closure" / "validation_points.csv", index=False)
@@ -1546,6 +1564,12 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
         f"- The points lie a median {check['nearest_design_distance_median']:.2f} from their nearest design point "
         f"(prior box scaled to the unit cube; design spacing {check['design_spacing_median']:.2f}).",
     ]
+    with_source = check.get("points_with_source_run")
+    if with_source is not None:
+        lines.append(
+            f"- {with_source} of the {check['n_points']} points also have a source run at the same parameters"
+            + (", which the emulator is trained on: it knows more there than elsewhere, so these points do not "
+               "represent the rest of the parameter space." if with_source else "."))
     rows = pd.DataFrame(check["points"])
     rows = rows.assign(ratio=rows["chi2_ratio"]).sort_values("ratio", ascending=False)
     shown = rows.head(10)

@@ -495,8 +495,9 @@ fidelity's realized output, which works either way (example: `generate.py --out 
 fidelity; the mocks are held-out target runs or validation points of the target model. With few
 target runs prefer validation points (`closure.truths: validation_points`): they test the
 analysis's own emulator, while each fold's emulator has fewer target runs, and the cross-validated
-factor is rough below 10 target runs per parameter. With as many source banks as target banks, a
-bank study holds the same banks out of both.
+factor is rough below 10 target runs per parameter. Do not run the source model at the validation
+points: the emulator would know more there than elsewhere (`bpk closure` warns). With as many source
+banks as target banks, a bank study holds the same banks out of both.
 
 Limits (decisions 43 and 45):
 - the same training-noise mode for both fidelities (Emukit: `deterministic` only);

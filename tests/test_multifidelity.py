@@ -21,7 +21,7 @@ import bayesian_pocketknife.runner as runner
 import bayesian_pocketknife.validation as validation
 from bayesian_pocketknife.closure import BankHoldout, _bank_info, closure_preflight, plan_folds, run_closure
 from bayesian_pocketknife.config import Config, MultiFidelitySettings, PCAGPSettings, load_config
-from bayesian_pocketknife.data import TrainingData, load_dataset
+from bayesian_pocketknife.data import TrainingData, load_dataset, read_saved_table
 from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
 from bayesian_pocketknife.multifidelity import (
@@ -737,12 +737,47 @@ def test_closure_at_validation_points(mf, tmp_path):
     assert record.status == "completed" and record.point_check["n_points"] == 4
     assert "apart from the 12 target runs" in (record.run_dir / "summary.md").read_text()
     assert "and the 60 source runs (as `bpk run` fits it)" in (record.run_dir / "summary.md").read_text()
+    assert "- 0 of the 4 points also have a source run at the same parameters." in (
+        record.run_dir / "summary.md").read_text()
     # The nonlinear model has no covariance between points: refused before a run directory is made.
     edit_yaml(config, lambda c: c["emulator"]["settings"]["multifidelity"].update(model="nonlinear",
                                                                                   implementation="emukit"))
     nonlinear = load_config(config)
     with pytest.raises(ConfigError, match="nonlinear multifidelity model does not give"):
         _quiet(closure_preflight, nonlinear, load_dataset(nonlinear), None)
+
+
+def test_validation_points_with_source_runs_are_reported(mf, tmp_path):
+    """The emulator is trained on a source run at a validation point: a warning, unless counterparts are kept on
+    purpose, and the summary counts them."""
+    out = tmp_path / "mf"
+    mf.write_example(out)
+    _validation_files(mf, out)
+    points = read_saved_table(out / "validation_design.csv").iloc[:3, 1:].to_numpy(dtype=float)
+    ids = [f"x{i}" for i in range(3)]
+    with open(out / "source_design.csv", "a") as handle:
+        handle.writelines(f"{i},{float(a)!r},{float(b)!r}\n" for i, (a, b) in zip(ids, points))
+    with open(out / "source_simulations.csv", "a") as handle:
+        handle.writelines(f"{i},{o},{float(v)!r}\n" for i, y in zip(ids, mf.source_model(points))
+                          for o, v in zip(mf.OBSERVABLE_IDS, y))
+    config = _closure_config(out, tmp_path / "results")
+    edit_yaml(config, _use_validation_points)
+
+    def told():
+        loaded = load_config(config)
+        dataset = _quiet(load_dataset, loaded)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            closure_preflight(loaded, dataset, None)
+        return [str(w.message) for w in caught if "validation points also have a source run" in str(w.message)]
+
+    assert len(told()) == 1 and "3 of 4 validation points" in told()[0]
+    edit_yaml(config, lambda c: c["validation"].update(source_counterparts="keep"))
+    assert not told()
+    record = _quiet(run_closure, config)
+    assert record.point_check["points_with_source_run"] == 3
+    assert "- 3 of the 4 points also have a source run at the same parameters, which" in (
+        record.run_dir / "summary.md").read_text()
 
 
 @pytest.mark.parametrize("source_banks", [20, 10])
