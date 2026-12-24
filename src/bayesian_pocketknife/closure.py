@@ -310,13 +310,13 @@ def closure_preflight(config: Config, dataset: Dataset, mocks: int | None) -> tu
     if folds > dataset.n_design:
         raise ConfigError(f"closure.folds = {folds} exceeds the {dataset.n_design} design points")
     largest_fold = -(-dataset.n_design // folds)
-    check_pca_components(config.emulator.settings.pca_components, dataset.n_design - largest_fold,
+    check_pca_components(config.emulator.settings.min_components, dataset.n_design - largest_fold,
                          dataset.n_observable)
     if config.likelihood.emulator_inflation == "cross_validated":
         try:
             check_cross_validation_feasible(dataset.n_design - largest_fold, dataset.n_observable,
                                             config.validation.cross_validation_folds,
-                                            config.emulator.settings.pca_components)
+                                            config.emulator.settings.min_components)
         except ConfigError as error:
             raise ConfigError(
                 "likelihood.emulator_inflation is 'cross_validated': each mock emulator estimates its factor by "
@@ -1378,8 +1378,11 @@ def _execute(record: ClosureRecord) -> None:
                 note="mock truths are validation points, simulated apart from the design; all mocks are emulated by "
                 "one emulator and share its error, so the coverages scatter more than the binomial bands and the "
                 "uniformity tests assume an independence the mocks lack. The verdicts come from the shared-error "
-                "tests, which take the mocks' correlation from the emulator's covariance between the points; the "
-                "joint check at the validation points tests that covariance (`closure/validation_check.json`)",
+                "tests, which take the mocks' correlation from the emulator's covariance between the points"
+                + ("; the joint check at the validation points tests that covariance (`closure/validation_check.json`)"
+                   if emulators[-1, -1].gives_covariance_between_points else
+                   ". THIS EMULATOR GIVES NO SUCH COVARIANCE: its errors at different points are taken as independent, "
+                   "so a verdict of bias or overconfidence can come from one shared error"),
                 shared_correlation=correlation, truths="validation points")
             record.calibration["flags"] = record.point_check["flags"] + record.calibration["flags"]
         record.calibration["linear"] = linear_summary(record.mocks, dataset.parameter_names)
@@ -1555,11 +1558,17 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
     factor = ("none (no emulator covariance along the parameter directions)" if joint["factor"] is None else
               f"**{inflation_text(joint['factor'], '.2f')}** (95 % interval {' to '.join(interval_text(interval))})")
     at = joint["at_applied_factor"]
+    with_covariance = check["covariance_between_points"]
     lines = [
         "", "## Emulator check at the validation points", "",
         f"The residuals (simulated values - emulator prediction) projected on the {check['directions']} directions "
-        "the parameters move the predictions in, over all points at once, with the emulator's covariance between "
-        "the points (decision 42). Expected if the emulator's stated covariance is right; scale parameters at 1.", "",
+        "the parameters move the predictions in, over all points at once"
+        + (", with the emulator's covariance between the points (decision 42)" if with_covariance else "")
+        + ". Expected if the emulator's stated covariance is right; scale parameters at 1.", "",
+        *([] if with_covariance else [
+            "**This emulator gives no covariance between points:** its errors at different points are taken as "
+            "independent. Points always share part of the emulator's error, so the numbers below overstate the "
+            "evidence, and the interval is too narrow.", ""]),
         f"- Without inflation: chi2 {joint['chi2_observed']:.1f} against {joint['chi2_expected']:.1f} expected "
         f"(sd {joint['chi2_sd']:.1f}, excess z {_fmt(joint['excess_z'], 3)}).",
         f"- Factor on the emulator covariance that the points need: {factor}.",
@@ -1567,11 +1576,12 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
         + ("; it leaves out the emulator uncertainty" if check["applied_factor"] == 0 else "")
         + f"): chi2 {at['chi2_observed']:.1f} "
         f"against {at['chi2_expected']:.1f} (excess z {_fmt(at['excess_z'], 3)}).",
-        f"- Treated as independent points instead: chi2 {independent['chi2_observed']:.1f} against "
-        f"{independent['chi2_expected']:.1f} (excess z {_fmt(independent['excess_z'], 3)}), factor "
-        + inflation_text(independent["factor"], ".2f")
-        + ". Points that share the emulator's error (always partly, much more with noise shared between design "
-        "points) make this overstate the evidence; the joint numbers above are the test.",
+        *([f"- Treated as independent points instead: chi2 {independent['chi2_observed']:.1f} against "
+           f"{independent['chi2_expected']:.1f} (excess z {_fmt(independent['excess_z'], 3)}), factor "
+           + inflation_text(independent["factor"], ".2f")
+           + ". Points that share the emulator's error (always partly, much more with noise shared between design "
+           "points) make this overstate the evidence; the joint numbers above are the test."]
+          if with_covariance else []),
         f"- The points lie a median {check['nearest_design_distance_median']:.2f} from their nearest design point "
         f"(prior box scaled to the unit cube; design spacing {check['design_spacing_median']:.2f}).",
     ]

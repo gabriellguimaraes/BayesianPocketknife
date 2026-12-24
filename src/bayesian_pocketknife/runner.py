@@ -40,6 +40,7 @@ from . import __version__
 from ._yaml import dump_yaml, load_yaml
 from .config import Config, load_config
 from .data import Dataset, load_dataset
+from .backends import BACKEND_PACKAGES, check_backend
 from .emulator import PCAGPEmulator, output_scale_for
 from .multifidelity import load_emulator, make_emulator
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning, RunInterrupted, SamplerCheckError
@@ -118,15 +119,16 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         from .multifidelity import _require_emukit
 
         _require_emukit()
+    check_backend(settings, dataset.training_data())
     check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
-                           settings.pca_components)
+                           settings.min_components)
     split = (config.validation.fraction, None, config.validation.seed)
     if mf is not None:
         check_source_runs_left(dataset.training_data(), *split)
     cv_folds = config.validation.cross_validation_folds if cross_validation else None
     cv_infeasible = False
     try:
-        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.pca_components)
+        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.min_components)
         if mf is not None and cv_folds is not None:
             check_source_runs_left(dataset.training_data(), split[0], cv_folds, split[2])
     except ConfigError as error:
@@ -164,6 +166,8 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
         "cross_validation_folds": cv_folds,
         "cross_validation_skipped_as_infeasible": cv_infeasible,
         "pca_components": settings.pca_components,
+        "backend": settings.backend + (f" ({settings.method})" if settings.backend == "surmise" else ""),
+        "hyperparameters": settings.hyperparameters,
         "training_noise": settings.training_noise,
         "output_scaling": settings.output_scaling,
         "measurement_covariance": dataset.measurement_cov_mode,
@@ -474,10 +478,11 @@ def code_revision() -> dict[str, Any]:
 
 
 def package_versions(config: Config | None = None) -> dict[str, str | None]:
-    """Installed versions of the packages a run depends on (with Emukit's, if ``config`` uses it)."""
+    """Installed versions of the packages a run depends on (with the optional libraries ``config`` uses)."""
     versions: dict[str, str | None] = {"bayesian-pocketknife": __version__}
     mf = None if config is None else config.emulator.settings.multifidelity
-    for name in PACKAGES + (EMUKIT_PACKAGES if mf is not None and mf.implementation == "emukit" else []):
+    used = [] if config is None else BACKEND_PACKAGES[config.emulator.backend]
+    for name in PACKAGES + used + (EMUKIT_PACKAGES if mf is not None and mf.implementation == "emukit" else []):
         try:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:

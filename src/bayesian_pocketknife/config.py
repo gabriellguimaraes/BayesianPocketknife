@@ -9,10 +9,19 @@ full configuration including all defaults; it is saved with every run.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    PrivateAttr,
+    Tag,
+    ValidationError,
+    model_validator,
+)
 
 from ._yaml import load_yaml
 from .errors import ConfigError
@@ -93,7 +102,23 @@ class MultiFidelitySettings(_Section):
         return self
 
 
+class AveragingSettings(_Section):
+    """How ``hyperparameters: averaged`` averages each GP over its hyperparameters (decision 47)."""
+
+    #: Prior on the length scales (inputs scaled to the unit box) and the signal variance.
+    #: saas: sparse axis-aligned subspaces (Eriksson and Jankowiak 2021): each parameter is taken as irrelevant to a
+    #: component unless the runs show otherwise.  weak: ln(length scale) ~ N(ln 2, 1), every parameter alike.
+    prior: Literal["saas", "weak"] = "saas"
+    #: Posterior draws of the hyperparameters averaged in every prediction, whose cost grows with them.
+    draws: Annotated[int, Field(ge=8)] = 32
+    #: emcee steps of each component's chain (32 walkers; the first third is discarded).
+    steps: Annotated[int, Field(ge=300)] = 1000
+
+
 class PCAGPSettings(_Section):
+    #: The library that fits and predicts (emulator.backend).
+    backend: ClassVar[str] = "sklearn"
+
     input_scaling: Literal["training_bounds"] = "training_bounds"
     #: standard: divide each observable by its spread over the training points (ddof=0).
     #: measurement_sd: divide by its measurement standard error (sqrt of the measurement covariance
@@ -110,9 +135,34 @@ class PCAGPSettings(_Section):
     ] = "deterministic"
     truncation_error: Literal["training_residual"] = "training_residual"
     jitter: Annotated[float, Field(gt=0.0, lt=1.0)] = 1.0e-8
+    #: optimized: each GP's hyperparameters are the single best fit (maximum marginal likelihood).
+    #: averaged: predictions average over their posterior, so that their uncertainty widens the emulator's
+    #: (see averaging); for few runs, whose best fit is overconfident.
+    hyperparameters: Literal["optimized", "averaged"] = "optimized"
+    #: With hyperparameters: averaged only (None then means the defaults).
+    averaging: AveragingSettings | None = None
     #: Multifidelity emulation with source runs (inputs.source_design, inputs.source_simulations); None: the
     #: design's runs only.
     multifidelity: MultiFidelitySettings | None = None
+
+    @property
+    def min_components(self) -> int:
+        """The fewest PCA components the fit may use (for the checks that a split leaves enough runs)."""
+        return self.pca_components
+
+    @model_validator(mode="after")
+    def _check_averaging(self) -> PCAGPSettings:
+        if self.hyperparameters == "averaged":
+            if self.multifidelity is not None:
+                raise ValueError("hyperparameters: averaged does not support multifidelity emulation yet; use "
+                                 "hyperparameters: optimized (likelihood.emulator_inflation corrects its error bars)")
+            if "optimizer_restarts" in self.model_fields_set and self.optimizer_restarts != type(
+                    self).model_fields["optimizer_restarts"].default:
+                raise ValueError("optimizer_restarts applies to hyperparameters: optimized only; remove it")
+        elif self.averaging is not None:
+            raise ValueError("averaging is given but hyperparameters is 'optimized'; set hyperparameters: averaged to "
+                             "use it, or remove it")
+        return self
 
     @model_validator(mode="after")
     def _check_multifidelity(self) -> PCAGPSettings:
@@ -128,10 +178,120 @@ class PCAGPSettings(_Section):
         return self
 
 
+class GPySettings(PCAGPSettings):
+    """``emulator.backend: gpy``: BPK's emulator with GPy's GPs in place of scikit-learn's (a cross-check)."""
+
+    backend: ClassVar[str] = "gpy"
+
+    @model_validator(mode="after")
+    def _check_gpy(self) -> GPySettings:
+        if self.hyperparameters != "optimized":
+            raise ValueError("backend gpy fits optimized hyperparameters only; hyperparameters: averaged goes with "
+                             "backend sklearn")
+        if self.multifidelity is not None:
+            raise ValueError("multifidelity goes with backend sklearn (its implementation: emukit uses GPy)")
+        return self
+
+
+class SurmiseSettings(PCAGPSettings):
+    """``emulator.backend: surmise``: an emulator of the BAND collaboration's surmise, with its own PCA and fit."""
+
+    backend: ClassVar[str] = "surmise"
+
+    #: PCSK: principal components with stochastic kriging, which uses every run's standard errors.
+    #: PCGP: principal component GPs (Higdon et al. 2008), which has no input for them.
+    method: Literal["PCSK", "PCGP"]
+    #: auto: surmise's own choice (PCGP always chooses itself).
+    pca_components: PosInt | Literal["auto"] = "auto"
+    #: training_residual: the covariance of the components left out, from the training residuals, as with the other
+    #: back ends.  library: what surmise includes itself: a variance per observable (PCGP), or nothing (PCSK).
+    truncation_error: Literal["training_residual", "library"] = "training_residual"
+    #: PCGP with noisy runs (training_noise other than deterministic): fit them as if they were exact.
+    ignore_training_noise: bool = False
+
+    @property
+    def min_components(self) -> int:
+        return 1 if self.pca_components == "auto" else self.pca_components
+
+    @model_validator(mode="after")
+    def _check_surmise(self) -> SurmiseSettings:
+        # Defaults are tolerated: saved settings and resolved configurations hold every field.
+        for name in ("output_scaling", "optimizer_restarts", "jitter", "hyperparameters", "averaging", "multifidelity"):
+            if getattr(self, name) != PCAGPSettings.model_fields[name].default:
+                raise ValueError(f"{name} is not an option of backend surmise, which scales, fits and predicts its own "
+                                 "way; remove it")
+        noisy = self.training_noise != "deterministic"
+        if self.method == "PCSK":
+            if not noisy:
+                raise ValueError("method PCSK needs the runs' standard errors (training_noise other than "
+                                 "deterministic); use method PCGP for exact runs")
+            if self.ignore_training_noise:
+                raise ValueError("ignore_training_noise applies to method PCGP only; PCSK uses the noise")
+        else:
+            if self.pca_components != "auto":
+                raise ValueError("method PCGP chooses the number of components itself: set pca_components: auto")
+            if noisy and not self.ignore_training_noise:
+                raise ValueError(f"training_noise is {self.training_noise!r}, but method PCGP has no input for the runs' "
+                                 "noise; use method PCSK, or set ignore_training_noise: true to fit the noisy runs as "
+                                 "if they were exact")
+            if self.ignore_training_noise and not noisy:
+                raise ValueError("ignore_training_noise is set but training_noise is 'deterministic'; remove it")
+        return self
+
+
 class EmulatorConfig(_Section):
     backend: Literal["sklearn"] = "sklearn"
     method: Literal["pca_gp"] = "pca_gp"
     settings: PCAGPSettings
+
+
+class GPyEmulatorConfig(_Section):
+    backend: Literal["gpy"]
+    method: Literal["pca_gp"] = "pca_gp"
+    settings: GPySettings
+
+
+class SurmiseEmulatorConfig(_Section):
+    backend: Literal["surmise"]
+    method: Literal["pca_gp"] = "pca_gp"
+    settings: SurmiseSettings
+
+
+SETTINGS_CLASSES = {cls.backend: cls for cls in (PCAGPSettings, GPySettings, SurmiseSettings)}
+
+
+def _backend_of(emulator: Any) -> str:
+    return emulator.get("backend", "sklearn") if isinstance(emulator, dict) else getattr(emulator, "backend", "sklearn")
+
+
+AnyEmulatorConfig = Annotated[
+    Union[Annotated[EmulatorConfig, Tag("sklearn")], Annotated[GPyEmulatorConfig, Tag("gpy")],
+          Annotated[SurmiseEmulatorConfig, Tag("surmise")]],
+    Discriminator(_backend_of)]
+
+
+class ComparedEmulator(_Section):
+    """One emulator of ``bpk compare-emulators``."""
+
+    name: Annotated[str, Field(min_length=1, max_length=60)]
+    #: None: emulator.backend.
+    backend: Literal["sklearn", "gpy", "surmise"] | None = None
+    #: Changes to emulator.settings.  With another backend than emulator.backend, only training_noise carries over
+    #: (and between sklearn and gpy: pca_components, output_scaling, jitter, optimizer_restarts); with another
+    #: surmise method, all but pca_components and ignore_training_noise.
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class ComparisonConfig(_Section):
+    #: The emulators to compare; None: a standard list of what the data and the installed libraries support.
+    emulators: Annotated[list[ComparedEmulator], Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def _check_names(self) -> ComparisonConfig:
+        names = [e.name for e in self.emulators or []]
+        if len(set(names)) < len(names):
+            raise ValueError("the names of the compared emulators must differ")
+        return self
 
 
 class ValidationConfig(_Section):
@@ -302,13 +462,14 @@ class Config(_Section):
     schema_version: Literal[1]
     run: RunConfig
     inputs: InputsConfig
-    emulator: EmulatorConfig
+    emulator: AnyEmulatorConfig
     validation: ValidationConfig
     likelihood: LikelihoodConfig
     inference: InferenceConfig
     predictions: PredictionsConfig = Field(default_factory=PredictionsConfig)
     closure: ClosureConfig = Field(default_factory=ClosureConfig)
     sensitivity: SensitivityConfig = Field(default_factory=SensitivityConfig)
+    comparison: ComparisonConfig = Field(default_factory=ComparisonConfig)
 
     _path: Path | None = PrivateAttr(default=None)
 
@@ -415,6 +576,14 @@ class Config(_Section):
                 and self.sensitivity.emulator_draws > 0):
             raise ValueError("sensitivity.emulator_draws needs joint draws of the emulator, which the nonlinear "
                              "multifidelity model does not give: set it to 0")
+        if self.emulator.backend == "surmise" and self.sensitivity.emulator_draws > 0:
+            raise ValueError("sensitivity.emulator_draws needs joint draws of the emulator, which backend surmise does "
+                             "not give: set it to 0")
+        for entry in self.comparison.emulators or []:
+            try:
+                self.compared_settings(entry)
+            except ValueError as error:
+                raise ValueError(f"comparison.emulators, {entry.name!r}: {error}") from None
         if self.likelihood.emulator_inflation == "cross_validated" and self.validation.cross_validation_folds is None:
             raise ValueError(
                 "likelihood.emulator_inflation is 'cross_validated' but validation.cross_validation_folds is null; "
@@ -422,6 +591,28 @@ class Config(_Section):
             )
         self.closure_inference_settings()  # validate the overrides now
         return self
+
+    def compared_settings(self, entry: ComparedEmulator) -> PCAGPSettings:
+        """The settings of a compared emulator: ``entry``'s changes applied to emulator.settings (ValueError if
+        they do not fit together)."""
+        base = self.emulator.settings.model_dump(exclude_unset=True)
+        backend = entry.backend or self.emulator.backend
+        if backend != self.emulator.backend:
+            carried = ("training_noise",) if backend == "surmise" else (
+                "training_noise", "pca_components", "output_scaling", "jitter", "optimizer_restarts")
+            base = {name: base[name] for name in carried if name in base and base[name] != "auto"}
+        elif backend == "surmise" and entry.settings.get("method", base["method"]) != base["method"]:
+            for name in ("pca_components", "ignore_training_noise"):  # each fits one of the methods only
+                base.pop(name, None)
+        if entry.settings.get("hyperparameters") == "optimized":
+            base.pop("averaging", None)
+        elif entry.settings.get("hyperparameters") == "averaged":
+            base.pop("optimizer_restarts", None)
+        try:
+            return SETTINGS_CLASSES[backend].model_validate({**base, **entry.settings})
+        except ValidationError as error:
+            raise ValueError("; ".join(line.strip().removeprefix("(top level): ")
+                                       for line in _format_validation_error(error).splitlines())) from None
 
     def closure_inference_settings(self) -> EmceeSettings:
         """inference.settings with closure.inference applied, validated."""
@@ -475,12 +666,18 @@ class Config(_Section):
 def _format_validation_error(error: ValidationError) -> str:
     lines = []
     for item in error.errors():
-        location = ".".join(str(part) for part in item["loc"]) or "(top level)"
+        loc = item["loc"]
+        if len(loc) > 1 and loc[0] == "emulator" and loc[1] in SETTINGS_CLASSES:
+            loc = (loc[0], *loc[2:])  # pydantic names the schema chosen by emulator.backend: not a key of the file
+        location = ".".join(str(part) for part in loc) or "(top level)"
         message = item["msg"].removeprefix("Value error, ")
         if item["type"] == "extra_forbidden":
             message = "unknown key (not part of the configuration schema)"
         elif item["type"] == "literal_error":
             message += "; other values are not supported in this version"
+        elif item["type"] == "union_tag_invalid":
+            location += ".backend"
+            message = f"Input should be one of {list(SETTINGS_CLASSES)}; other values are not supported in this version"
         elif item["type"] == "missing":
             message = "required key is missing"
         lines.append(f"  {location}: {message}")

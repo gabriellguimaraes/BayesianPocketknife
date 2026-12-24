@@ -1,5 +1,5 @@
-"""Minimal command-line interface: ``bpk validate``, ``bpk run``, ``bpk resume``, ``bpk closure`` and
-``bpk sensitivity``."""
+"""Minimal command-line interface: ``bpk validate``, ``bpk run``, ``bpk resume``, ``bpk closure``,
+``bpk sensitivity`` and ``bpk compare-emulators``."""
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ def _print_check(result) -> None:
         print(f"  source runs (multifidelity, {mf['model']} model, {mf['implementation']}): {mf['n_source']}; "
               f"target points with a source run: {mf['nested_target_points']}; held-out points' source runs: "
               f"{'dropped' if mf['source_counterparts'] == 'drop' else 'kept'}")
+    averaging = result.config.emulator.settings.averaging
+    print(f"  emulator: {s['backend']}, GP hyperparameters {s['hyperparameters']}"
+          + (f" ({averaging.prior if averaging else 'saas'} prior)" if s["hyperparameters"] == "averaged" else ""))
     print(f"  PCA components: {s['pca_components']}")
     print(f"  training noise: {s['training_noise']}")
     if "runs_that_share_no_noise" in s:
@@ -109,6 +112,16 @@ def main(argv: list[str] | None = None) -> int:
     sens.add_argument("--exact", action="store_true",
                       help="also rerun the inference with each observable group left out (needs --run)")
     sens.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
+    comparison = commands.add_parser(
+        "compare-emulators",
+        help="fit several emulators to the same data and compare their errors, stated errors and times",
+        description="Judged at the validation points if the configuration gives them, otherwise by the same "
+        "cross-validation folds for every emulator. comparison.emulators lists the emulators; by default: the "
+        "configured one, scikit-learn's best fit and averaged hyperparameters, GPy and surmise. One that fails or "
+        "does not support the data is listed with the reason. No inference is run.",
+    )
+    comparison.add_argument("config", help="path to config.yaml")
+    comparison.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -119,6 +132,20 @@ def main(argv: list[str] | None = None) -> int:
             record = run_sensitivity(args.config, run_dir=args.run_dir, output_root=args.output_root,
                                      exact=True if args.exact else None)
             print(f"sensitivity analysis completed ({record.sensitivity.mode} points)")
+            print(f"summary: {record.run_dir / 'summary.md'}")
+        elif args.command == "compare-emulators":
+            from .comparison import run_comparison
+            from .validation import inflation_text
+
+            record = run_comparison(args.config, output_root=args.output_root)
+            for _, row in record.comparison.table.iterrows():
+                if isinstance(row["failed"], str):
+                    print(f"  {row['emulator']}: not compared: {row['failed']}")
+                    continue
+                factor = None if row["factor_needed"] != row["factor_needed"] else row["factor_needed"]
+                print(f"  {row['emulator']}: error {row['error']:.3g}, stated {row['stated_error']:.3g}, factor needed "
+                      f"{inflation_text(factor, '.2f')}, fit {row['fit_seconds']:.2g} s, prediction "
+                      f"{row['predict_milliseconds']:.2g} ms")
             print(f"summary: {record.run_dir / 'summary.md'}")
         elif args.command == "closure":
             from .closure import run_closure

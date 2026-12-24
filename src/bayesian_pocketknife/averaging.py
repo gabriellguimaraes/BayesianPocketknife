@@ -1,0 +1,285 @@
+"""GP predictions averaged over the hyperparameters (``emulator.settings.hyperparameters: averaged``, decision 47).
+
+A best fit (``optimized``) takes one amplitude and one length scale per parameter as if they were known.
+From few runs they are not, and the emulator's error bars come out too small.  Here each retained score's
+hyperparameters are sampled from their posterior instead, and the prediction is that of the equal mixture of
+the GPs with the sampled values: the mean of their means, and as variance the mean of their variances plus
+the variance of their means.
+
+The model of a score, normalized to zero mean and unit variance over the training runs, with inputs x in the
+unit box and known noise variances a_i (each run's projected noise, plus the jitter), is
+
+    y_i = m + f(x_i) + noise_i,   f ~ GP(0, s2 k),   m ~ N(0, 1),   noise_i ~ N(0, a_i),
+
+with k the ARD Matern-5/2 kernel of the best fit.  The mean m is integrated out exactly (a constant added to
+the kernel).  Priors on the signal variance s2 and the length scales l_d:
+
+* ``saas`` (sparse axis-aligned subspaces; Eriksson and Jankowiak, UAI 2021): 1/l_d^2 = t2 r_d, with r_d
+  half-Cauchy(1) for each parameter and one t2 half-Cauchy(0.1) for the component, and s2 ~ Gamma(2, rate
+  0.15): the model of BoTorch's SaasFullyBayesianSingleTaskGP, except that the noise is known.  Most of the
+  prior is near 1/l_d^2 = 0 (the component does not depend on the parameter), with a heavy tail for the
+  parameters the runs show to matter.
+* ``weak``: ln l_d ~ N(ln 2, 1), within the best fit's bounds, and s2 uniform in its logarithm within its
+  bounds: no parameter is singled out.
+
+One emcee chain per component.  A walker can start next to a false optimum that no move leaves; its share of
+the draws would be far too large (one of 32, for a mode with e^-100 of the probability).  Twice in the burn-in,
+walkers whose log posterior is below any the posterior reaches (STRANDED_MARGIN under the best) are therefore
+moved to the position of another walker; one still stranded afterwards is reported.  The draws averaged are taken at random from its last two thirds and saved with
+the emulator, so every later prediction uses the same ones.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import emcee
+import numpy as np
+
+from .config import AveragingSettings
+from .errors import PocketknifeError
+
+#: Walkers of a chain; 2 (dimension + 1) where that is more, so that half of them span every direction.
+MIN_WALKERS = 32
+#: Prior variance of the normalized score's mean, integrated out.
+MEAN_VARIANCE = 1.0
+#: weak prior: mean and sd of ln(length scale).
+WEAK_LOG_LENGTH = (float(np.log(2.0)), 1.0)
+#: saas prior: half-Cauchy scale of the component's t2; shape and rate of the signal variance's Gamma.
+SAAS_GLOBAL_SCALE = 0.1
+SAAS_VARIANCE = (2.0, 0.15)
+#: Bound on the logs of the saas parameters: only to keep the numbers finite.
+SAAS_LOG_BOUND = 30.0
+#: Independent draws of the posterior (all walkers' steps kept over the autocorrelation time) below which the
+#: chain is reported as short.
+MIN_EFFECTIVE_DRAWS = 200
+#: A walker is stranded if its log posterior lies this far below the best, plus one per dimension: for a Gaussian
+#: posterior in 8 dimensions, 33 below the best has a probability of about 1e-10.
+STRANDED_MARGIN = 25.0
+#: Largest array (numbers) a prediction builds at once.
+CHUNK_ELEMENTS = 1 << 22
+
+
+def matern52(log_theta: np.ndarray, squared_differences: np.ndarray) -> np.ndarray:
+    """Kernels (S, a, b) for S rows (ln s2, ln l_1, ..., ln l_p) and squared input differences (a, b, p)."""
+    a, b, p = squared_differences.shape
+    r2 = 5.0 * np.exp(-2.0 * log_theta[:, 1:]) @ squared_differences.reshape(a * b, p).T
+    r = np.sqrt(r2, out=r2)
+    k = (1.0 + r + r * r / 3.0) * np.exp(-r)
+    return (np.exp(log_theta[:, 0])[:, None] * k).reshape(len(log_theta), a, b)
+
+
+def _squared_differences(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    return (A[:, None, :] - B[None, :, :]) ** 2
+
+
+def _log_half_cauchy(log_x: np.ndarray, scale: float) -> np.ndarray:
+    """Log density (up to a constant) of ln x for x ~ half-Cauchy(scale)."""
+    return log_x - np.logaddexp(0.0, 2.0 * (log_x - np.log(scale)))
+
+
+def _saas(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(ln s2, ln l) and the log prior for chain rows (ln s2, ln r_1, ..., ln r_p, ln t2)."""
+    log_theta = np.column_stack([q[:, 0], -0.5 * (q[:, 1:-1] + q[:, -1:])])
+    shape, rate = SAAS_VARIANCE
+    log_prior = shape * q[:, 0] - rate * np.exp(np.minimum(q[:, 0], SAAS_LOG_BOUND))
+    log_prior = log_prior + _log_half_cauchy(q[:, -1], SAAS_GLOBAL_SCALE) + _log_half_cauchy(q[:, 1:-1], 1.0).sum(axis=1)
+    return log_theta, np.where((np.abs(q) < SAAS_LOG_BOUND).all(axis=1), log_prior, -np.inf)
+
+
+def _weak(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    from .emulator import CONSTANT_BOUNDS, LENGTH_SCALE_BOUNDS
+
+    inside = ((q[:, 0] > np.log(CONSTANT_BOUNDS[0])) & (q[:, 0] < np.log(CONSTANT_BOUNDS[1]))
+              & (q[:, 1:] > np.log(LENGTH_SCALE_BOUNDS[0])).all(axis=1)
+              & (q[:, 1:] < np.log(LENGTH_SCALE_BOUNDS[1])).all(axis=1))
+    mean, sd = WEAK_LOG_LENGTH
+    return q, np.where(inside, -0.5 * (((q[:, 1:] - mean) / sd) ** 2).sum(axis=1), -np.inf)
+
+
+PRIORS = {"saas": _saas, "weak": _weak}
+
+
+def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray, settings: AveragingSettings,
+                           seed: int) -> tuple[np.ndarray, dict[str, Any]]:
+    """Posterior draws (settings.draws, p + 1) of (ln s2, ln l) for normalized scores ``y`` with noise
+    variances ``noise``, and a record of the chain."""
+    n, p = unit_X.shape
+    prior = PRIORS[settings.prior]
+    d2 = _squared_differences(unit_X, unit_X)
+    diagonal = np.arange(n)
+    # The Cholesky factor of [[K, y], [y^T, big]] has (L^-1 y)^T as its last row: one batched call gives the
+    # determinant and the quadratic form.  big > y^T K^-1 y, as K's eigenvalues are at least min(noise).
+    corner = 2.0 * float(y @ y) / float(np.min(noise)) + 1.0
+
+    def log_posterior(q: np.ndarray) -> np.ndarray:
+        log_theta, out = prior(q)
+        ok = np.isfinite(out)
+        if not ok.any():
+            return out
+        K = np.empty((int(ok.sum()), n + 1, n + 1))
+        K[:, :n, :n] = matern52(log_theta[ok], d2) + MEAN_VARIANCE
+        K[:, diagonal, diagonal] += noise
+        K[:, n, :n] = K[:, :n, n] = y
+        K[:, n, n] = corner
+        out[ok] += _log_likelihoods(K, n)
+        return out
+
+    rng = np.random.default_rng(seed)
+    mean, _ = WEAK_LOG_LENGTH
+    walkers = max(MIN_WALKERS, 2 * (p + (3 if settings.prior == "saas" else 2)))
+    start = mean + 0.7 * rng.standard_normal((walkers, p + 1))  # moderate length scales, any signal variance near 1
+    start[:, 0] = 0.7 * rng.standard_normal(walkers)
+    if settings.prior == "saas":
+        t2 = -3.0 + 0.7 * rng.standard_normal(walkers)
+        start = np.column_stack([start[:, 0] + 1.0, -2.0 * start[:, 1:] - t2[:, None], t2])
+    sampler = emcee.EnsembleSampler(
+        walkers, start.shape[1], log_posterior, vectorize=True,
+        moves=[(emcee.moves.StretchMove(), 0.4), (emcee.moves.DEMove(), 0.5), (emcee.moves.DEMove(gamma0=1.0), 0.1)])
+    sampler.random_state = np.random.RandomState(int(rng.integers(2**31))).get_state()
+    margin = STRANDED_MARGIN + start.shape[1]
+    discard, best, moved, position = settings.steps // 3, -np.inf, 0, start
+    for steps in (discard // 2, discard - discard // 2):
+        state = sampler.run_mcmc(position, steps, skip_initial_state_check=True)
+        best = max(best, float(sampler.get_log_prob().max()))
+        position = state.coords.copy()
+        stranded = ~(state.log_prob >= best - margin)
+        if stranded.any() and not stranded.all():
+            position[stranded] = position[rng.choice(np.flatnonzero(~stranded), stranded.sum())]
+            moved += int(stranded.sum())
+        sampler.reset()
+    sampler.run_mcmc(position, settings.steps - discard, skip_initial_state_check=True)
+    chain = sampler.get_chain()  # (steps, walkers, dimensions)
+    log_prob = sampler.get_log_prob()
+    best = float(log_prob.max())
+    stranded = int((np.median(log_prob, axis=0) < best - margin).sum())
+    if not np.isfinite(log_prob).all():
+        raise PocketknifeError("the hyperparameter chain has walkers without a valid GP fit: the kernel matrix is "
+                               "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)")
+    kept = chain.reshape(-1, chain.shape[2])
+    log_theta = prior(kept)[0]
+    lengths = np.clip(log_theta[:, 1:], -10, 10).reshape(*chain.shape[:2], p)  # beyond that the kernel no longer changes
+    monitored = np.concatenate([log_prob[..., None], chain[..., :1], lengths], axis=2)
+    tau = float(np.max(emcee.autocorr.integrated_time(monitored, tol=0, quiet=True)))
+    draws = log_theta[rng.choice(len(log_theta), settings.draws, replace=False)]
+    info = {
+        "prior": settings.prior,
+        "draws": settings.draws,
+        "walkers": walkers,
+        "steps": settings.steps,
+        "discarded": discard,
+        "acceptance_fraction": float(sampler.acceptance_fraction.mean()),
+        "autocorrelation_time": tau,
+        "effective_draws": len(kept) / tau if np.isfinite(tau) and tau > 0 else None,
+        "best_log_posterior": best,
+        "walkers_moved_in_burn_in": moved,
+        "stranded_walkers": stranded,
+    }
+    return draws, info
+
+
+def _log_likelihoods(K: np.ndarray, n: int) -> np.ndarray:
+    """Log marginal likelihoods (without the constant) from the augmented matrices; -inf where K is not
+    positive definite to rounding."""
+    try:
+        L = np.linalg.cholesky(K)
+    except np.linalg.LinAlgError:
+        if len(K) == 1:
+            return np.array([-np.inf])
+        return np.concatenate([_log_likelihoods(K[i:i + 1], n) for i in range(len(K))])
+    return -0.5 * (L[:, n, :n] ** 2).sum(axis=1) - np.log(np.einsum("sii->si", L)[:, :n]).sum(axis=1)
+
+
+class AveragedGP:
+    """One score's GP averaged over hyperparameter draws, with the ``predict`` of scikit-learn's regressor."""
+
+    def __init__(self, unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray, log_theta: np.ndarray, y_mean: float,
+                 y_sd: float) -> None:
+        self.X = np.array(unit_X)
+        self.log_theta = np.array(log_theta)
+        self.y_mean, self.y_sd = float(y_mean), float(y_sd)
+        K = matern52(self.log_theta, _squared_differences(self.X, self.X)) + MEAN_VARIANCE
+        index = np.arange(len(self.X))
+        K[:, index, index] += noise
+        # Inverses of the Cholesky factors: a prediction is then matrix products only.
+        self.inverse = np.linalg.inv(np.linalg.cholesky(K))
+        self.weights = np.einsum("sji,sj->si", self.inverse, self.inverse @ y)
+
+    def _moments(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Mean and variance under each draw, (S, n_point) each, normalized units."""
+        Ks = matern52(self.log_theta, _squared_differences(X, self.X)) + MEAN_VARIANCE
+        mean = np.einsum("svn,sn->sv", Ks, self.weights)
+        reduction = ((Ks @ np.swapaxes(self.inverse, 1, 2)) ** 2).sum(axis=2)
+        prior = np.exp(self.log_theta[:, 0])[:, None] + MEAN_VARIANCE
+        return mean, np.clip(prior - reduction, 0.0, None)
+
+    def _per_draw(self, X: np.ndarray):
+        """(mean, covariance between the points) under each draw in turn, normalized units."""
+        between, across = _squared_differences(X, self.X), _squared_differences(X, X)
+        for s in range(len(self.log_theta)):
+            theta = self.log_theta[s:s + 1]
+            Ks = matern52(theta, between)[0] + MEAN_VARIANCE
+            half = Ks @ self.inverse[s].T
+            yield Ks @ self.weights[s], matern52(theta, across)[0] + MEAN_VARIANCE - half @ half.T
+
+    def predict(self, X: np.ndarray, return_std: bool = False, return_cov: bool = False):
+        X = np.asarray(X, dtype=float)
+        if return_cov:
+            means, total = [], np.zeros((len(X), len(X)))
+            for mean, cov in self._per_draw(X):
+                means.append(mean)
+                total += cov
+            means = np.array(means)
+            deviation = means - means.mean(axis=0)
+            cov = (total + deviation.T @ deviation) / len(means)
+            return self.y_mean + self.y_sd * means.mean(axis=0), 0.5 * (cov + cov.T) * self.y_sd**2
+        rows = max(1, CHUNK_ELEMENTS // (len(self.log_theta) * len(self.X)))
+        mean, var = np.empty(len(X)), np.empty(len(X))
+        for i in range(0, len(X), rows):
+            m, v = self._moments(X[i:i + rows])
+            mean[i:i + rows], var[i:i + rows] = m.mean(axis=0), v.mean(axis=0) + m.var(axis=0)
+        mean = self.y_mean + self.y_sd * mean
+        return (mean, self.y_sd * np.sqrt(var)) if return_std else mean
+
+    def sample(self, X: np.ndarray, n_draws: int, rng: np.random.Generator, cholesky) -> np.ndarray:
+        """Joint draws of the function at ``X``, (n_draws, n_point): each from the GP of one hyperparameter
+        draw (the mixture itself, not a Gaussian with its moments)."""
+        which = rng.integers(len(self.log_theta), size=n_draws)
+        out = np.empty((n_draws, len(X)))
+        for s, (mean, cov) in enumerate(self._per_draw(np.asarray(X, dtype=float))):
+            rows = np.flatnonzero(which == s)
+            if len(rows):
+                out[rows] = mean + rng.standard_normal((len(rows), len(X))) @ cholesky(0.5 * (cov + cov.T)).T
+        return self.y_mean + self.y_sd * out
+
+
+def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, parameter_names) -> dict[str, Any]:
+    """The component's entry in the emulator metadata: medians and ranges of its hyperparameter draws."""
+    values = np.exp(gp.log_theta)
+    low, median, high = np.percentile(values, [16, 50, 84], axis=0)
+    messages = []
+    effective = chain["effective_draws"]
+    if effective is None or effective < MIN_EFFECTIVE_DRAWS:
+        messages.append(
+            f"PCA component {component + 1}: the chain that averages the GP hyperparameters is short (about "
+            f"{0 if effective is None else effective:.0f} independent draws, {MIN_EFFECTIVE_DRAWS} wanted); increase "
+            "emulator.settings.averaging.steps")
+    if chain["stranded_walkers"]:
+        messages.append(
+            f"PCA component {component + 1}: {chain['stranded_walkers']} of the {chain['walkers']} walkers that average "
+            "the GP hyperparameters are stuck far below the best fit, which distorts the emulator's error bars; "
+            "increase emulator.settings.averaging.steps, or change run.seed")
+    return {
+        "component": component + 1,
+        "kernel": f"Matern-5/2 averaged over {len(values)} hyperparameter draws ({chain['prior']} prior)",
+        "signal_variance_normalized": float(median[0]),
+        "length_scales_unit_inputs": dict(zip(parameter_names, median[1:].tolist())),
+        "length_scales_68": {name: [float(a), float(b)] for name, a, b in zip(parameter_names, low[1:], high[1:])},
+        "signal_variance_68": [float(low[0]), float(high[0])],
+        "log_marginal_likelihood": None,
+        "random_state": seed,
+        "bound_hits": [],
+        "averaging": chain,
+        "warnings": messages,
+        "notes": [],
+    }

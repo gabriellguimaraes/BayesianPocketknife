@@ -58,7 +58,7 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
         (lambda c: c["emulator"]["settings"].update(n_components=2), "emulator.settings.n_components: unknown key"),
         (lambda c: c["inference"]["settings"].update(walkers=4), "inference.settings.walkers: unknown key"),
         (lambda c: c["emulator"]["settings"].update(kernel="rbf"), "not supported in this version"),
-        (lambda c: c["emulator"].update(backend="gpy"), "emulator.backend"),
+        (lambda c: c["emulator"].update(backend="gpflow"), "emulator.backend"),
         (lambda c: c["inference"].update(sampler="dynesty"), "inference.sampler"),
         (lambda c: c["emulator"]["settings"].update(training_noise="heteroscedastic"), "training_noise"),
         (lambda c: c["emulator"]["settings"].pop("pca_components"), "pca_components: required key is missing"),

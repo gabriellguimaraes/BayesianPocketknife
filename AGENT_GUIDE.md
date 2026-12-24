@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.10.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.11.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -25,13 +25,14 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.10.0
+bpk --version                       # bpk 0.11.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
 PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
 pytest (`pip install -e '.[dev]'`), Emukit's multifidelity models the `emukit` extra (Emukit
-and GPy; `pip install -e '.[emukit]'`).
+and GPy; `pip install -e '.[emukit]'`), and the other emulator libraries the extras `gpy` and
+`surmise` (Python 3.11 or newer).
 
 | Command | What it does | Main flags |
 | --- | --- | --- |
@@ -41,6 +42,7 @@ and GPy; `pip install -e '.[emukit]'`).
 | `bpk closure CONFIG` | Calibration study with held-out design points (with CRN banks: held-out banks) as mock data | `--mocks N`, `--jobs N` (processes, default 1), `--output-root` |
 | `bpk sensitivity CONFIG` | Sobol indices and constraints at prior draws (no measured values used) | `--output-root` |
 | `bpk sensitivity --run RUN_DIR` | The same with a completed run's emulator and posterior | `--exact` (leave-one-group-out MCMC reruns) |
+| `bpk compare-emulators CONFIG` | Fits several emulators to the same runs and compares error, stated error, calibration and time; no inference | `--output-root` |
 
 **Threads.** BPK never sets BLAS threads, and NumPy/SciPy otherwise use every core. The
 matrices are small: one thread per process (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
@@ -508,6 +510,34 @@ Limits (decisions 43 and 45):
 - the nonlinear model needs `sensitivity.emulator_draws: 0`, and has no closure at validation points;
 - every closure fold needs at least two source runs left once those at held-out target points are dropped.
 
+### 5.10 Few runs: average over the GP hyperparameters, or try other emulators
+
+With fewer than ~10 runs per emulated parameter the default best-fit GPs are usually
+overconfident. Compare the alternatives first (seconds to a minute):
+
+```bash
+bpk compare-emulators config.yaml     # table on screen; <run.name>-emulators/<timestamp>/summary.md
+```
+
+Read `factor needed`: near 1 is calibrated, above 1 overconfident. Then prefer the smaller
+`error`. To use averaging in the analysis:
+
+```yaml
+emulator:
+  settings:
+    hyperparameters: averaged         # default: optimized (the best fit)
+    # averaging: {prior: saas, draws: 32, steps: 1000}   # the defaults; prior: weak treats all parameters alike
+```
+
+- `saas` assumes that each PCA component depends on few parameters unless the runs show otherwise.
+- Remove `optimizer_restarts` from the settings: it applies to the best fit only.
+- Warnings about short chains or stuck walkers: increase `averaging.steps`.
+- Not with noise shared between design points (CRN) or multifidelity: BPK stops with exit code 2.
+  Use `likelihood.emulator_inflation: cross_validated` there.
+- Other libraries: `emulator.backend: gpy` (same model, a cross-check) or `surmise`
+  (`settings: {method: PCSK}` for runs with standard errors, `{method: PCGP}` for exact runs).
+  See [Emulator libraries](README.md#emulator-libraries).
+
 ## 6. Outputs
 
 `bpk run` writes `<output_root>/<run.name>/<UTC timestamp>/`:
@@ -535,7 +565,8 @@ and `closure/validation_check.json`), `figures/closure_*.png`, `summary.md`; wit
 banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 `closure/emulator_inflation.json` (each mock emulator's factor), and with CRN noise and emulator uncertainty off
 `closure/ignored_shared_noise_error.json`.
-`bpk sensitivity` writes `<run.name>-sensitivity/<timestamp>/sensitivity/`.
+`bpk sensitivity` writes `<run.name>-sensitivity/<timestamp>/sensitivity/`, and
+`bpk compare-emulators` `<run.name>-emulators/<timestamp>/` (`emulators.csv`, `comparison.json`).
 
 | Exit code | Meaning |
 | --- | --- |
@@ -658,6 +689,8 @@ pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
 [Sampler start and checks](README.md#sampler-start-and-checks), [Closure studies](README.md#closure-studies),
 [Closure with held-out banks](README.md#closure-with-noise-correlated-between-design-points-held-out-banks),
 [Interrupting, resuming and extending runs](README.md#interrupting-resuming-and-extending-runs),
-[Emulator error and small designs](README.md#emulator-error-and-small-designs), [Multifidelity emulation](README.md#multifidelity-emulation), [Sensitivity analysis](README.md#sensitivity-analysis),
+[Emulator error and small designs](README.md#emulator-error-and-small-designs),
+[Averaging over the GP hyperparameters](README.md#averaging-over-the-gp-hyperparameters),
+[Emulator libraries](README.md#emulator-libraries), [Comparing emulators](README.md#comparing-emulators), [Multifidelity emulation](README.md#multifidelity-emulation), [Sensitivity analysis](README.md#sensitivity-analysis),
 [Statistical model](README.md#statistical-model), [Python API](README.md#python-api), [Limitations](README.md#limitations).
 Each example in [`examples/`](examples/) has its own README.

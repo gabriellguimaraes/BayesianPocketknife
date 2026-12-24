@@ -20,6 +20,9 @@ Features:
 - **Emulator.** PCA on standardized outputs, plus one Gaussian process per retained
   component (scikit-learn, ARD Matérn-5/2). Predictions carry a full covariance across
   observables, including the PCA truncation error.
+- **Choice of emulator.** The GP hyperparameters can be the best fit (default) or averaged over
+  their uncertainty, which gives honest error bars with few runs. GPy and surmise are available
+  as other emulator libraries, and `bpk compare-emulators` compares them all on your data.
 - **Noisy training data.** Simulators that average over finitely many events can supply
   standard errors, optionally with a correlation between observables, or also between design
   points (common random numbers). The emulator then predicts the noise-free mean.
@@ -67,7 +70,8 @@ python3 -m venv .venv
 This installs the `bpk` command and the `bayesian_pocketknife` Python package. For
 [multifidelity emulation](#multifidelity-emulation) with Emukit's models, add the `emukit`
 extra: `pip install -e '.[dev,emukit]'`. It installs Emukit and GPy; BPK's own
-multifidelity emulator needs neither.
+multifidelity emulator needs neither. The other [emulator libraries](#emulator-libraries) are
+the extras `gpy` and `surmise` (surmise needs Python 3.11 or newer).
 
 ## Quickstart
 
@@ -212,7 +216,7 @@ inputs:                       # parameters, design, observables, simulations, me
   source_simulation_correlation: null  # their noise, as simulation_correlation
   source_simulation_replicates: null   #   or as simulation_replicates
 emulator:
-  backend: sklearn            # only
+  backend: sklearn            # or: gpy, surmise (see "Emulator libraries"; surmise has its own settings)
   method: pca_gp              # only
   settings:
     pca_components: 3         # required; at most min(n_train - 1, n_observable)
@@ -224,6 +228,11 @@ emulator:
                                      #     design_correlated_standard_errors
     truncation_error: training_residual   # only
     jitter: 1.0e-8                   # numerical regularization, not noise
+    hyperparameters: optimized       # or: averaged (see "Averaging over the GP hyperparameters")
+    averaging: null                  # with averaged only; its defaults are
+    #   prior: saas                  #   or: weak
+    #   draws: 32                    #   hyperparameter sets averaged in every prediction
+    #   steps: 1000                  #   emcee steps per PCA component
     multifidelity: null              # or a block (see "Multifidelity emulation"):
     #   model: linear                #   or: nonlinear (implementation emukit only)
     #   implementation: builtin      #   or: emukit (extra 'emukit'; deterministic runs only)
@@ -279,6 +288,8 @@ sensitivity:                  # optional
                               # `bpk sensitivity config.yaml` then computes fast only)
   constraint_points: 200
   by_observable: true         # linearized constraints per observable too, not only per group
+comparison:                   # optional; used by `bpk compare-emulators` only
+  emulators: null             # a list of {name, backend, settings}; null: a standard list
 ```
 
 **Choosing `pca_components`.** Run with a few values and compare the validation section of
@@ -704,7 +715,8 @@ stopped.
 With few design points per parameter, the emulator's error bars are often too small. The
 Gaussian-process hyperparameters are fitted as if they were known exactly, and the PCA
 truncation covariance is estimated from few residuals. The posteriors then come out
-overconfident.
+overconfident. [Averaging over the hyperparameters](#averaging-over-the-gp-hyperparameters)
+removes the first cause.
 
 In a calibration study on a two-parameter toy problem:
 - 30 and 80 design points gave calibrated posteriors;
@@ -796,6 +808,173 @@ the errors, projected on those directions, match their expected χ²:
   not possible, use `cross_validated` and report the result with and without it. It assumes
   one common factor for the GP and truncation terms (and, with shared noise, the noise-model
   terms).
+
+## Averaging over the GP hyperparameters
+
+`emulator.settings.hyperparameters: averaged` replaces the best-fit Gaussian processes by an
+average over all hyperparameter values the runs allow. It is off by default.
+
+```yaml
+emulator:
+  settings:
+    pca_components: 5
+    hyperparameters: averaged
+    averaging: {prior: saas, draws: 32, steps: 1000}   # these are the defaults; the line can be left out
+```
+
+**Why.** Each PCA component's GP has an amplitude and one length scale per parameter. The
+length scale says how far one must move in that parameter for the output to change. The
+default (`optimized`) takes the best-fitting values and then treats them as known. With few
+runs several quite different values fit almost equally well, and each gives different
+predictions. The best fit ignores this, so its error bars are too small.
+
+**What it does.** An MCMC chain per component samples the hyperparameters from their
+posterior, given the runs. 32 of the sampled sets are kept with the emulator, and every
+prediction is the equal mixture of the 32 GPs: the mean of their means, and for the variance
+the mean of their variances plus the spread of their means. Where the sets disagree, the
+error bar grows. The components' overall means are averaged too, analytically.
+
+**The prior.** Averaging needs a prior on the hyperparameters, and with few runs it matters:
+- **`saas`** (default when averaging is on): *sparse axis-aligned subspaces*
+  ([Eriksson and Jankowiak 2021](https://arxiv.org/abs/2103.00349)). It starts from the
+  assumption that each component depends on **few of the parameters**, and that the others do
+  nothing. A parameter counts only as far as the runs show that it does. Formally,
+  1/ℓ_d² = τ² ρ_d (inputs scaled to the unit box), with ρ_d ~ half-Cauchy(1) per parameter,
+  τ² ~ half-Cauchy(0.1) per component, and signal variance ~ Gamma(2, rate 0.15). This is
+  BoTorch's model, with the noise taken as known.
+- **`weak`**: treats all parameters alike, with length scales around twice the parameter's
+  range within a factor of about e: ln ℓ_d ~ N(ln 2, 1). The signal variance is flat in its
+  logarithm.
+
+`saas` suits simulators whose observable combinations are each driven by a few parameters,
+which is common. If you expect nearly every parameter to matter for every component, use
+`weak`, or compare both with `bpk compare-emulators`.
+
+**What it gained in one application.** U–U collisions with six emulated parameters,
+independent runs, 57 observables, judged at 30 validation points. "Factor needed" is what the
+emulator covariance must be multiplied by to match the actual errors along the parameter
+directions (1 is right, above 1 overconfident):
+
+| emulator | 15 runs: error, factor | 30 runs: error, factor | 60 runs: error, factor |
+| --- | --- | --- | --- |
+| best fit (default) | 0.32, 8.4 | 0.16, 2.6 | 0.110, 1.8 |
+| averaged, `saas` | 0.27, 2.6 | 0.14, 1.1 | 0.096, 1.25 |
+| averaged, `weak` | 0.31, 2.8 | 0.15, 1.15 | 0.099, 1.2 |
+
+(Points taken as independent; for the averaged rows, the median of five seeds.) In closure at
+the 60 runs' validation points, with the errors' correlation between points included, the best
+fit needed 1.79 (95 % interval 1.31–2.56), `saas` 1.02 (0.75–1.45) and `weak` 0.98 (0.72–1.38).
+The joint coverage at 50/68/90/95 %, averaged over measurement draws, went from
+0.37/0.52/0.76/0.84 to 0.50/0.65/0.85/0.91 (`saas`), and the β₂ posterior widened by 4 %.
+
+On 12 synthetic datasets per size whose functions really are GPs, the best fit needed median
+factors of 4.4, 2.1 and 1.6, `saas` 1.2, 1.2 and 1.1, and `weak` 1.4, 1.4 and 1.1. Single
+datasets scatter widely, above all at 15 runs (`saas`: 0.7 to 4.1). At 15 runs (2.5 per
+parameter) averaging helps a lot but is not a guarantee.
+
+**Cost.** Fitting takes seconds instead of a fraction of a second (about 1 s per component at
+60 runs), and a prediction, hence the MCMC, 1.5 to 2 times as long. The time grows with
+`draws`; 16 are a little noisier, and more than 32 gain little.
+
+**What to check.**
+- The run warns if a component's chain is too short (fewer than 200 independent draws) or if
+  walkers are stuck far below the best fit. In both cases increase `steps`.
+- `summary.md` lists the median hyperparameters. A SAAS length scale far above 1 means that the
+  runs show no dependence on that parameter.
+- The checks of [Emulator error and small designs](#emulator-error-and-small-designs) work as
+  before, and `likelihood.emulator_inflation` can be used on top. Usually one of the two is
+  enough: averaging corrects the cause and also improves the predictions, the factor only
+  widens the error bars.
+
+**Not supported yet:** training noise shared between design points (common random numbers) and
+multifidelity emulation. BPK stops with an error rather than fall back to the best fit.
+
+## Emulator libraries
+
+`emulator.backend` chooses the library that fits the emulator. Inputs, validation, likelihood,
+closure and reports are the same for all.
+
+| `backend` | What it is | Use it for |
+| --- | --- | --- |
+| `sklearn` (default) | BPK's PCA and GPs with scikit-learn; best fit or averaged | Everything |
+| `gpy` (extra `gpy`) | The same model fitted by GPy, best fit only | A cross-check of the fit |
+| `surmise` (extra `surmise`) | The BAND collaboration's [surmise](https://github.com/bandframework/surmise), with its own PCA, kernel and fit | An independent emulator |
+
+`gpy` takes the settings of `sklearn`. With few runs the two can settle on different, almost
+equally good optima; that is the ambiguity averaging deals with.
+
+`surmise` has settings of its own:
+
+```yaml
+emulator:
+  backend: surmise
+  settings:
+    method: PCSK                     # required; or: PCGP
+    training_noise: independent_standard_errors
+    pca_components: auto             # or a number (PCSK only; PCGP always chooses itself)
+    truncation_error: training_residual   # or: library
+    ignore_training_noise: false     # PCGP with noisy runs: must be true
+```
+
+- **`PCSK`** (principal components with stochastic kriging) uses every run's standard errors,
+  so it needs noisy runs. It uses the errors' sizes only: BPK warns if the runs also have
+  noise correlations between observables, which its fit leaves out.
+- **`PCGP`** (Higdon et al. 2008) has no input for noise. BPK refuses noisy runs unless
+  `ignore_training_noise: true` says to fit them as if they were exact.
+- **`truncation_error`.** PCSK leaves the components it drops out of its error bars. BPK adds
+  their covariance, estimated from the training residuals as for its own emulator.
+  `library` gives surmise's own covariance unchanged (for PCGP, a variance per observable).
+- **No covariance between points.** surmise gives none, so closure at validation points treats
+  the emulator's errors at different points as independent, and its report says so. Bands on
+  the Sobol' indices (`sensitivity.emulator_draws`) are not available.
+
+Neither library supports noise shared between design points or multifidelity here.
+
+### Comparing emulators
+
+```bash
+bpk compare-emulators config.yaml
+```
+
+This fits several emulators to the same runs and judges them at the same points, without any
+inference. The points are the validation points if the configuration gives them
+(`closure.truths: validation_points`), and otherwise the design points, predicted with the
+same cross-validation folds for every emulator. The result goes to
+`<output_root>/<run.name>-emulators/<timestamp>/`: `summary.md`, `emulators.csv`,
+`comparison.json` (with every emulator's full settings) and `figures/emulators.png`. Per
+emulator it gives:
+- **error**: the actual rms error, in units of each observable's spread over the design;
+- **stated error**: the rms of the emulator's own error bars;
+- **factor needed**: on its covariance, so that the errors along the parameter directions are as
+  large as stated; above 1, posteriors come out overconfident;
+- the time to fit, and to predict for one MCMC step.
+
+Prefer a factor near 1, then the smaller error. A factor well below 1 is safe but wastes
+information.
+
+By default it compares the configured emulator, scikit-learn's best fit, averaging with both
+priors, GPy, and surmise's methods. An emulator that is not installed, does not support the
+data or fails is listed with the reason, and the others continue. To choose them yourself:
+
+```yaml
+comparison:
+  emulators:
+    - {name: best fit}                                     # emulator.settings as configured
+    - {name: 8 components, settings: {pca_components: 8}}  # with changes
+    - {name: averaged, settings: {hyperparameters: averaged}}
+    - {name: PCSK, backend: surmise, settings: {method: PCSK, pca_components: 8}}
+```
+
+Without `backend`, an entry uses the configured one. With another `backend`, only
+`training_noise` carries over (between `sklearn` and `gpy` also `pca_components`,
+`output_scaling`, `jitter` and `optimizer_restarts`), so an entry for `sklearn` or `gpy` needs its
+own `pca_components` when surmise is configured. In the default list those entries take the
+number of components surmise kept if it chooses the number itself. With another surmise
+`method`, `pca_components` and `ignore_training_noise` do not carry over.
+
+Choosing the emulator by its cross-validation on the design uses no measured values, so it does
+not bias the posterior. If you choose by the validation points, those points no longer test
+the chosen emulator independently.
 
 ## Multifidelity emulation
 
@@ -1298,7 +1477,8 @@ truncated (and renormalized).
 | `replicate` | latent + N(0, C_measurement) | + measurement noise |
 
 **Approximations.**
-- GP hyperparameters are plug-in maximum-marginal-likelihood estimates.
+- GP hyperparameters are plug-in maximum-marginal-likelihood estimates, unless they are
+  [averaged](#averaging-over-the-gp-hyperparameters).
 - There is no model-discrepancy term.
 - Measurement and emulator errors are independent.
 - Training noise is known, including its correlation (shared across the design, given per point,
@@ -1327,7 +1507,8 @@ finishes an interrupted run in its own directory, and extends a run into a new o
 | `sensitivity/` | Sobol indices, observable constraints (see [Sensitivity analysis](#sensitivity-analysis)) |
 | `figures/` | Design coverage, validation, trace, corner, model vs measurement |
 
-`bpk closure` writes its own run directory; see [Closure studies](#closure-studies).
+`bpk closure` and `bpk compare-emulators` write their own run directories; see
+[Closure studies](#closure-studies) and [Comparing emulators](#comparing-emulators).
 
 Emulators are saved with joblib. Load only files you trust.
 
@@ -1373,7 +1554,10 @@ noise ([independent runs](#independent-runs-in-this-format)), `data.simulation_n
 or with `settings.multifidelity` a `MultiFidelityEmulator` (Emukit: `EmukitMultiFidelityEmulator`).
 Their training data carry the source runs as `TrainingData.source`, which `data.training_data()`
 fills from `inputs.source_*`; `PCAGPEmulator` refuses training data that carry them rather than
-ignore them. `bpk.load_emulator(directory)` loads a saved emulator of any of these classes.
+ignore them. The settings also decide the library: `GPySettings` and `SurmiseSettings` (in
+`bayesian_pocketknife.config`) give a `GPyEmulator` or a `SurmiseEmulator`.
+`bpk.run_comparison("config.yaml").comparison.table` is the table of `bpk compare-emulators`.
+`bpk.load_emulator(directory)` loads a saved emulator of any of these classes.
 
 `Problem` depends on the emulator only through `predict(points) -> Prediction`. Other
 emulators, or analytic test models, can therefore be plugged in without changing the
@@ -1404,6 +1588,10 @@ The suite checks:
   - the gain over the target runs alone, and negative transfer from a misleading source.
 
   The Emukit tests are skipped without the `emukit` extra.
+- **averaged hyperparameters:** the likelihood, priors and predictions against scikit-learn and
+  SciPy, chains without stuck walkers, and wider error bars where the best fit is overconfident;
+- **emulator libraries:** GPy against scikit-learn, and surmise through BPK against surmise called
+  directly. They are skipped without the `gpy` and `surmise` extras.
 - **resuming:** runs interrupted during sampling, during the optimized start, or after
   inference, then resumed, match uninterrupted runs bit for bit, and an extended run matches
   a fresh longer run.
@@ -1415,7 +1603,8 @@ The suite checks:
 - **Training noise.** It is treated as known, and replicated design points are not supported.
   With noise correlated between design points, the factor is supplied, or estimated from at
   least 20 replicates; the noise not shared between runs is learned as one level per component.
-- **GP hyperparameters and discrepancy.** Hyperparameters are plug-in estimates, and there
+- **GP hyperparameters and discrepancy.** By default the hyperparameters are plug-in estimates;
+  averaging over them is not available with common random numbers or multifidelity. There
   is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
   understated emulator error by one common, cross-validated factor; it does not model which
   terms are understated.
@@ -1425,8 +1614,8 @@ The suite checks:
   Separated posterior modes are flagged but not sampled correctly.
 - **Closure tests.** A closure test at one point with one noise realization is a single
   check, not a calibration study.
-- **Resuming.** Only `bpk run` can be resumed; an interrupted `bpk closure` or
-  `bpk sensitivity` is rerun.
+- **Resuming.** Only `bpk run` can be resumed; an interrupted `bpk closure`,
+  `bpk sensitivity` or `bpk compare-emulators` is rerun.
 
 ## License
 

@@ -7,7 +7,8 @@ Pipeline (all fitted on the training data only):
    the training spread (``output_scaling: standard``, ``ddof=0``) or the measurement standard
    error (``output_scaling: measurement_sd``); "standardized" below means these units;
 3. ``PCA(n_components=k, svd_solver="full")`` on z: scores t = (z - c) W^T;
-4. one independent GP per retained score (constant x ARD Matern-5/2 kernel).
+4. one independent GP per retained score (constant x ARD Matern-5/2 kernel), with the hyperparameters of the
+   best fit or averaged over their posterior (``hyperparameters: averaged``, see :mod:`.averaging`).
 
 With noisy training data each simulated value y_il carries a known standard error e_il;
 at one design point the noise covariance in standardized units is
@@ -54,7 +55,9 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern, Sum, WhiteKernel
 
-from .config import PCAGPSettings
+from .averaging import AveragedGP, sample_hyperparameters
+from .averaging import describe as describe_averaged
+from .config import AveragingSettings, PCAGPSettings
 from .data import TrainingData
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning
 from .jsonio import json_text
@@ -75,12 +78,15 @@ OPTIMUM_CONFIRMATION_TOLERANCE = 1e-3
 #: A retained component whose training noise exceeds this fraction of its score variance is noted.
 NOISE_DOMINATED_FRACTION = 0.5
 
+PLUG_IN_SEMANTICS = "hyperparameters are plug-in point estimates (their uncertainty is not included)."
+AVERAGED_SEMANTICS = ("hyperparameters are averaged over draws from their posterior: the mean and covariance are those of "
+                      "the mixture, which include their uncertainty.")
 _SEMANTICS_COMMON = (
     "given the training simulations, in original observable units. The covariance is across "
     "observables at one point; it combines the independent GP predictive variances of the "
     "retained principal components (propagated through PCA reconstruction and output scaling) "
     "and a constant PCA-truncation covariance estimated from training residuals. GP "
-    "hyperparameters are plug-in point estimates (their uncertainty is not included). "
+    + PLUG_IN_SEMANTICS + " "
     "Measurement noise is not included. The GP jitter is numerical regularization, not a noise model."
 )
 UNCERTAINTY_SEMANTICS = (
@@ -230,6 +236,19 @@ class Prediction:
         return np.sqrt(np.diagonal(self.cov, axis1=-2, axis2=-1))
 
 
+def require_shared_noise_support(settings: PCAGPSettings, emulator_class) -> None:
+    """Refuse training noise shared between runs (common random numbers) where the emulator does not model it."""
+    if settings.hyperparameters == "averaged":
+        what = "emulator.settings.hyperparameters: averaged"
+    elif not emulator_class.supports_shared_noise:
+        what = f"emulator.backend: {settings.backend}"
+    else:
+        return
+    raise ConfigError(f"{what} does not support training noise shared between design points (common random numbers) yet; "
+                      "use backend sklearn with hyperparameters: optimized (likelihood.emulator_inflation corrects its "
+                      "error bars)")
+
+
 def check_pca_components(k: int, n_train: int, n_observable: int) -> None:
     """Reject a component count that the training data cannot support."""
     limit = min(n_train - 1, n_observable)
@@ -246,6 +265,11 @@ class PCAGPEmulator:
 
     backend = "sklearn"
     method = "pca_gp"
+    settings_class = PCAGPSettings
+    #: Whether common random numbers (noise shared between design points) are supported.
+    supports_shared_noise = True
+    #: Whether joint_covariance holds the covariance between points (otherwise zero there).
+    gives_covariance_between_points = True
 
     def __init__(self, settings: PCAGPSettings, seed: int | None = None) -> None:
         self.settings = settings
@@ -271,8 +295,7 @@ class PCAGPEmulator:
         Y = np.asarray(training.outputs, dtype=float)
         n, p = X.shape
         m = Y.shape[1]
-        k = settings.pca_components
-        check_pca_components(k, n, m)
+        check_pca_components(settings.min_components, n, m)
         noisy = settings.training_noise != "deterministic"
         between = settings.training_noise == "design_correlated_standard_errors"
         if between:
@@ -281,6 +304,8 @@ class PCAGPEmulator:
         # Runs that share no noise: known noise of each run, whatever the format it came in.
         correlated = (settings.training_noise == "correlated_standard_errors"
                       or (between and not shared and training.output_corr is not None))
+        if shared:
+            require_shared_noise_support(settings, type(self))
         if between and not (shared or correlated):
             raise PocketknifeError(
                 "emulator.settings.training_noise = 'design_correlated_standard_errors' requires the "
@@ -341,13 +366,8 @@ class PCAGPEmulator:
         Z = (Y - y_mean) / y_scale
         output_variance = float(Z.var(axis=0).sum())  # m with 'standard' scaling
 
-        pca = PCA(n_components=k, svd_solver="full").fit(Z)
-        eigenvalues = pca.explained_variance_
-        if eigenvalues[-1] <= MIN_EIGENVALUE_RATIO * eigenvalues[0]:
-            raise ConfigError(
-                f"emulator.settings.pca_components = {k}: component {k} carries no variance "
-                f"(eigenvalue ratio {eigenvalues[-1] / eigenvalues[0]:.2e}); use fewer components"
-            )
+        pca = self._fit_basis(Z, unit_X, training)
+        k = int(pca.n_components_)
         scores = pca.transform(Z)
         residual = Z - pca.inverse_transform(scores)
         truncation_cov = residual.T @ residual / (n - 1)
@@ -404,7 +424,6 @@ class PCAGPEmulator:
                 length_scale_bounds=LENGTH_SCALE_BOUNDS,
                 nu=2.5,
             )
-            optimizer = RecordingLBFGSB()
             # GaussianProcessRegressor(normalize_y=True) adds alpha in normalized-target units, so the
             # projected training-noise variance is divided by the score variance (ddof=0, as scikit-learn).
             score_var = float(np.var(scores[:, j]))
@@ -418,26 +437,7 @@ class PCAGPEmulator:
                 alpha = settings.jitter
             else:
                 alpha = settings.jitter + score_noise[:, j] / score_var if noisy else settings.jitter
-            gp = GaussianProcessRegressor(
-                kernel=kernel,
-                optimizer=optimizer,
-                alpha=alpha,
-                normalize_y=True,
-                n_restarts_optimizer=settings.optimizer_restarts,
-                random_state=int(seeds[j]),
-            )
-            # scikit-learn's own "close to the bound" ConvergenceWarnings are replaced by the explicit
-            # bound checks and per-run optimizer records in _describe_gp.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", ConvergenceWarning)
-                try:
-                    gp.fit(gp_inputs, scores[:, j])
-                except np.linalg.LinAlgError as error:
-                    raise PocketknifeError(
-                        f"GP for principal component {j + 1} failed ({error}); the kernel matrix is "
-                        "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)"
-                    ) from None
-            info = _describe_gp(gp, j, int(seeds[j]), training.parameter_names, optimizer.runs)
+            gp, info = self._fit_gp(j, gp_inputs, scores[:, j], kernel, alpha, int(seeds[j]), training.parameter_names)
             if shared:
                 level = _strip_independent_noise(gp)
                 independent.append(level * score_var)  # score units
@@ -494,6 +494,51 @@ class PCAGPEmulator:
             noise_info.update(_realized_noise_info(self._state, score_noise))
         return self
 
+    def _fit_basis(self, Z: np.ndarray, unit_X: np.ndarray, training: TrainingData) -> PCA:
+        """The principal components of the scaled outputs ``Z``."""
+        k = self.settings.pca_components
+        pca = PCA(n_components=k, svd_solver="full").fit(Z)
+        eigenvalues = pca.explained_variance_
+        if eigenvalues[-1] <= MIN_EIGENVALUE_RATIO * eigenvalues[0]:
+            raise ConfigError(
+                f"emulator.settings.pca_components = {k}: component {k} carries no variance "
+                f"(eigenvalue ratio {eigenvalues[-1] / eigenvalues[0]:.2e}); use fewer components"
+            )
+        return pca
+
+    def _fit_gp(self, j: int, unit_X: np.ndarray, y: np.ndarray, kernel, alpha, seed: int, parameter_names):
+        """One retained score's GP and its metadata entry.  ``alpha``: the known noise (jitter included) over
+        the variance of ``y``."""
+        if self.settings.hyperparameters == "averaged":
+            y_mean, y_sd = float(y.mean()), float(y.std())
+            target = (y - y_mean) / y_sd
+            noise = np.broadcast_to(np.asarray(alpha, dtype=float), len(y))
+            draws, chain = sample_hyperparameters(unit_X, target, noise, self.settings.averaging or AveragingSettings(),
+                                                  seed)
+            gp = AveragedGP(unit_X, target, noise, draws, y_mean, y_sd)
+            return gp, describe_averaged(gp, chain, j, seed, parameter_names)
+        optimizer = RecordingLBFGSB()
+        gp = GaussianProcessRegressor(
+            kernel=kernel,
+            optimizer=optimizer,
+            alpha=alpha,
+            normalize_y=True,
+            n_restarts_optimizer=self.settings.optimizer_restarts,
+            random_state=seed,
+        )
+        # scikit-learn's own "close to the bound" ConvergenceWarnings are replaced by the explicit
+        # bound checks and per-run optimizer records in _describe_gp.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            try:
+                gp.fit(unit_X, y)
+            except np.linalg.LinAlgError as error:
+                raise PocketknifeError(
+                    f"GP for principal component {j + 1} failed ({error}); the kernel matrix is "
+                    "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)"
+                ) from None
+        return gp, _describe_gp(gp, j, seed, parameter_names, optimizer.runs)
+
     # ------------------------------------------------------------------ properties
 
     @property
@@ -541,7 +586,8 @@ class PCAGPEmulator:
 
     @property
     def semantics(self) -> str:
-        return uncertainty_semantics(self.training_noise)
+        text = uncertainty_semantics(self.training_noise)
+        return text if self.settings.hyperparameters == "optimized" else text.replace(PLUG_IN_SEMANTICS, AVERAGED_SEMANTICS)
 
     @property
     def noise_correlation(self) -> np.ndarray | None:
@@ -898,6 +944,9 @@ class PCAGPEmulator:
             coefficients = self._shared_terms(unit_X, None, output="coefficients")[3]  # (n, k, r)
             xi = rng.standard_normal((n_draws, coefficients.shape[2]))
         for j, gp in enumerate(state["gps"]):
+            if isinstance(gp, AveragedGP):  # never with shared noise
+                draws[:, :, j] = gp.sample(unit_X, n_draws, rng, lambda cov, j=j: _psd_cholesky(cov, j))
+                continue
             mean, cov = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
             if shared:
                 mean = mean + xi @ coefficients[:, j, :].T
@@ -1069,7 +1118,7 @@ class PCAGPEmulator:
                 PocketknifeWarning,
                 stacklevel=2,
             )
-        emulator = cls(PCAGPSettings.model_validate(payload["settings"]), seed=payload["seed"])
+        emulator = cls(cls.settings_class.model_validate(payload["settings"]), seed=payload["seed"])
         emulator._state = payload["state"]
         return emulator
 

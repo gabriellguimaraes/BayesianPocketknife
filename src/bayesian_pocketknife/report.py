@@ -69,6 +69,13 @@ EMULATOR_ASSUMPTION = (
     "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
     "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters."
 )
+AVERAGED_HYPERPARAMETERS = (
+    "hyperparameters averaged over draws from their posterior ({prior} prior), so that the emulator covariance includes "
+    "their uncertainty.")
+SURMISE_ASSUMPTION = (
+    "Emulator: surmise's {method} on outputs scaled to unit training spread: its principal components and one independent "
+    "GP per component (products of Matern-3/2 kernels) with plug-in (penalized maximum likelihood) hyperparameters."
+)
 COVARIANCE_ASSUMPTION = (
     "Emulator covariance = GP component variances propagated through PCA reconstruction and output "
     "scaling + a constant PCA-truncation covariance estimated from training residuals (in-sample)."
@@ -152,6 +159,23 @@ def assumptions(record: RunRecord) -> list[str]:
     if mf is not None:
         result[result.index(EMULATOR_ASSUMPTION)] = MULTIFIDELITY_ASSUMPTIONS[mf.model]
         result[result.index(COVARIANCE_ASSUMPTION)] = MULTIFIDELITY_COVARIANCE_ASSUMPTION
+    settings = record.config.emulator.settings
+    if settings.hyperparameters == "averaged":
+        prior = settings.averaging.prior if settings.averaging else "saas"
+        result[result.index(EMULATOR_ASSUMPTION)] = EMULATOR_ASSUMPTION.replace(
+            "plug-in (maximum marginal likelihood) hyperparameters.", AVERAGED_HYPERPARAMETERS.format(prior=prior))
+    if settings.backend == "surmise":
+        result[result.index(EMULATOR_ASSUMPTION)] = SURMISE_ASSUMPTION.format(method=settings.method)
+        if settings.truncation_error == "library":
+            result[result.index(COVARIANCE_ASSUMPTION)] = (
+                "Emulator covariance = surmise's own: the GP component variances propagated to the observables"
+                + (" + its residual variance per observable." if settings.method == "PCGP" else
+                   "; the error of the components left out is not included."))
+        if settings.training_noise != "deterministic":
+            from .backends import _SURMISE_NOISE
+
+            text = _SURMISE_NOISE[settings.method]
+            result[1] = f"Training noise in the emulator: {text}."
     if not record.config.likelihood.emulator_uncertainty:
         result[result.index(LIKELIHOOD_ASSUMPTION)] = EXACT_EMULATOR_ASSUMPTION
     inflation = _inflation_assumption(record)
@@ -473,6 +497,11 @@ def _section_coverage(record: RunRecord) -> list[str]:
     return lines + [""]
 
 
+def _emulator_name(settings) -> str:
+    return {"sklearn": "scikit-learn PCA-GP", "gpy": "PCA-GP with GPy's GPs"}.get(
+        settings.backend) or f"surmise's {settings.method}"
+
+
 def _section_emulator(record: RunRecord) -> list[str]:
     if record.emulator is None:
         return []
@@ -503,12 +532,20 @@ def _section_emulator(record: RunRecord) -> list[str]:
         lines.append("")
     lines.append(
         (f"Output scaling: `{record.config.emulator.settings.output_scaling}`. " if mf else
-         f"scikit-learn PCA-GP fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
+         f"{_emulator_name(record.config.emulator.settings)} fitted on {meta['n_train']} design points; {pca['n_components']} components retain "
          f"{_fmt(pca['retained_variance_fraction'], 6)} of the scaled output variance "
          f"(output scaling: `{record.config.emulator.settings.output_scaling}`). ")
-        + f"Truncation covariance (training residuals): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
-        f"rank {trunc['rank']}. GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
+        + f"Truncation covariance ({'surmise' if trunc['method'] == 'library' else 'training residuals'}): trace fraction {_fmt(trunc['fraction_of_standardized_variance'], 3)}, "
+        f"rank {trunc['rank']}."
+        + (f" GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
+           if meta["jitter"]["value"] is not None else "")
     )
+    if record.config.emulator.settings.hyperparameters == "averaged":
+        chains = [gp["averaging"] for gp in meta["gaussian_processes"]]
+        effective = min(c["effective_draws"] or 0 for c in chains)
+        lines += ["", f"GP hyperparameters averaged over {chains[0]['draws']} posterior draws per component "
+                  f"({chains[0]['prior']} prior; {chains[0]['steps']} emcee steps, at least {effective:.0f} independent "
+                  "draws). The table gives the draws' medians."]
     noise = meta["training_noise"]
     if noise["mode"] != "deterministic":
         lines.append("")
@@ -541,7 +578,9 @@ def _section_emulator(record: RunRecord) -> list[str]:
             )
         else:
             lines.append(
-                "Training noise: supplied standard errors are fixed per-point GP observation noise. Mean noise "
+                ("Training noise: supplied standard errors are fixed per-point GP observation noise"
+                 if record.config.emulator.settings.backend != "surmise" else f"Training noise: {noise['model']}")
+                + ". Mean noise "
                 f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
                 f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace_uncorrected'], 3)} "
                 f"before and {_fmt(noise['truncation_trace_corrected'], 3)} after removing the expected noise "
@@ -570,8 +609,11 @@ def _section_emulator(record: RunRecord) -> list[str]:
             row["noise correlation between points"] = gp["training_noise_mean_between_point_correlation"]
         if gp.get("independent_noise_cap_normalized"):
             row["independent noise / its cap"] = gp["independent_noise_normalized"] / gp["independent_noise_cap_normalized"]
+        if "training_noise_factor_fitted" in gp:
+            row["fitted factor on the noise variance"] = gp["training_noise_factor_fitted"]
         row.update({f"length scale {k}": v for k, v in gp["length_scales_unit_inputs"].items()})
-        row["log marginal likelihood"] = gp["log_marginal_likelihood"]
+        if gp["log_marginal_likelihood"] is not None:
+            row["log marginal likelihood"] = gp["log_marginal_likelihood"]
         row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
         rows.append(row)
         notes += gp.get("notes", [])

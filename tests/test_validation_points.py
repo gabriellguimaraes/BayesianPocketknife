@@ -351,6 +351,40 @@ def test_check_flags_a_factor_outside_its_interval(val_dir):
     assert len(huge["flags"]) == 1 and "wider than needed" in huge["flags"][0]
 
 
+def test_the_summary_says_when_the_check_has_no_covariance_between_points(val_dir):
+    """As with surmise: the errors at different points are then independent in the joint numbers too."""
+    from types import SimpleNamespace
+
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+
+    def text():
+        check = validation_point_check(emulator, dataset, 1.0)
+        return check, "\n".join(closure_module._validation_check_lines(SimpleNamespace(point_check=check)))
+
+    _, given = text()
+    assert "with the emulator's covariance between the points" in given and "the joint numbers above are the test" in given
+    assert "gives no covariance" not in given
+    _, terms = validation_point_terms(emulator, dataset.validation_points, dataset.scale_powers)
+    none, alone = validation_point_terms(emulator, dataset.validation_points, dataset.scale_powers, jointly=False)
+    assert none is None
+    for a, b in zip(terms, alone):
+        np.testing.assert_allclose(a.emulator_cov, b.emulator_cov, rtol=1e-6, atol=1e-10)
+        np.testing.assert_array_equal(a.residual, b.residual)
+
+    def independent(points):
+        cov = PCAGPEmulator.predict(emulator, points).cov
+        joint = np.zeros((len(cov), cov.shape[1]) * 2)
+        joint[np.arange(len(cov)), :, np.arange(len(cov)), :] = cov
+        return joint
+
+    emulator.gives_covariance_between_points, emulator.joint_covariance = False, independent
+    check, given = text()
+    assert check["joint"]["factor"] == pytest.approx(check["as_independent_points"]["factor"], rel=1e-3)
+    assert "This emulator gives no covariance between points" in given and "too narrow" in given
+    assert "with the emulator's covariance" not in given and "the joint numbers above are the test" not in given
+
+
 # --------------------------------------------------------------------------- the study
 
 

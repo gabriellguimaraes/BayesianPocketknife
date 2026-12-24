@@ -844,20 +844,24 @@ def cross_validated_inflation(training: TrainingData, settings: PCAGPSettings, f
     return solve_inflation(terms, measurement_cov)
 
 
-def validation_point_terms(emulator: PCAGPEmulator, points: ValidationPoints,
-                           scale_powers: Mapping[str, np.ndarray]) -> tuple[DirectionTerms, list[DirectionTerms]]:
+def validation_point_terms(emulator: PCAGPEmulator, points: ValidationPoints, scale_powers: Mapping[str, np.ndarray],
+                           jointly: bool = True) -> tuple[DirectionTerms | None, list[DirectionTerms]]:
     """The parameter-direction terms at validation points (decision 42): jointly, with the emulator's
     covariance between the points (:meth:`PCAGPEmulator.joint_covariance`) and the Jacobians block
     diagonal, and per point.  Residual: simulated values - latent prediction; the points' own noise is
-    not inflated.  Scale parameters at 1, as in the cross-validation."""
+    not inflated.  Scale parameters at 1, as in the cross-validation.  ``jointly=False``: the terms per point
+    only (None for the joint one), for an emulator without a covariance between points."""
     X = points.design
     n, m = points.n_point, len(emulator.observable_ids)
     u, _ = emulator.predict_components(X)
     mean = emulator.outputs_from_components(u)
-    S = emulator.joint_covariance(X).reshape(n * m, n * m)
     J = _prediction_jacobian(emulator, X, None, mean, scale_powers)
     residual = np.asarray(points.simulations) - mean
     noise = np.asarray(points.noise_cov)
+    if not jointly:
+        cov = emulator.predict(X).cov
+        return None, [DirectionTerms(residual[i], cov[i], noise[i], J[i]) for i in range(n)]
+    S = emulator.joint_covariance(X).reshape(n * m, n * m)
     joint = DirectionTerms(residual.ravel(), S, block_diag(*noise), block_diag(*J))
     single = [DirectionTerms(residual[i], S[i * m:(i + 1) * m, i * m:(i + 1) * m], noise[i], J[i]) for i in range(n)]
     return joint, single
@@ -947,6 +951,7 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
         "n_points": n,
         "observables": len(dataset.observable_ids),
         "directions": at_one["rank"],
+        "covariance_between_points": emulator.gives_covariance_between_points,
         "applied_factor": applied_factor,
         "joint": {
             "chi2_observed": at_one["observed"], "chi2_expected": at_one["expected"],
@@ -967,7 +972,10 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
         "nearest_design_distance_median": float(np.median(nearest)),
         "points": rows,
         "flags": flags,
-        "note": "chi2 of the residuals (simulated values - latent emulator prediction) projected on the directions "
+        "note": ("" if emulator.gives_covariance_between_points else
+                 "THIS EMULATOR GIVES NO COVARIANCE BETWEEN POINTS: the joint check takes the points' errors as "
+                 "independent, which overstates the evidence if they are correlated. ")
+        + "chi2 of the residuals (simulated values - latent emulator prediction) projected on the directions "
         "the parameters move the prediction in, whitened by C_meas + a S + N (scale parameters at 1). Jointly: S "
         "is the emulator's covariance over all points, including between them (GP posterior covariance, and with "
         "noise shared between design points the shared noise coefficients); N the points' own noise, from their "

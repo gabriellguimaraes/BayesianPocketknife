@@ -17,9 +17,11 @@ Typical Python use::
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
 """
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
+from .backends import GPyEmulator, SurmiseEmulator
 from .closure import ClosureRecord, run_closure
+from .comparison import EmulatorComparison, run_comparison
 from .config import Config, load_config
 from .sensitivity import SensitivityResult, run_sensitivity
 from .data import Dataset, Parameter, TrainingData, load_dataset
@@ -41,6 +43,8 @@ __all__ = [
     "Dataset",
     "EmceeResult",
     "EmukitMultiFidelityEmulator",
+    "EmulatorComparison",
+    "GPyEmulator",
     "InputError",
     "MultiFidelityEmulator",
     "PCAGPEmulator",
@@ -51,6 +55,7 @@ __all__ = [
     "Prediction",
     "Problem",
     "RunRecord",
+    "SurmiseEmulator",
     "RunInterrupted",
     "TrainingData",
     "UniformPrior",
@@ -70,6 +75,7 @@ __all__ = [
     "resume_run",
     "run_analysis",
     "run_closure",
+    "run_comparison",
     "run_sensitivity",
     "run_emcee",
     "validate_holdout",

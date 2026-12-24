@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bayesian-pocketknife"
-version = "0.10.0"
+version = "0.11.0"
 description = "A small, configurable toolkit for emulator-based Bayesian inference."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -43,6 +43,9 @@ dependencies = [
 dev = ["pytest>=8"]
 # Multifidelity emulation with Emukit's models (emulator.settings.multifidelity.implementation: emukit).
 emukit = ["emukit[gpy]>=0.5.1"]
+# Other emulator libraries (emulator.backend: gpy, surmise). surmise needs Python 3.11 or newer.
+gpy = ["GPy>=1.13"]
+surmise = ["surmise>=1.0; python_version >= '3.11'"]
 
 [project.scripts]
 bpk = "bayesian_pocketknife.cli:main"

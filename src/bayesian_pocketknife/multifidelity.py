@@ -846,14 +846,14 @@ def _optimum_confirmed(runs: list[dict[str, Any]], name: str, messages: list[str
     return confirmed
 
 
-def _emukit_runs(model, component: int, level: str | None = None) -> list[dict[str, Any]]:
+def _emukit_runs(model, component: int, level: str | None = None, library: str = "Emukit") -> list[dict[str, Any]]:
     """The optimizer runs of a GPy model, as RecordingLBFGSB records them.  GPy leaves out runs that raised;
     if all did, the model still has its initial hyperparameters."""
     runs = [{**({} if level is None else {"level": level}), "converged": run.status == "Converged",
              "message": str(run.status), "negative_log_marginal_likelihood": float(run.f_opt),
              "iterations": None, "function_evaluations": int(run.funct_eval)} for run in model.optimization_runs]
     if not runs:
-        raise PocketknifeError(f"Emukit's {'' if level is None else level + ' '}model for principal component "
+        raise PocketknifeError(f"{library}'s {'' if level is None else level + ' '}model for principal component "
                                f"{component} could not be fitted: every optimizer run failed")
     return runs
 
@@ -1089,6 +1089,10 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
         }
         return component, info
 
+    @property
+    def gives_covariance_between_points(self) -> bool:
+        return self.settings.multifidelity.model == "linear"
+
     def sample_component_functions(self, points, n_draws, rng):
         if self.settings.multifidelity.model == "nonlinear":
             raise PocketknifeError("the nonlinear multifidelity model gives no joint draws of the emulator")
@@ -1117,10 +1121,12 @@ EMULATOR_CLASSES = {cls.method: cls for cls in (PCAGPEmulator, MultiFidelityEmul
 
 
 def make_emulator(settings: PCAGPSettings, seed: int | None = None) -> PCAGPEmulator:
-    """The emulator ``settings`` describe: PCA-GP, or multifidelity (builtin or Emukit)."""
+    """The emulator ``settings`` describe: PCA-GP (of the settings' back end), or multifidelity (builtin or Emukit)."""
     mf = settings.multifidelity
     if mf is None:
-        return PCAGPEmulator(settings, seed=seed)
+        from .backends import BACKENDS
+
+        return BACKENDS[settings.backend](settings, seed=seed)
     if mf.implementation == "emukit":
         _require_emukit()
         return EmukitMultiFidelityEmulator(settings, seed=seed)
@@ -1130,7 +1136,14 @@ def make_emulator(settings: PCAGPSettings, seed: int | None = None) -> PCAGPEmul
 def load_emulator(directory: str | Path) -> PCAGPEmulator:
     """Load an emulator saved by ``save`` (of whichever class saved it); trusted files only (pickle)."""
     path = Path(directory) / "metadata.json"
-    method = json.loads(path.read_text()).get("method") if path.is_file() else PCAGPEmulator.method
+    meta = json.loads(path.read_text()) if path.is_file() else {}
+    method, backend = meta.get("method", PCAGPEmulator.method), meta.get("backend", PCAGPEmulator.backend)
+    if method == PCAGPEmulator.method and backend != PCAGPEmulator.backend:
+        from .backends import BACKENDS
+
+        if backend not in BACKENDS:
+            raise PocketknifeError(f"{directory}: unknown emulator backend {backend!r}")
+        return BACKENDS[backend].load(directory)
     if method not in EMULATOR_CLASSES:
         raise PocketknifeError(f"{directory}: unknown emulator method {method!r}")
     return EMULATOR_CLASSES[method].load(directory)
