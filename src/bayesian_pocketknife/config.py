@@ -111,7 +111,7 @@ class AveragingSettings(_Section):
     prior: Literal["saas", "weak"] = "saas"
     #: Posterior draws of the hyperparameters averaged in every prediction, whose cost grows with them.
     draws: Annotated[int, Field(ge=8)] = 32
-    #: emcee steps of each component's chain (32 walkers; the first third is discarded).
+    #: emcee steps of each component's chain (32 walkers, more from 14 parameters; the first third is discarded).
     steps: Annotated[int, Field(ge=300)] = 1000
 
 

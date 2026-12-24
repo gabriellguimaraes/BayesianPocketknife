@@ -597,6 +597,147 @@ def test_independent_share_tracks_the_noise_not_shared_between_runs(crn):
     assert 0.25 < private < 0.4
 
 
+# --------------------------------------------------------------------------- averaged hyperparameters (decision 48)
+
+
+def _averaged(k=3, prior="saas", steps=400):
+    return PCAGPSettings(pca_components=k, training_noise=SHARED, hyperparameters="averaged",
+                         averaging={"prior": prior, "draws": 8, "steps": steps})
+
+
+def _fit_averaged(training, seed=1, **settings):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return PCAGPEmulator(_averaged(**settings), seed=seed).fit(training)
+
+
+def _partly_shared(crn, n=20, fraction=0.3, seed=3):
+    """Runs of the example's simulator whose noise is shared but for ``fraction`` of its variance."""
+    design = crn.design_points(n)
+    factor = crn.noise_factor(design)
+    m, se = factor.shape[1], np.linalg.norm(factor, axis=2)
+    private = np.zeros((n, m, n * m))
+    for i in range(n):
+        private[i, :, i * m:(i + 1) * m] = np.diag(se[i])
+    F = np.concatenate([np.sqrt(1 - fraction) * factor, np.sqrt(fraction) * private], axis=2)
+    xi = np.random.default_rng(seed).standard_normal(F.shape[2])
+    return TrainingData(design_ids=tuple(f"d{i:03d}" for i in range(n)), parameter_names=("theta_1", "theta_2"),
+                        observable_ids=tuple(crn.OBSERVABLE_IDS), design=design, outputs=crn.simulator(design) + F @ xi,
+                        output_se=np.linalg.norm(F, axis=2), output_noise_factor=F)
+
+
+def test_averaged_gps_take_the_unshared_noise_from_the_factor(crn):
+    """Each component is the equal mixture of GPs whose noise is pi times its mean projected run noise, with pi the
+    factor's leave-one-out error: against the textbook formulas; the noise is no part of the prediction."""
+    from sklearn.gaussian_process.kernels import ConstantKernel, Matern
+
+    training = _partly_shared(crn)
+    emulator = _fit_averaged(training)
+    s = emulator._state
+    pi = s["private_noise_share"]
+    assert 0.25 < pi < 0.5 and pi == pytest.approx(s["factor_leave_one_out_error"])
+    U = (training.design - s["input_lower"]) / (s["input_upper"] - s["input_lower"])
+    new = np.random.default_rng(0).uniform(0, 1, (6, 2))
+    scores = s["pca"].transform((training.outputs - s["output_mean"]) / s["output_scale"])
+    run_noise = (np.einsum("jl,ilr->ijr", s["components"], s["noise_factor_train"]) ** 2).sum(axis=2).mean(axis=0)
+    got_mean, got_var = emulator._component_predictions(new)
+    for j, gp in enumerate(s["gps"]):
+        y, noise = scores[:, j] - scores[:, j].mean(), pi * run_noise[j] + 1e-8 * scores[:, j].var()
+        assert s["independent_noise"][j] == pytest.approx(pi * run_noise[j])
+        means, variances = [], []
+        for theta in np.exp(gp.log_theta):
+            v = scores[:, j].var()
+            kernel = ConstantKernel(v * theta[0]) * Matern(theta[1:], nu=2.5) + ConstantKernel(v)
+            K = kernel(U) + noise * np.eye(len(U))
+            Ks = kernel(new, U)
+            means.append(scores[:, j].mean() + Ks @ np.linalg.solve(K, y))
+            variances.append(kernel.diag(new) - np.einsum("ij,ji->i", Ks, np.linalg.solve(K, Ks.T)))
+        np.testing.assert_allclose(got_mean[:, j], np.mean(means, axis=0), rtol=1e-5)
+        np.testing.assert_allclose(got_var[:, j], np.mean(variances, axis=0) + np.var(means, axis=0), rtol=1e-3)
+
+
+def test_averaged_emulator_with_shared_noise_is_consistent(crn, tmp_path):
+    """Joint covariance and draws agree with predict, the shared noise included; a saved emulator predicts the same."""
+    training = _partly_shared(crn)
+    emulator = _fit_averaged(training)
+    points = training.design[:4] + 0.01
+    prediction = emulator.predict(points)
+    joint = emulator.joint_covariance(points)
+    for i in range(len(points)):
+        np.testing.assert_allclose(joint[i, :, i, :], prediction.cov[i], rtol=1e-6, atol=1e-12)
+    n, m = prediction.mean.shape
+    assert np.linalg.eigvalsh(joint.reshape(n * m, n * m))[0] > -1e-8 * np.trace(joint.reshape(n * m, n * m))
+    mean, _ = emulator.predict_components(points)
+    draws = emulator.sample_component_functions(points, 20000, np.random.default_rng(1))
+    s = emulator._state
+    unit = (points - s["input_lower"]) / (s["input_upper"] - s["input_lower"])
+    shared = (np.einsum("jl,plr->pjr", s["components"], emulator._local_factor(unit)) ** 2).sum(axis=2)
+    total = emulator._component_predictions(unit)[1] + shared
+    np.testing.assert_allclose(draws.mean(axis=0), mean, atol=5 * np.sqrt(total.max() / 20000))
+    np.testing.assert_allclose(draws.var(axis=0), total, rtol=0.06)
+    F = training.output_noise_factor[:4]
+    noisy = emulator.predict(points, noise_factor=F)
+    np.testing.assert_allclose(emulator.noise_covariance(points, F),
+                               s["private_noise_share"] * np.einsum("plr,pqr->plq", F, F), rtol=1e-6, atol=1e-12)
+    emulator.save(tmp_path / "e")
+    loaded = PCAGPEmulator.load(tmp_path / "e")
+    np.testing.assert_array_equal(loaded.predict(points).cov, prediction.cov)
+    np.testing.assert_array_equal(loaded.predict(points, noise_factor=F).cov, noisy.cov)
+
+
+@pytest.mark.parametrize("prior", ["saas", "weak"])
+def test_averaging_corrects_a_few_runs_error_bars_with_shared_noise(crn, prior):
+    """12 runs, 30% of the noise not shared: against the noise-free simulator, the best fit's full chi2/m is well above
+    1, and averaging brings it to about 1 (12 noise realizations of the prototype: 1.9 and 1.0 on average)."""
+    new = np.random.default_rng(5).uniform([0, 0], [1, 2], (60, 2))
+    chi2 = {"best": [], "averaged": []}
+    for seed in range(4):
+        training = _partly_shared(crn, n=12, seed=seed)
+        for name, emulator in (("best", _fit(training, k=4, restarts=3, seed=seed)),
+                               ("averaged", _fit_averaged(training, k=4, prior=prior, steps=600, seed=seed))):
+            p = emulator.predict(new)
+            r = p.mean - crn.simulator(new)
+            chi2[name].append(np.mean([x @ np.linalg.solve(c, x) / len(x) for x, c in zip(r, p.cov)]))
+    assert np.mean(chi2["averaged"]) < 1.5 and np.mean(chi2["averaged"]) < 0.9 * np.mean(chi2["best"])
+
+
+def test_without_unshared_noise_nothing_is_added(dataset):
+    training = dataset.training_data()
+    emulator = _fit_averaged(training)
+    share = emulator._state["private_noise_share"]
+    assert share < 0.03 and all(gp["independent_noise_normalized"] < 0.05 for gp in emulator.metadata()["gaussian_processes"])
+
+
+def test_averaged_run_with_shared_noise(crn_dir):
+    """Run, resume, closure and comparison; the texts say that the unshared noise was set, not learned."""
+    from bayesian_pocketknife import run_closure, run_comparison
+
+    def change(config):
+        settings = config["emulator"]["settings"]
+        settings.pop("optimizer_restarts", None)
+        settings.update(hyperparameters="averaged", averaging={"draws": 8, "steps": 300})
+        config["inference"]["settings"].update(nsteps=300, discard=100, on_diagnostic_flags="warn")
+        config["validation"]["cross_validation_folds"] = 3
+        config["closure"] = {**config.get("closure", {}), "mocks": 3, "folds": 3, "on_diagnostic_flags": "warn"}
+        config["comparison"] = {"emulators": [
+            {"name": "best fit", "settings": {"hyperparameters": "optimized", "optimizer_restarts": 1}}, {"name": "averaged"}]}
+    edit_yaml(crn_dir / "config.yaml", change)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(crn_dir / "config.yaml")
+        resumed = resume_run(record.run_dir, nsteps=400)
+        closure = run_closure(crn_dir / "config.yaml")
+        table = run_comparison(crn_dir / "config.yaml").comparison.table
+    summary = (record.run_dir / "summary.md").read_text()
+    assert "set to that share of the supplied noise, not learned" in summary
+    assert "a learned noise term" not in summary and "Learned noise" not in summary
+    noise = record.emulator.metadata()["training_noise"]
+    assert noise["independent_noise_set"] and noise["independent_noise_share"] == pytest.approx(noise["private_noise_share"])
+    assert "learn" not in noise["model"] and "learned noise term" not in record.emulator.semantics
+    assert resumed.status == "completed" and closure.status == "completed" and len(closure.mocks) == 3
+    assert table["failed"].isna().all() and list(table["emulator"]) == ["best fit", "averaged"]
+
+
 def test_emulators_from_the_previous_treatment_are_refused(dataset, tmp_path, monkeypatch):
     """Saved by 0.5-0.8: their state has noise_KinvG, and their GPs reference SharedNoiseKernel, which no
     longer exists, so unpickling them fails before the state can be read."""

@@ -17,7 +17,7 @@ Typical Python use::
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
 """
 
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 from .backends import GPyEmulator, SurmiseEmulator
 from .closure import ClosureRecord, run_closure

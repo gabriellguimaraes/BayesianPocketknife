@@ -7,7 +7,8 @@ the GPs with the sampled values: the mean of their means, and as variance the me
 the variance of their means.
 
 The model of a score, normalized to zero mean and unit variance over the training runs, with inputs x in the
-unit box and known noise variances a_i (each run's projected noise, plus the jitter), is
+unit box and known noise variances a_i (each run's projected noise, plus the jitter; with noise shared between
+runs, the part of it that is not shared, decision 48), is
 
     y_i = m + f(x_i) + noise_i,   f ~ GP(0, s2 k),   m ~ N(0, 1),   noise_i ~ N(0, a_i),
 
@@ -25,7 +26,8 @@ the kernel).  Priors on the signal variance s2 and the length scales l_d:
 One emcee chain per component.  A walker can start next to a false optimum that no move leaves; its share of
 the draws would be far too large (one of 32, for a mode with e^-100 of the probability).  Twice in the burn-in,
 walkers whose log posterior is below any the posterior reaches (STRANDED_MARGIN under the best) are therefore
-moved to the position of another walker; one still stranded afterwards is reported.  The draws averaged are taken at random from its last two thirds and saved with
+moved to the position of another walker, if the others span every direction; one still stranded afterwards is
+reported.  The draws averaged are taken at random from its last two thirds and saved with
 the emulator, so every later prediction uses the same ones.
 """
 
@@ -56,6 +58,9 @@ MIN_EFFECTIVE_DRAWS = 200
 #: A walker is stranded if its log posterior lies this far below the best, plus one per dimension: for a Gaussian
 #: posterior in 8 dimensions, 33 below the best has a probability of about 1e-10.
 STRANDED_MARGIN = 25.0
+#: Walkers below that after the burn-in are reported if they hold more than this share of the samples: about 1 in 15
+#: sets of 32 draws then has one of theirs.
+MAX_STRANDED_SHARE = 0.002
 #: Largest array (numbers) a prediction builds at once.
 CHUNK_ELEMENTS = 1 << 22
 
@@ -144,7 +149,9 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         best = max(best, float(sampler.get_log_prob().max()))
         position = state.coords.copy()
         stranded = ~(state.log_prob >= best - margin)
-        if stranded.any() and not stranded.all():
+        # The moves never leave the subspace the walkers span: unless the others span every direction (early in a
+        # short burn-in they may still be a few that have arrived), the stranded ones stay where they are.
+        if stranded.any() and _span_every_direction(position[~stranded]):
             position[stranded] = position[rng.choice(np.flatnonzero(~stranded), stranded.sum())]
             moved += int(stranded.sum())
         sampler.reset()
@@ -152,7 +159,9 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
     chain = sampler.get_chain()  # (steps, walkers, dimensions)
     log_prob = sampler.get_log_prob()
     best = float(log_prob.max())
-    stranded = int((np.median(log_prob, axis=0) < best - margin).sum())
+    # Also walkers that arrived late: the draws from before would be far too many.
+    far = log_prob < best - margin
+    stranded = int(far.any(axis=0).sum()) if far.mean() > MAX_STRANDED_SHARE else 0
     if not np.isfinite(log_prob).all():
         raise PocketknifeError("the hyperparameter chain has walkers without a valid GP fit: the kernel matrix is "
                                "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)")
@@ -160,7 +169,7 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
     log_theta = prior(kept)[0]
     lengths = np.clip(log_theta[:, 1:], -10, 10).reshape(*chain.shape[:2], p)  # beyond that the kernel no longer changes
     monitored = np.concatenate([log_prob[..., None], chain[..., :1], lengths], axis=2)
-    tau = float(np.max(emcee.autocorr.integrated_time(monitored, tol=0, quiet=True)))
+    tau = _autocorrelation_time(monitored)
     draws = log_theta[rng.choice(len(log_theta), settings.draws, replace=False)]
     info = {
         "prior": settings.prior,
@@ -176,6 +185,26 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         "stranded_walkers": stranded,
     }
     return draws, info
+
+
+def _autocorrelation_time(monitored: np.ndarray) -> float:
+    """The longest autocorrelation time of the monitored quantities (steps, walkers, quantity), the log posterior
+    first; NaN if a walker never moved."""
+    if (np.ptp(monitored[:, :, 0], axis=0) == 0).any():
+        return float("nan")
+    times = []
+    for j in range(monitored.shape[2]):
+        # A walker may keep an irrelevant parameter's length scale beyond the clip all along: it says nothing there.
+        varying = np.ptp(monitored[:, :, j], axis=0) > 0
+        if varying.any():
+            times.append(emcee.autocorr.integrated_time(monitored[:, varying, j:j + 1], tol=0, quiet=True)[0])
+    return float(np.max(times))
+
+
+def _span_every_direction(walkers: np.ndarray) -> bool:
+    """Whether differences between the walkers (n, dimension) reach every point of the space."""
+    n, dimension = walkers.shape
+    return n > dimension and np.linalg.matrix_rank(walkers - walkers.mean(axis=0)) == dimension
 
 
 def _log_likelihoods(K: np.ndarray, n: int) -> np.ndarray:
@@ -267,7 +296,8 @@ def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, p
     if chain["stranded_walkers"]:
         messages.append(
             f"PCA component {component + 1}: {chain['stranded_walkers']} of the {chain['walkers']} walkers that average "
-            "the GP hyperparameters are stuck far below the best fit, which distorts the emulator's error bars; "
+            "the GP hyperparameters were still far below the best fit after the burn-in, which distorts the emulator's "
+            "error bars; "
             "increase emulator.settings.averaging.steps, or change run.seed")
     return {
         "component": component + 1,

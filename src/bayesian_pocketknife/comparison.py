@@ -351,6 +351,8 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
         warnings.simplefilter("always")
         if not isinstance(config, Config):
             config = load_config(config, output_root)
+        elif output_root is not None:
+            raise ValueError("output_root override requires a configuration path")
         dataset = load_dataset(config)
     out = create_run_directory(config.output_root / f"{config.run.name}-emulators")
     handler = logging.FileHandler(out / "run.log", encoding="utf-8")

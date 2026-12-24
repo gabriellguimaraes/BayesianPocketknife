@@ -131,6 +131,50 @@ def test_a_walker_still_stranded_is_reported():
     assert "2 of the 32 walkers" in message and "averaging.steps" in message
 
 
+def _linear(p, n, seed):
+    rng = np.random.default_rng(seed)
+    X = rng.random((n, p))
+    y = X @ rng.normal(size=p)
+    return X, (y - y.mean()) / y.std(), np.full(n, 1e-8)
+
+
+def test_a_short_chain_does_not_collapse():
+    """Moving stranded walkers onto fewer than dimension + 1 others leaves the ensemble in a subspace that no move
+    leaves: with one other, every draw was the same, and nothing was reported."""
+    for seed in (3, 4):  # these two did
+        X, y, noise = _linear(10, 80, seed)
+        draws, _ = averaging.sample_hyperparameters(X, y, noise, AveragingSettings(steps=300), seed)
+        assert np.linalg.matrix_rank(draws - draws.mean(axis=0), tol=1e-6) == 11
+    walkers = np.random.default_rng(0).normal(size=(32, 4))
+    assert averaging._span_every_direction(walkers[:5]) and not averaging._span_every_direction(walkers[:4])
+    assert not averaging._span_every_direction(walkers[[0, 1, 2, 3] * 4])
+
+
+def test_walkers_that_arrive_late_are_reported():
+    """A quarter of this chain's samples precede the arrival at the posterior, no walker spends most of its steps
+    there, and the error bars came out 3.4 times too wide."""
+    X, y, noise = _linear(10, 60, 0)
+    draws, chain = averaging.sample_hyperparameters(X, y, noise, AveragingSettings(steps=300, draws=64), 0)
+    assert chain["stranded_walkers"] > 0
+    messages = averaging.describe(averaging.AveragedGP(X, y, noise, draws, 0, 1), chain, 0, 0,
+                                  [f"p{j}" for j in range(10)])["warnings"]
+    assert any("after the burn-in" in message for message in messages)
+    assert averaging.sample_hyperparameters(X, y, noise, AveragingSettings(steps=1500), 0)[1]["stranded_walkers"] == 0
+
+
+def test_the_autocorrelation_time_skips_walkers_at_a_clipped_length_scale():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(500, 8, 3))
+    for i in range(1, 500):
+        x[i] += 0.8 * x[i - 1]
+    expected = averaging._autocorrelation_time(x)
+    assert 5 < expected < 15
+    x[:, 2, 2] = 10.0
+    assert averaging._autocorrelation_time(x) == pytest.approx(expected, rel=0.3)
+    x[:, 5, 0] = -3.0  # a walker that never moved is no sample at all
+    assert np.isnan(averaging._autocorrelation_time(x))
+
+
 def test_every_fold_of_the_smooth_example_is_free_of_stranded_walkers():
     """Noise-free smooth outputs have false optima about 100 below the best: without moving the walkers that
     start there, three of these five fits stated errors 10 to 50 times too large."""
@@ -202,9 +246,10 @@ def test_many_parameters(prior):
     training = TrainingData(design_ids=tuple(f"d{i:02d}" for i in range(60)),
                             parameter_names=tuple(f"p{j}" for j in range(20)), observable_ids=("a", "b"), design=X,
                             outputs=f(X), output_se=None, output_corr=None)
-    settings = PCAGPSettings(pca_components=2, hyperparameters="averaged", averaging=AveragingSettings(prior=prior))
+    settings = PCAGPSettings(pca_components=2, hyperparameters="averaged",
+                             averaging=AveragingSettings(prior=prior, steps=3000))  # 1000 are too few with saas
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # a chain in 22 dimensions may be reported as short
+        warnings.simplefilter("error", PocketknifeWarning)
         emulator = bpk.make_emulator(settings, seed=1).fit(training)
     chains = [g["averaging"] for g in emulator.metadata()["gaussian_processes"]]
     assert all(c["walkers"] >= 42 and c["stranded_walkers"] == 0 for c in chains)
@@ -286,17 +331,21 @@ def test_configuration_selects_the_settings_of_the_backend():
         config_from_mapping(data)
 
 
-def test_noise_shared_between_runs_is_refused():
+def test_noise_shared_between_runs_is_refused_by_the_other_libraries():
     training = _runs(se=0.05)
     n, m = training.outputs.shape
     factor = 0.05 * np.random.default_rng(0).standard_normal((n, m, 4))
     shared = TrainingData(**{**training.__dict__, "output_se": np.sqrt((factor**2).sum(-1)), "output_corr": None,
                              "output_noise_factor": factor})
-    settings = _averaged(training_noise="design_correlated_standard_errors")
-    with pytest.raises(ConfigError, match="averaged does not support training noise shared"):
-        backends.check_backend(settings, shared)
-    with pytest.raises(ConfigError, match="averaged does not support training noise shared"):
-        bpk.make_emulator(settings, seed=1).fit(shared)
+    mode = {"training_noise": "design_correlated_standard_errors"}
+    backends.check_backend(_averaged(**mode), shared)  # supported (decision 48)
+    for settings, library in ((GPySettings(pca_components=2, **mode), "GPy"),
+                              (SurmiseSettings(method="PCSK", **mode), "surmise")):
+        pytest.importorskip(library)
+        with pytest.raises(ConfigError, match="does not support training noise shared"):
+            backends.check_backend(settings, shared)
+        with pytest.raises(ConfigError, match="does not support training noise shared"):
+            bpk.make_emulator(settings, seed=1).fit(shared)
 
 
 # --------------------------------------------------------------------------- other libraries
@@ -601,6 +650,13 @@ def test_nonlinear_multifidelity_is_compared_at_validation_points(tmp_path):
     assert table["failed"].isna().all()
     assert np.isfinite(table[["error", "stated_error"]].astype(float)).all().all()
     assert table.loc["linear", "factor_joint_high"] > 0 and np.isnan(table.loc["nonlinear", "factor_joint_high"])
+
+
+def test_an_output_root_needs_a_configuration_file(example_dir):
+    """As in run_analysis and run_closure: with a loaded configuration it would be ignored."""
+    config = bpk.load_config(example_dir / "config.yaml")
+    with pytest.raises(ValueError, match="output_root override requires a configuration path"):
+        bpk.run_comparison(config, output_root=example_dir / "elsewhere")
 
 
 def test_nothing_comparable_is_an_error(example_dir):

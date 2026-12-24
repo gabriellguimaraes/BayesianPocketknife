@@ -28,6 +28,10 @@ _NOISY_COMMON = (
     "(cross-component noise correlation neglected); its expected contribution is subtracted from the "
     "truncation covariance. The emulator predicts the latent mean."
 )
+_LEARNED_NOISE = ("a learned noise term independent between design points (capped at the supplied noise; left out of "
+                  "predictions)")
+_SET_NOISE = ("a noise term independent between design points (set to the share of the supplied noise that the other runs' "
+              "noise does not predict; left out of predictions)")
 NOISY_ASSUMPTIONS = {
     "independent_standard_errors": (
         "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors, "
@@ -45,8 +49,7 @@ NOISY_ASSUMPTIONS = {
         "correlated between observables and between design points (common random numbers) as given by the "
         "supplied factor. The noise shared between design points is a smooth function of the parameters "
         "that the data cannot tell apart from the simulator: the emulator models the realized output (the "
-        "simulator plus this realization of the shared noise) as one function, with a learned noise term "
-        "independent between design points (capped at the supplied noise; left out of predictions) and the "
+        "simulator plus this realization of the shared noise) as one function, with " + _LEARNED_NOISE + " and the "
         "training-residual truncation covariance, nothing subtracted. The latent prediction adds the realized "
         "noise at each point, Phi(x) Phi(x)^T, with Phi the supplied factor averaged over nearby design points "
         "(Gaussian kernel weights, length scales chosen by leave-one-out). Validation, cross-validation and "
@@ -161,6 +164,7 @@ def assumptions(record: RunRecord) -> list[str]:
         result[result.index(COVARIANCE_ASSUMPTION)] = MULTIFIDELITY_COVARIANCE_ASSUMPTION
     settings = record.config.emulator.settings
     if settings.hyperparameters == "averaged":
+        result = [text.replace(_LEARNED_NOISE, _SET_NOISE) for text in result]
         prior = settings.averaging.prior if settings.averaging else "saas"
         result[result.index(EMULATOR_ASSUMPTION)] = EMULATOR_ASSUMPTION.replace(
             "plug-in (maximum marginal likelihood) hyperparameters.", AVERAGED_HYPERPARAMETERS.format(prior=prior))
@@ -567,10 +571,13 @@ def _section_emulator(record: RunRecord) -> list[str]:
                 + ", ".join(_fmt(v, 3) for v in interpolation["length_scales_unit_inputs"]) + " in unit inputs; "
                 f"leave-one-out error fraction {_fmt(interpolation['leave_one_out_error_fraction'], 3)}: the share "
                 "of a run's noise not shared with its neighbours, added for held-out runs that share the training "
-                "random numbers). Learned noise independent between design points: "
-                f"{_fmt(noise['independent_noise_share'], 3)} of the supplied noise in the retained components (by "
-                "component "
-                + ", ".join(_fmt(v, 3) for v in noise["independent_noise_share_by_component"]) + "). Mean noise "
+                "random numbers). "
+                + ("Noise independent between design points, in every component: set to that share of the supplied noise, "
+                   "not learned" if noise.get("independent_noise_set") else
+                   "Learned noise independent between design points: "
+                   f"{_fmt(noise['independent_noise_share'], 3)} of the supplied noise in the retained components (by "
+                   "component " + ", ".join(_fmt(v, 3) for v in noise["independent_noise_share_by_component"]) + ")")
+                + ". Mean noise "
                 f"variance / output variance {_fmt(noise['mean_noise_variance_over_output_variance'], 3)}. "
                 f"Truncation covariance trace (standardized) {_fmt(noise['truncation_trace'], 3)}, nothing "
                 "subtracted."
@@ -768,6 +775,8 @@ def _describe_initialization(info: dict[str, Any]) -> str:
         f"ball sd {info['initial_scale_used']:.3g} x the prior width (x sqrt(12) prior sds for normal and lognormal "
         f"priors) around {info['centers']} connected optimum/optima, "
         f"every walker within {settings['window']:g} nats of the best."
+        + (" The optimum lies at several prior bounds: starting points outside the prior were reflected at them."
+           if info.get("reflected_at_prior_bounds") else "")
     )
     if info["optima_far_below_window"]:
         text += (

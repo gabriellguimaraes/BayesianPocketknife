@@ -224,6 +224,36 @@ def test_optimized_start_skips_optima_far_below_the_best():
     assert np.all(np.linalg.norm(positions - TrapProblem.MU, axis=1) < 0.2)
 
 
+class CornerProblem:
+    """A posterior highest at the corner of the prior box, falling off over WIDTH in every parameter."""
+
+    WIDTH = 0.05
+
+    def __init__(self, ndim):
+        self.parameter_names, self.ndim = tuple(f"p{j}" for j in range(ndim)), ndim
+        self.prior = UniformPrior(list(self.parameter_names), [0.0] * ndim, [1.0] * ndim)
+
+    def log_posterior(self, theta):
+        theta = np.atleast_2d(theta)
+        x = np.column_stack([theta[:, ::2], 1 - theta[:, 1::2]])  # lower bound of the even, upper of the odd parameters
+        return np.where(self.prior.in_support(theta), -x.sum(axis=1) / self.WIDTH, -np.inf)
+
+
+def test_optimized_start_at_a_corner_of_the_prior():
+    """Of the trials around a corner in 8 dimensions 1 in 256 lie inside the prior, however small the ball: too few
+    walkers.  They are then reflected at the bounds; an optimum at 2 bounds starts as before."""
+    problem = CornerProblem(8)
+    positions, info = optimized_start(problem, 24, np.random.default_rng(0))
+    assert info["reflected_at_prior_bounds"] and positions.shape == (24, 8)
+    assert np.all((positions > 0) & (positions < 1))
+    assert np.all(problem.log_posterior(positions) >= info["best_log_posterior"] - 20)
+    result = run_emcee(problem, nwalkers=24, nsteps=4000, discard=1000, init_seed=0, sampler_seed=1,
+                       initialization="optimized", moves=[("de", 1.0)])
+    mean = result.flat_samples().mean(axis=0)
+    np.testing.assert_allclose(np.where(np.arange(8) % 2, 1 - mean, mean), CornerProblem.WIDTH, rtol=0.15)
+    assert "reflected_at_prior_bounds" not in optimized_start(CornerProblem(2), 24, np.random.default_rng(0))[1]
+
+
 def test_separated_modes_are_reported():
     problem = TwoModeProblem()
     settings = OptimizedStart(candidates=256, starts=32)

@@ -81,6 +81,11 @@ NOISE_DOMINATED_FRACTION = 0.5
 PLUG_IN_SEMANTICS = "hyperparameters are plug-in point estimates (their uncertainty is not included)."
 AVERAGED_SEMANTICS = ("hyperparameters are averaged over draws from their posterior: the mean and covariance are those of "
                       "the mixture, which include their uncertainty.")
+#: The noise not shared between runs, with noise correlated between design points: a best fit learns it; with averaged
+#: hyperparameters it is set from the noise factor (decision 48).
+LEARNED_NOISE_SEMANTICS = "with a learned noise term independent between design points that is left out of the prediction"
+SET_NOISE_SEMANTICS = ("with a noise term independent between design points that is left out of the prediction, set to the "
+                       "share of the supplied noise that the other runs' noise does not predict")
 _SEMANTICS_COMMON = (
     "given the training simulations, in original observable units. The covariance is across "
     "observables at one point; it combines the independent GP predictive variances of the "
@@ -119,9 +124,8 @@ DESIGN_CORRELATED_SEMANTICS = (
     "Mean and covariance of the latent simulator mean (the noise-free expectation of the finite-statistics "
     "simulator output) at each parameter point, " + _SEMANTICS_COMMON + " The training noise is correlated "
     "between design points (common random numbers, supplied factor): the GPs emulate the realized output (the "
-    "simulator plus this realization of the shared noise) with a learned noise term independent between design "
-    "points that is left out of the prediction, the truncation covariance is that of the realized training "
-    "outputs, and the covariance adds the realized noise at the point, Phi(x) Phi(x)^T, with Phi the supplied "
+    "simulator plus this realization of the shared noise) " + LEARNED_NOISE_SEMANTICS + ", the truncation covariance "
+    "is that of the realized training outputs, and the covariance adds the realized noise at the point, Phi(x) Phi(x)^T, with Phi the supplied "
     "factor averaged over nearby design points."
 )
 UNCERTAINTY_OFF_WITH_SHARED_NOISE = (
@@ -148,6 +152,12 @@ NOISY_VALUE_SEMANTICS = (
     "output, and the covariance its GP and truncation terms plus the simulations' noise not shared between "
     "runs, pi F F^T (pi: the share of the noise that the other runs' noise does not predict). Used to "
     "compare emulators with held-out simulations whose noise is correlated with the training noise."
+)
+
+
+SET_NOISE_NOTE = (
+    "with averaged hyperparameters the noise independent between design points is not learned: in every component it is "
+    "the share private_noise_share of the supplied run noise"
 )
 
 
@@ -238,15 +248,9 @@ class Prediction:
 
 def require_shared_noise_support(settings: PCAGPSettings, emulator_class) -> None:
     """Refuse training noise shared between runs (common random numbers) where the emulator does not model it."""
-    if settings.hyperparameters == "averaged":
-        what = "emulator.settings.hyperparameters: averaged"
-    elif not emulator_class.supports_shared_noise:
-        what = f"emulator.backend: {settings.backend}"
-    else:
-        return
-    raise ConfigError(f"{what} does not support training noise shared between design points (common random numbers) yet; "
-                      "use backend sklearn with hyperparameters: optimized (likelihood.emulator_inflation corrects its "
-                      "error bars)")
+    if not emulator_class.supports_shared_noise:
+        raise ConfigError(f"emulator.backend: {settings.backend} does not support training noise shared between design "
+                          "points (common random numbers); use backend sklearn")
 
 
 def check_pca_components(k: int, n_train: int, n_observable: int) -> None:
@@ -416,6 +420,13 @@ class PCAGPEmulator:
                     "rank": int(F.shape[2]),
                 }
 
+        averaged = self.settings.hyperparameters == "averaged"
+        if shared:
+            interpolation = _factor_length_scales(unit_X, F)
+            # Averaged hyperparameters: the noise not shared between runs is set to the share that the other runs'
+            # noise does not predict.  Learned from few runs it is uncertain, and mostly wrong: near 0 at the best
+            # fit, too large under a flat prior; set, the averaged GPs were calibrated best (decision 48).
+            set_share = _private_share_of(interpolation[1], 0.0)
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
         gps, fit_info, score_sds, independent = [], [], [], []
         for j in range(k):
@@ -431,15 +442,21 @@ class PCAGPEmulator:
             gp_inputs = unit_X
             cap = None
             if shared:
-                # The part of the noise independent between runs: a learned white-noise term, capped at
-                # the score's mean projected run noise (normalized units), removed for the prediction.
-                kernel, cap = _with_independent_noise(kernel, float(score_noise[:, j].mean() / score_var))
+                # The part of the noise independent between runs, removed for the prediction: a learned
+                # white-noise term, capped at the score's mean projected run noise (normalized units), or known.
+                run_noise = float(score_noise[:, j].mean() / score_var)
                 alpha = settings.jitter
+                if averaged:
+                    level = set_share * run_noise
+                    alpha += level
+                else:
+                    kernel, cap = _with_independent_noise(kernel, run_noise)
             else:
                 alpha = settings.jitter + score_noise[:, j] / score_var if noisy else settings.jitter
             gp, info = self._fit_gp(j, gp_inputs, scores[:, j], kernel, alpha, int(seeds[j]), training.parameter_names)
             if shared:
-                level = _strip_independent_noise(gp)
+                if not averaged:
+                    level = _strip_independent_noise(gp)
                 independent.append(level * score_var)  # score units
                 _describe_independent_noise(info, j, level, cap)
             if noisy:
@@ -490,8 +507,10 @@ class PCAGPEmulator:
             "gp_info": fit_info,
         }
         if shared:
-            self._state.update(_realized_noise_state(unit_X, F, W, score_noise, np.array(independent)))
+            self._state.update(_realized_noise_state(unit_X, F, W, score_noise, np.array(independent), interpolation))
             noise_info.update(_realized_noise_info(self._state, score_noise))
+            if averaged:
+                noise_info.update(independent_noise_set=True, independent_noise_note=SET_NOISE_NOTE)
         return self
 
     def _fit_basis(self, Z: np.ndarray, unit_X: np.ndarray, training: TrainingData) -> PCA:
@@ -587,7 +606,9 @@ class PCAGPEmulator:
     @property
     def semantics(self) -> str:
         text = uncertainty_semantics(self.training_noise)
-        return text if self.settings.hyperparameters == "optimized" else text.replace(PLUG_IN_SEMANTICS, AVERAGED_SEMANTICS)
+        if self.settings.hyperparameters == "optimized":
+            return text
+        return text.replace(PLUG_IN_SEMANTICS, AVERAGED_SEMANTICS).replace(LEARNED_NOISE_SEMANTICS, SET_NOISE_SEMANTICS)
 
     @property
     def noise_correlation(self) -> np.ndarray | None:
@@ -944,8 +965,10 @@ class PCAGPEmulator:
             coefficients = self._shared_terms(unit_X, None, output="coefficients")[3]  # (n, k, r)
             xi = rng.standard_normal((n_draws, coefficients.shape[2]))
         for j, gp in enumerate(state["gps"]):
-            if isinstance(gp, AveragedGP):  # never with shared noise
+            if isinstance(gp, AveragedGP):
                 draws[:, :, j] = gp.sample(unit_X, n_draws, rng, lambda cov, j=j: _psd_cholesky(cov, j))
+                if shared:
+                    draws[:, :, j] += xi @ coefficients[:, j, :].T
                 continue
             mean, cov = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
             if shared:
@@ -1013,8 +1036,12 @@ class PCAGPEmulator:
                             "correlated between observables and between design points by the supplied factor "
                             "(common random numbers). The emulated function is the realized output, the simulator "
                             "plus this realization of the noise shared between design points; each retained "
-                            "component's GP learns a noise term independent between design points (capped at its "
-                            "projected supplied noise, left out of predictions). The latent prediction adds the "
+                            "component's GP "
+                            + ("learns a noise term independent between design points (capped at its projected supplied "
+                               "noise, left out of predictions)" if self.settings.hyperparameters == "optimized" else
+                               "has a noise term independent between design points (pi times its projected supplied "
+                               "noise, left out of predictions)")
+                            + ". The latent prediction adds the "
                             "realized noise at the point, Phi(x) Phi(x)^T (Phi: the factor averaged over nearby "
                             "design points); a simulation sharing the training random numbers, with factor F, "
                             "adds pi F F^T (pi: the factor's leave-one-out error, the share its neighbours do not predict)"
@@ -1307,8 +1334,14 @@ def _factor_length_scales(unit_X: np.ndarray, F: np.ndarray) -> tuple[np.ndarray
     return np.exp(best), float(error(best))
 
 
+def _private_share_of(leave_one_out_error: float | None, otherwise: float) -> float:
+    """The share of a run's noise not shared with the other runs, from the factor's leave-one-out error."""
+    return float(np.clip(leave_one_out_error, 0.0, 1.0)) if leave_one_out_error is not None else otherwise
+
+
 def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, score_noise: np.ndarray,
-                          independent: np.ndarray) -> dict[str, Any]:
+                          independent: np.ndarray, interpolation: tuple[np.ndarray, float | None] | None = None
+                          ) -> dict[str, Any]:
     """State of the realized-output model (design_correlated_standard_errors, decision 44): the
     standardized training factor F (n, m, r) and its interpolation, and two estimates of the share of the
     noise not shared between runs:
@@ -1319,9 +1352,12 @@ def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, scor
       and held-out runs gave full chi2/m 0.96-1.12 (decision 44).
     * ``learned_independent_share``: the GPs' learned independent noise over the projected run noise
       (retained scores, score units), reported only: maximum-likelihood levels on few points ran low
-      (0.034 and 0.13 there), and held-out runs gave full chi2/m 1.22-1.68.
+      (0.034 and 0.13 there), and held-out runs gave full chi2/m 1.22-1.68.  With averaged hyperparameters
+      nothing is learned: it equals pi.
+
+    ``interpolation``: the result of :func:`_factor_length_scales`, if already known.
     """
-    length_scales, loo = _factor_length_scales(unit_X, F)
+    length_scales, loo = interpolation or _factor_length_scales(unit_X, F)
     run_noise = float(score_noise.mean(axis=0).sum())
     learned = float(np.clip(independent.sum() / run_noise, 0.0, 1.0)) if run_noise > 0 else 0.0
     return {
@@ -1331,7 +1367,7 @@ def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, scor
         "factor_leave_one_out_error": loo,
         "independent_noise": independent,
         "learned_independent_share": learned,
-        "private_noise_share": float(np.clip(loo, 0.0, 1.0)) if loo is not None else learned,
+        "private_noise_share": _private_share_of(loo, learned),
     }
 
 

@@ -539,7 +539,8 @@ before it).
   (`independent_noise_share` in the emulator metadata). A level that reaches its cap raises a
   warning: the values scatter as if their noise were not shared, so check the factor. On few
   points these maximum-likelihood levels run low (0.13 for a true 0.16), so they are only
-  reported.
+  reported. With [averaged hyperparameters](#averaging-over-the-gp-hyperparameters) the level is
+  not learned but set to π times the supplied noise (π: see validation below).
 - **The latent prediction** adds the realized noise at the point, Φ(θ) Φ(θ)ᵀ: the supplied factor
   averaged over the design points near θ, with Gaussian kernel weights whose length scales are
   chosen by leave-one-out (the summary reports them and the leave-one-out error). The emulator's
@@ -599,7 +600,8 @@ lowers its log posterior. The posterior then comes out much too wide.
   1. Scores `candidates` prior draws by the log posterior.
   2. Refines the best `starts` of them with bounded L-BFGS-B.
   3. Starts every walker in a small ball around the best optimum, within `window` nats of
-     it.
+     it. If the optimum lies at the prior bounds of many parameters, so that hardly any point
+     of the ball is inside the prior, the points outside are reflected at the bounds.
 
   Optima more than `window` nats lower get no walkers, and their number is reported. Optima
   within the window that are separated from the best by a log-posterior dip raise a flag,
@@ -878,7 +880,8 @@ parameter) averaging helps a lot but is not a guarantee.
 
 **What to check.**
 - The run warns if a component's chain is too short (fewer than 200 independent draws) or if
-  walkers are stuck far below the best fit. In both cases increase `steps`.
+  walkers were still far below the best fit after the burn-in. In both cases increase `steps`.
+  With 20 parameters and exact runs, `saas` needed 3000.
 - `summary.md` lists the median hyperparameters. A SAAS length scale far above 1 means that the
   runs show no dependence on that parameter.
 - The checks of [Emulator error and small designs](#emulator-error-and-small-designs) work as
@@ -886,8 +889,32 @@ parameter) averaging helps a lot but is not a guarantee.
   enough: averaging corrects the cause and also improves the predictions, the factor only
   widens the error bars.
 
-**Not supported yet:** training noise shared between design points (common random numbers) and
-multifidelity emulation. BPK stops with an error rather than fall back to the best fit.
+**With common random numbers.** The GPs then model the
+[realized output](#noise-correlated-between-design-points-common-random-numbers), and each has
+one more unknown: the part of the noise that the runs do not share. The best fit learns it, and
+with few runs mostly puts it near zero. Averaging does not learn it. It uses the estimate BPK
+makes from the noise factor alone: the share of a run's noise that its neighbours' noise does not
+predict (`private_noise_share` in the metadata). Factors needed at the 30 validation points,
+jointly:
+
+| emulator | U–U with CRN, 15 / 30 / 60 runs | synthetic, 15 / 30 / 60 runs |
+| --- | --- | --- |
+| best fit | 16 / 2.2 / 2.2 | 11 / 2.7 / 1.6 |
+| averaged, `saas` | 1.3 / 0.9 / 1.4 | 1.0 / 1.0 / 1.0 |
+| averaged, `weak` | 1.2 / 0.8 / 1.2 | 1.0 / 1.0 / 1.1 |
+
+The synthetic data are ten datasets per size, drawn from GPs like the pilot's with its real noise
+factor (medians; for U–U, the averaged rows are the median of three seeds). At 15 runs the best
+fit depends on the optimizer's random starts: 12 to 16. The noise estimate alone does not do it:
+best fits with it still needed 8.8, 2.2 and 1.8 on the U–U runs.
+
+In closures of these U–U runs (30 validation points, `saas`), the joint coverage at 50/68/90/95 %,
+averaged over measurement draws, went from 0.06/0.12/0.30/0.41 to 0.50/0.64/0.80/0.84 at 15 runs
+and from 0.41/0.59/0.85/0.92 to 0.48/0.65/0.88/0.94 at 60. At 15 runs the posterior means also came
+closer to the truth, by 9 to 26 % depending on the parameter.
+
+**Not supported yet:** multifidelity emulation. BPK stops with an error rather than fall back to
+the best fit.
 
 ## Emulator libraries
 
@@ -1602,10 +1629,10 @@ The suite checks:
   not supported.
 - **Training noise.** It is treated as known, and replicated design points are not supported.
   With noise correlated between design points, the factor is supplied, or estimated from at
-  least 20 replicates; the noise not shared between runs is learned as one level per component.
+  least 20 replicates; the noise not shared between runs is learned as one level per component
+  (with averaged hyperparameters: set from the factor).
 - **GP hyperparameters and discrepancy.** By default the hyperparameters are plug-in estimates;
-  averaging over them is not available with common random numbers or multifidelity. There
-  is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
+  averaging over them is not available with multifidelity. There is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
   understated emulator error by one common, cross-validated factor; it does not model which
   terms are understated.
 - **Multifidelity.** There are two fidelities, and Emukit's models take deterministic runs only

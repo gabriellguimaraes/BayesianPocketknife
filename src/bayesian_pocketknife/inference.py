@@ -17,6 +17,7 @@ walker-start summary (root attributes ``bpk_*``), which a continuation checks an
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import signal
@@ -189,7 +190,8 @@ def optimized_start(
     3. Walkers are drawn from a Gaussian ball (sd ``initial_scale`` prior widths, or
        ``initial_scale`` x sqrt(12) prior sds for normal and lognormal priors, halved when
        needed) around the best optimum and the optima connected to it (within ``window`` nats and
-       with no log-posterior dip between them), and kept only within ``window`` nats of the best.
+       with no log-posterior dip between them), and kept only within ``window`` nats of the best and inside the
+       prior.  If too few are, those outside the prior are reflected at its bounds.
 
     Optima more than ``window`` nats below the best (such as emulator artifacts at the edge of
     the prior box) receive no walkers.  Optima inside the window but separated from the best by a
@@ -256,9 +258,14 @@ def optimized_start(
 
     n_trial = 40 * nwalkers
     positions = None
-    for halving in range(INITIAL_SCALE_HALVINGS + 1):
+    # An optimum at the prior bounds of several parameters leaves few trials inside, however small the ball (1 in 2^6
+    # for six bounds): if that fails, the trials outside are reflected at the bounds.
+    for reflect, halving in itertools.product((False, True), range(INITIAL_SCALE_HALVINGS + 1)):
         scale = settings.initial_scale / 2**halving
         trial = centers[rng.integers(len(centers), size=n_trial)] + rng.normal(0.0, scale, size=(n_trial, ndim)) * spread
+        if reflect:
+            trial = np.where(trial < low, 2 * low - trial, trial)
+            trial = np.where(trial > high, 2 * high - trial, trial)
         trial = trial[np.all((trial > low) & (trial < high), axis=1)]
         if len(trial) == 0:
             continue
@@ -291,6 +298,7 @@ def optimized_start(
         "optima_far_below_window": int(sum(not o["within_window"] for o in optima)),
         "optima_separated_within_window": int(sum(bool(o["separated_from_best"]) for o in optima)),
         "initial_scale_used": float(scale),
+        **({"reflected_at_prior_bounds": True} if reflect else {}),
         "log_posterior_evaluations": int(evaluations),
         "mode_separation_barrier": MODE_SEPARATION_BARRIER,
         "truth_used": False,

@@ -300,7 +300,8 @@ How BPK uses it (version 0.9, decision 44): the shared noise is a smooth functio
 parameters that no design can separate from the simulator, so the emulator models the realized
 output (simulator plus this noise realization) and adds the realized noise at each point,
 Φ(θ)Φ(θ)ᵀ (the factor averaged over nearby design points), to the latent prediction. Each
-component's GP learns a capped white-noise level for the noise not shared between runs. Held-out
+component's GP learns a capped white-noise level for the noise not shared between runs (with
+`hyperparameters: averaged` it is set from the factor instead). Held-out
 runs that share the random numbers (validation, cross-validation, design-point mocks) add their
 noise times the factor interpolation's leave-one-out error, the share of a run's noise its
 neighbours do not predict. Check in `summary.md` (Emulator section): that leave-one-out error
@@ -532,8 +533,8 @@ emulator:
 - `saas` assumes that each PCA component depends on few parameters unless the runs show otherwise.
 - Remove `optimizer_restarts` from the settings: it applies to the best fit only.
 - Warnings about short chains or stuck walkers: increase `averaging.steps`.
-- Not with noise shared between design points (CRN) or multifidelity: BPK stops with exit code 2.
-  Use `likelihood.emulator_inflation: cross_validated` there.
+- Works with noise shared between design points (CRN). Not with multifidelity: BPK stops with exit
+  code 2. Use `likelihood.emulator_inflation: cross_validated` there.
 - Other libraries: `emulator.backend: gpy` (same model, a cross-check) or `surmise`
   (`settings: {method: PCSK}` for runs with standard errors, `{method: PCGP}` for exact runs).
   See [Emulator libraries](README.md#emulator-libraries).
