@@ -448,8 +448,10 @@ result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_see
 print(result.diagnostics["flags"], result.summary_table(data.truth))
 ```
 
-`record` has `run_dir`, `status`, `validation.metrics`, `inference` (`flat_samples()`,
-`diagnostics`) and `predictive`. A relative `output_root=` is relative to the current directory.
+`record` has `run_dir`, `status`, `validation.metrics`, `inference` and `predictive`. `record.inference`
+is what `run_emcee` returns too; `flat_samples()`, `flat_log_prob()`, `samples_table()`,
+`summary_table()`, `settings` and `diagnostics` do not depend on the sampler (`bpk.SamplerResult`),
+`chain` and the rest are emcee's. A relative `output_root=` is relative to the current directory.
 `bpk.make_emulator(settings, seed=1)` builds whichever emulator the settings describe (with
 multifidelity, `data.training_data()` carries the source runs as `.source`, which
 `PCAGPEmulator` refuses rather than ignore), and `bpk.load_emulator(directory)` loads a saved
@@ -552,9 +554,9 @@ emulator:
 | --- | --- |
 | `status.json` | First: `status` (running, completed, failed, interrupted), `failed_stage`, `error`, `warnings` (each with stage and message), stage timings, resumptions |
 | `summary.md`, `figures/` | Report: warnings, inputs, coverage, emulator, validation, sampler, posterior, predictive check, sensitivity, assumptions. PNG figures (trace, corner, validation ...) |
-| `inference/posterior_samples.csv` | Samples after burn-in and thinning: `step, walker, <parameters>, log_prob, log_likelihood` |
+| `inference/posterior_samples.csv` | Posterior draws of equal weight (after burn-in and thinning): `<parameters>, log_prob, log_likelihood`, after emcee's `step, walker`. Read columns by name |
 | `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
-| `inference/diagnostics.json` | `flags` (list of strings), `autocorrelation_time`, `effective_sample_size`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
+| `inference/diagnostics.json` | `flags` (list of strings), `effective_sample_size`; from emcee also `autocorrelation_time`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
 | `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` (multifidelity: of the target runs) |
 | `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor`, `factor_se`, `factor_at_limit`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
 | `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |

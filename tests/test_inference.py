@@ -14,10 +14,12 @@ from bayesian_pocketknife.emulator import Prediction
 from bayesian_pocketknife.errors import PocketknifeError
 from bayesian_pocketknife.inference import (
     OptimizedStart,
+    SamplerResult,
     emcee_diagnostics,
     optimized_start,
     run_emcee,
     stranded_walker_limit,
+    truth_credible_level,
 )
 from bayesian_pocketknife.likelihood import Problem, UniformPrior
 
@@ -92,6 +94,42 @@ def test_samples_table_and_summary(linear_reference):
     np.testing.assert_allclose(sub["log_likelihood"], problem.log_likelihood(sub[["a", "b"]].to_numpy()), rtol=1e-10)
     summary = result.summary_table(truth={"a": reference[0].mean(), "b": reference[1].mean()})
     assert summary["truth_in_68"].all()
+
+
+class _Draws(SamplerResult):
+    """A sampler that knows nothing of walkers or steps."""
+
+    def __init__(self, problem, samples):
+        self.parameter_names, self.log_prior = problem.parameter_names, problem.prior.log_prob
+        self.samples, self.log_posterior = samples, problem.log_posterior(samples)
+        self.settings = {"sampler": "independent draws"}
+        self.diagnostics = {"flags": [], "effective_sample_size": [len(samples)] * problem.ndim}
+
+    def flat_samples(self):
+        return self.samples
+
+    def flat_log_prob(self):
+        return self.log_posterior
+
+
+def test_a_result_needs_no_walkers(linear_reference, tmp_path):
+    """The tables, files and truth check of any sampler's draws; emcee's result only adds to them."""
+    problem, emcee_result, reference = linear_reference
+    np.testing.assert_allclose(emcee_result.flat_log_prob(), problem.log_posterior(emcee_result.flat_samples()), rtol=1e-9)
+    same = _Draws(problem, emcee_result.flat_samples())
+    table, emcee_table = same.samples_table(), emcee_result.samples_table()
+    assert list(table.columns) == ["a", "b", "log_prob", "log_likelihood"]
+    np.testing.assert_allclose(table, emcee_table.drop(columns=["step", "walker"]), rtol=1e-9)
+    assert same.summary_table().equals(emcee_result.summary_table())
+
+    rng = np.random.default_rng(3)
+    exact = _Draws(problem, np.column_stack([d.rvs(20000, random_state=rng) for d in reference]))
+    truth = np.array([d.mean() + 0.8 * d.std() for d in reference])
+    levels = [truth_credible_level(problem, r, truth)["hpd_level_of_truth"] for r in (exact, emcee_result)]
+    assert levels[0] == pytest.approx(levels[1], abs=0.03) and 0.1 < levels[0] < 0.9
+    exact.save(tmp_path / "inference")
+    assert sorted(p.name for p in (tmp_path / "inference").iterdir()) == [
+        "diagnostics.json", "posterior_samples.csv", "settings.json"]
 
 
 def test_log_determinant_matters_in_one_dimension():

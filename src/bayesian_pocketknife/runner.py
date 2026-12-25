@@ -45,8 +45,8 @@ from .emulator import PCAGPEmulator, output_scale_for
 from .multifidelity import load_emulator, make_emulator
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning, RunInterrupted, SamplerCheckError
 from .inference import (
-    EmceeResult,
     OptimizedStart,
+    SamplerResult,
     check_continuation,
     minimum_walkers,
     read_chain_file,
@@ -262,7 +262,7 @@ class RunRecord:
     validation: ValidationResult | None = None
     emulator: PCAGPEmulator | None = None
     problem: Problem | None = None
-    inference: EmceeResult | None = None
+    inference: SamplerResult | None = None
     posterior_coverage: dict[str, Any] | None = None
     closure: dict[str, Any] | None = None
     predictive: PosteriorPredictive | None = None

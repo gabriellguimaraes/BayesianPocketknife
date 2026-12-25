@@ -1586,6 +1586,12 @@ finishes an interrupted run in its own directory, and extends a run into a new o
 | `sensitivity/` | Sobol indices, observable constraints (see [Sensitivity analysis](#sensitivity-analysis)) |
 | `figures/` | Design coverage, validation, trace, corner, model vs measurement |
 
+**Samples and checks.** Every row of `inference/posterior_samples.csv` is one posterior draw, and all
+rows have the same weight. The parameters, `log_prob` (log posterior, not normalized) and
+`log_likelihood` are there with every sampler; `step` and `walker` are emcee's. In
+`inference/diagnostics.json`, `flags` (what the sampler's checks found; empty if nothing) and
+`effective_sample_size` (per parameter) are there with every sampler; the other entries depend on it.
+
 `bpk closure` and `bpk compare-emulators` write their own run directories; see
 [Closure studies](#closure-studies) and [Comparing emulators](#comparing-emulators).
 
@@ -1616,6 +1622,11 @@ result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed
                        initialization="optimized", moves=[("de", 1.0)])  # moves default: stretch
 print(result.summary_table(data.truth))
 ```
+
+`run_emcee` returns an `EmceeResult`, with the whole chain. `bpk.SamplerResult` is the part of it that any
+sampler gives: `flat_samples()` (draws of equal weight), `flat_log_prob()`, `samples_table()`,
+`summary_table()`, `parameter_names`, `settings` and `diagnostics`. Code that uses only these does not
+depend on emcee. `record.inference` is such a result.
 
 Scale parameters are passed to `Problem` as `scale_powers={"norm": powers}` (one power per
 observable). With a dataset, use `scale_powers=data.scale_powers`; the emulator then sees only

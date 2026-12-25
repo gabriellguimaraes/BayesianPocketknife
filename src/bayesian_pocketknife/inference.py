@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -87,43 +88,41 @@ class OptimizedStart:
     initial_scale: float = 0.02
 
 
-@dataclass(eq=False)
-class EmceeResult:
+class SamplerResult(ABC):
+    """What every sampler returns: posterior draws of equal weight, how they were made and what the checks found.
+
+    :func:`run_emcee` returns an :class:`EmceeResult`, which adds the walkers and steps.  Code that uses only what
+    is defined here works with any sampler:
+
+    * ``settings["sampler"]``: the sampler's name (its other settings depend on the sampler);
+    * ``diagnostics["flags"]``: what the sampler's checks found, as text; empty if nothing;
+    * ``diagnostics["effective_sample_size"]``: per parameter, how many independent draws the samples are worth.
+    """
+
     parameter_names: tuple[str, ...]
-    chain: np.ndarray  # (nsteps, nwalkers, ndim)
-    log_prob: np.ndarray  # (nsteps, nwalkers)
-    acceptance_fraction: np.ndarray  # (nwalkers,)
     settings: dict[str, Any]
     diagnostics: dict[str, Any]
-    backend_path: Path | None = None
-    log_prior: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
+    log_prior: Callable[[np.ndarray], np.ndarray] | None
 
-    @property
-    def discard(self) -> int:
-        return self.settings["discard"]
-
-    @property
-    def thin(self) -> int:
-        return self.settings["thin"]
-
+    @abstractmethod
     def flat_samples(self) -> np.ndarray:
-        """Post-burn-in samples ``(n_sample, ndim)``, ordered step-major then walker."""
-        return self.chain[self.discard :: self.thin].reshape(-1, self.chain.shape[-1])
+        """The posterior draws ``(n_sample, ndim)``, all of the same weight."""
+
+    @abstractmethod
+    def flat_log_prob(self) -> np.ndarray:
+        """The log posterior density (not normalized) of each draw, ``(n_sample,)``."""
 
     def samples_table(self) -> pd.DataFrame:
-        kept = self.chain[self.discard :: self.thin]
-        n_kept, nwalkers, _ = kept.shape
-        steps = np.arange(self.discard, self.chain.shape[0], self.thin)
-        table = pd.DataFrame(kept.reshape(-1, kept.shape[-1]), columns=list(self.parameter_names))
-        table.insert(0, "step", np.repeat(steps, nwalkers))
-        table.insert(1, "walker", np.tile(np.arange(nwalkers), n_kept))
-        log_prob = self.log_prob[self.discard :: self.thin].reshape(-1)
+        """One row per draw: the parameters, ``log_prob`` (log posterior) and ``log_likelihood``."""
+        samples, log_prob = self.flat_samples(), self.flat_log_prob()
+        table = pd.DataFrame(samples, columns=list(self.parameter_names))
         table["log_prob"] = log_prob
         if self.log_prior is not None:
-            table["log_likelihood"] = log_prob - self.log_prior(kept.reshape(-1, kept.shape[-1]))
+            table["log_likelihood"] = log_prob - self.log_prior(samples)
         return table
 
     def summary_table(self, truth: dict[str, float] | None = None) -> pd.DataFrame:
+        """Mean, sd and quantiles of each parameter; with a ``truth``, where it lies among the draws."""
         samples = self.flat_samples()
         quantiles = [0.025, 0.05, 0.16, 0.5, 0.84, 0.95, 0.975]
         rows = []
@@ -142,6 +141,7 @@ class EmceeResult:
         return pd.DataFrame(rows)
 
     def save(self, directory: Path) -> None:
+        """Write ``settings.json``, ``diagnostics.json`` and ``posterior_samples.csv`` (:meth:`samples_table`)."""
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "settings.json").write_text(json_text(self.settings))
@@ -149,7 +149,45 @@ class EmceeResult:
         self.samples_table().to_csv(directory / "posterior_samples.csv", index=False)
 
 
-def truth_credible_level(problem: Problem, result: EmceeResult, truth: np.ndarray) -> dict[str, Any]:
+@dataclass(eq=False)
+class EmceeResult(SamplerResult):
+    """emcee's whole chain.  The draws are its steps after ``discard``, every ``thin``-th, of all walkers."""
+
+    parameter_names: tuple[str, ...]
+    chain: np.ndarray  # (nsteps, nwalkers, ndim)
+    log_prob: np.ndarray  # (nsteps, nwalkers)
+    acceptance_fraction: np.ndarray  # (nwalkers,)
+    settings: dict[str, Any]
+    diagnostics: dict[str, Any]
+    backend_path: Path | None = None
+    log_prior: Callable[[np.ndarray], np.ndarray] | None = field(default=None, repr=False)
+
+    @property
+    def discard(self) -> int:
+        return self.settings["discard"]
+
+    @property
+    def thin(self) -> int:
+        return self.settings["thin"]
+
+    def flat_samples(self) -> np.ndarray:
+        """The draws ``(n_sample, ndim)``, ordered step-major then walker."""
+        return self.chain[self.discard :: self.thin].reshape(-1, self.chain.shape[-1])
+
+    def flat_log_prob(self) -> np.ndarray:
+        """The log posterior density of each draw, in the order of :meth:`flat_samples`."""
+        return self.log_prob[self.discard :: self.thin].reshape(-1)
+
+    def samples_table(self) -> pd.DataFrame:
+        """The table every sampler gives, after the ``step`` and ``walker`` of each draw."""
+        table = super().samples_table()
+        steps, nwalkers = np.arange(self.discard, self.chain.shape[0], self.thin), self.chain.shape[1]
+        table.insert(0, "step", np.repeat(steps, nwalkers))
+        table.insert(1, "walker", np.tile(np.arange(nwalkers), len(steps)))
+        return table
+
+
+def truth_credible_level(problem: Problem, result: SamplerResult, truth: np.ndarray) -> dict[str, Any]:
     """Joint closure statistic: the highest-posterior-density level at which the truth is reached.
 
     It is the fraction of posterior samples with a higher log posterior density than the truth;
@@ -157,8 +195,7 @@ def truth_credible_level(problem: Problem, result: EmceeResult, truth: np.ndarra
     mislead for correlated parameters.
     """
     log_post_truth = float(problem.log_posterior(np.atleast_2d(truth))[0])
-    log_prob = result.log_prob[result.discard :: result.thin].ravel()
-    level = float(np.mean(log_prob > log_post_truth))
+    level = float(np.mean(result.flat_log_prob() > log_post_truth))
     return {
         "truth": dict(zip(result.parameter_names, np.asarray(truth, dtype=float).tolist())),
         "log_posterior_at_truth": log_post_truth,

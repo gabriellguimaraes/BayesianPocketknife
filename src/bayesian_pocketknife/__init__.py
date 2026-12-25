@@ -27,7 +27,7 @@ from .sensitivity import SensitivityResult, run_sensitivity
 from .data import Dataset, Parameter, TrainingData, load_dataset
 from .emulator import PCAGPEmulator, Prediction, output_scale_for
 from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning, RunInterrupted
-from .inference import EmceeResult, run_emcee
+from .inference import EmceeResult, SamplerResult, run_emcee
 from .likelihood import Problem, gaussian_loglike
 from .multifidelity import EmukitMultiFidelityEmulator, MultiFidelityEmulator, load_emulator, make_emulator
 from .priors import Distribution, Prior, UniformPrior
@@ -57,6 +57,7 @@ __all__ = [
     "RunRecord",
     "SurmiseEmulator",
     "RunInterrupted",
+    "SamplerResult",
     "TrainingData",
     "UniformPrior",
     "Prior",
