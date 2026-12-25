@@ -127,8 +127,7 @@ the three noisy `training_noise` modes. You still write `parameters.yaml`, `desi
 
 ## 4. A minimal config
 
-The common case: full measurement covariance, optimized start, DE moves, and a hard failure
-on sampler flags. **Every option, its default, its other choices and what they do:
+The common case: full measurement covariance, DE moves, and a hard failure on sampler flags. **Every option, its default, its other choices and what they do:
 [examples/master_config.yaml](examples/master_config.yaml)**, and for the parameter file
 [examples/master_parameters.yaml](examples/master_parameters.yaml). In both, `key: value` is an option
 at its default and `#key: value` one that is off. The tests keep them equal to the code.
@@ -177,7 +176,6 @@ inference:
     nwalkers: 32               # >= 2 (n_parameter + 1) with DE
     nsteps: 5000
     discard: 1000              # burn-in, < nsteps
-    initialization: optimized  # walkers start near the best optimum (default: prior)
     moves: [{type: de}]        # differential evolution (default: stretch)
     on_diagnostic_flags: fail  # sampler flags end the run with exit code 3 (default: warn)
 closure:                       # read only by `bpk closure`
@@ -191,7 +189,7 @@ closure:                       # read only by `bpk closure`
 | `training_noise` (`deterministic`) | Simulator averages over finitely many events: `independent_standard_errors`. Observables from the same events: `correlated_standard_errors`. Design points share random numbers (CRN): `design_correlated_standard_errors` |
 | `nwalkers` (required) | At least 2 (n_parameter + 1) with DE. The examples use 32 for 2 parameters and 64 for 7 |
 | `nsteps`, `discard` (required) | Need nsteps − discard ≥ 50 τ_max and discard ≥ 3 τ_max (τ in `inference/diagnostics.json`). Extend a short chain with `bpk resume --nsteps`. `thin` (1) thins the saved samples |
-| `initialization` (`prior`) | `optimized` whenever the data are informative. Tuning: `optimization: {candidates: 4096, starts: 16, window: 20.0, initial_scale: 0.02}` (the defaults) |
+| `initialization` (`optimized`) | Keep it: walkers start near the best optimum. With `prior` they start at prior draws, and with informative data some strand far from the posterior. Tuning: `optimization: {candidates: 4096, starts: 16, window: 20.0, initial_scale: 0.02}` (the defaults) |
 | `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `emulator.settings.multifidelity` (null) | With source runs (recipe 5.9): `{model: linear}` (builtin; `implementation: emukit` cross-checks it with Emukit's model) or `{model: nonlinear, implementation: emukit}` for a source related to the target nonlinearly. `validation.source_counterparts` (`drop`): whether a held-out target point's source run at the same parameters is held out too; keep `drop` |
@@ -447,7 +445,7 @@ prediction = emulator.predict([[0.3, 1.0]])   # emulated parameters only; .mean 
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator, data.measurement,
                       data.measurement_cov, scale_powers=data.scale_powers)
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_seed=2, sampler_seed=3,
-                       initialization="optimized", moves=[("de", 1.0)])
+                       moves=[("de", 1.0)])
 print(result.diagnostics["flags"], result.summary_table(data.truth))
 ```
 
@@ -601,8 +599,12 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 - **Prior starts strand walkers.** With `initialization: prior`, walkers that start in an
   emulator artifact far below the main mode stay there, and the posterior comes out many times
   too wide. The run only warns, unless `on_diagnostic_flags: fail`. While this guide was
-  tested, 1 of 10 closure mocks of the CRN example had a walker stranded 349 nats down. Use
-  `initialization: optimized` (for mocks: `closure.inference: {initialization: optimized}`).
+  tested, 1 of 10 closure mocks of the CRN example had a walker stranded 349 nats down. Keep the
+  default, `initialization: optimized`.
+- **A posterior with several modes.** The flag `the walkers missed a mode of the posterior` means
+  that the samples lack one: do not use them. Longer chains rarely help. Narrow the priors to one
+  mode at a time, and report each. A mode that no optimizer run found is not reported; if you
+  expect one, raise `optimization.candidates` and `starts`.
 - **Exit 0 is not a clean run, and a failed run still has samples.** With the default `warn`,
   sampler flags and emulator warnings appear only in `status.json`, `summary.md` and the log.
   A run stopped by `fail` keeps `posterior_samples.csv` for diagnosis. Check
@@ -673,7 +675,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 A run is good when:
 - `status.json`: `status` is `completed`, and every entry in `warnings` is understood.
 - `inference/diagnostics.json`: `flags` is empty, which means ≥ 50 τ after burn-in, burn-in
-  ≥ 3 τ, mean acceptance in [0.1, 0.9], no stuck or stranded walkers.
+  ≥ 3 τ, mean acceptance in [0.1, 0.9], no stuck or stranded walkers, and no missed mode.
 - `validation/metrics.json`: `marginal.rms_z` ≈ 1 (warns if under 80% lie within 2 sd),
   `retained_components.verdict` not `too_large`, `truncation.energy_ratio` ≈ 1 (warns above
   2), `cross_validation.likelihood_chi2_per_observable` ≈ 1,

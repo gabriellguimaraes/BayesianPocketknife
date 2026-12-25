@@ -40,7 +40,7 @@ given the training values whose noise they share:
 - component χ²/dof = 0.91, consistent;
 - cross-validated likelihood χ²/m = 1.03.
 
-**Posterior.** θ₁ = 0.369 ± 0.019 and θ₂ = 1.21 ± 0.06. The truth lies on the 45% joint
+**Posterior.** θ₁ = 0.368 ± 0.019 and θ₂ = 1.21 ± 0.06. The truth lies on the 44% joint
 highest-posterior-density contour.
 
 **Calibration.** With the same generator and 150 design points (`generate.py --out DIR

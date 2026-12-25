@@ -23,7 +23,7 @@
 #   there are few simulations per parameter           emulator.settings.hyperparameters
 #   there are runs of a cheaper model too             emulator.settings.multifidelity
 #   the measurement errors are correlated             likelihood.measurement_covariance
-#   the data are precise, so the posterior is narrow  inference.settings.initialization and moves
+#   the sampler needs many steps                      inference.settings.moves
 #   the run is unattended                             inference.settings.on_diagnostic_flags
 #   a normalization is uncertain                      scales, in master_parameters.yaml
 
@@ -162,7 +162,8 @@ emulator:
     #  steps: 1000
 
     # Random restarts of each GP's fit, after a first one from fixed values. More of them make it more likely that
-    # the best fit is found. Not used with hyperparameters: averaged.
+    # the best fit is found; the report names the components whose best fit only one run found. Not used with
+    # hyperparameters: averaged.
     optimizer_restarts: 3
 
     # Runs of a cheaper, possibly biased model (the "source") that help to emulate the model of interest (the
@@ -333,26 +334,28 @@ inference:
     thin: 1
 
     # Where the walkers start.
-    #   prior        (default) At random points of the prior. With precise data, walkers can get stuck far from the
-    #                posterior, which then comes out too wide; the run checks for it.
-    #   optimized    Around the best point found by several optimizer runs. Recommended when the data are precise.
-    initialization: prior
+    #   optimized    (default) Around the best point found by several optimizer runs. If the runs also find other
+    #                optima, the run checks afterwards that the walkers reached those that matter.
+    #   prior        At random points of the prior. With precise data, walkers can get stuck far from the posterior,
+    #                which then comes out too wide; the run checks for it.
+    initialization: optimized
 
-    # The search for that point, with initialization: optimized. Left out: as shown here.
-    #optimization:
-    #  # Random points of the prior that are tried first.
-    #  candidates: 4096
-    #
-    #  # How many of the best ones an optimizer then improves (at most candidates).
-    #  starts: 16
-    #
-    #  # How far below the best point a walker may start, in units of the log posterior (above 0). Optima further
-    #  # below it get no walkers, and the report says how many there were.
-    #  window: 20.0
-    #
-    #  # Size of the cloud of starting points, as a fraction of the prior's width (above 0, at most 0.5). BPK makes it
-    #  # smaller if it does not fit in the window.
-    #  initial_scale: 0.02
+    # The search for that point. Remove this section with initialization: prior.
+    optimization:
+      # Random points of the prior that are tried first.
+      candidates: 4096
+
+      # How many of them an optimizer then improves (at most candidates): the best of those that are better than the
+      # points around them.
+      starts: 16
+
+      # How far below the best point a walker may start, in units of the log posterior (above 0). Optima further
+      # below it get no walkers, and the report says how many there were.
+      window: 20.0
+
+      # Size of the cloud of starting points, as a fraction of the prior's width (above 0, at most 0.5). BPK makes it
+      # smaller if it does not fit in the window.
+      initial_scale: 0.02
 
     # What happens if a check of the chain fails (chain too short, stuck walkers and others).
     #   warn    (default) A warning; the run goes on.

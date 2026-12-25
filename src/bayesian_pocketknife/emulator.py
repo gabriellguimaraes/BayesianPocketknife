@@ -41,6 +41,7 @@ where u, v are the GP predictive means and variances of the scores and
 from __future__ import annotations
 
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,9 @@ LENGTH_SCALE_BOUNDS = (1e-2, 1e2)
 INITIAL_LENGTH_SCALE = 0.3
 #: A converged optimizer run within this many nats of the selected optimum confirms it.
 OPTIMUM_CONFIRMATION_TOLERANCE = 1e-3
+#: Optimizer runs whose log marginal likelihoods differ by at most this found equally good hyperparameters
+#: (single_best_run).
+EQUAL_FIT_TOLERANCE = 0.1
 
 #: A retained component whose training noise exceeds this fraction of its score variance is noted.
 NOISE_DOMINATED_FRACTION = 0.5
@@ -1397,6 +1401,17 @@ def _realized_noise_info(state: dict[str, Any], score_noise: np.ndarray) -> dict
             "factor that varies faster than the design resolves)",
         },
     }
+
+
+def single_best_run(runs: Sequence[dict[str, Any]] | None) -> bool:
+    """Whether only one of a component's optimizer runs reached the best hyperparameters found (Emukit's nonlinear
+    model: at either level).  The report notes it.  It is no warning: in 16 fits of real and test problems, each
+    component refitted with 40 runs, one of the usual 4 was alone in 34 % of the components without and 59 % with
+    source runs, but a fit better by more than 1 nat was missed in 2 % and 7 % only."""
+    levels: dict[Any, list[float]] = {}
+    for run in runs or ():
+        levels.setdefault(run.get("level"), []).append(run["negative_log_marginal_likelihood"])
+    return any(len(values) > 1 and sorted(values)[1] > min(values) + EQUAL_FIT_TOLERANCE for values in levels.values())
 
 
 def _describe_gp(gp, component: int, seed: int, parameter_names, runs) -> dict[str, Any]:

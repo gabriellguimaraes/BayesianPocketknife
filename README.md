@@ -38,8 +38,8 @@ Features:
 - **Scale parameters.** Parameters that are not simulator inputs, such as an overall
   normalization, multiply chosen observables analytically. They are sampled with the
   others, but they are not emulated.
-- **Sampling.** emcee, with convergence and stranded-walker diagnostics. Walkers can start
-  from the prior or from optimized positions.
+- **Sampling.** emcee, started around the best point that several optimizer runs find, with
+  checks of convergence, stranded walkers and missed modes.
 - **Sensitivity analysis.** Sobol indices (with SALib) of every observable and observable
   group, and which observable groups constrain which parameters, from a fast linearized
   analysis or exact leave-one-group-out reruns.
@@ -512,23 +512,37 @@ small compared with the measurement errors.
 
 ## Sampler start and checks
 
-By default the emcee walkers start from independent prior draws. That fails when the
-posterior has local optima far below its main mode. A typical case is an informative
-likelihood where the emulator extrapolates into a corner of the prior box. A walker that
-starts in such a basin cannot leave it, because every stretch move towards the other walkers
-lowers its log posterior. The posterior then comes out much too wide.
+- **`initialization: optimized` (default).** The walkers start around the best point of the
+  posterior:
+  1. `candidates` prior draws are scored by the log posterior.
+  2. Bounded L-BFGS-B refines `starts` of them: the best of those that are better than their
+     nearest neighbours. The best draws alone would often all lie in one mode.
+  3. Every walker starts in a small ball around the best optimum, within `window` nats of
+     it. The ball is halved until the walkers fit. If the optimum lies at the prior bounds of
+     many parameters, so that hardly any point of the ball is inside the prior, the points
+     outside are reflected at the bounds.
 
-- **`initialization: optimized`.**
-  1. Scores `candidates` prior draws by the log posterior.
-  2. Refines the best `starts` of them with bounded L-BFGS-B.
-  3. Starts every walker in a small ball around the best optimum, within `window` nats of
-     it. If the optimum lies at the prior bounds of many parameters, so that hardly any point
-     of the ball is inside the prior, the points outside are reflected at the bounds.
-
-  Optima more than `window` nats lower get no walkers, and their number is reported. Optima
-  within the window that are separated from the best by a log-posterior dip raise a flag,
-  because emcee cannot weight separated modes reliably. The settings and the optima found
-  are recorded in `inference/settings.json` and `inference/diagnostics.json`.
+  Optima more than `window` nats lower get no walkers, and their number is reported. The
+  settings and the optima found are recorded in `inference/settings.json` and
+  `inference/diagnostics.json`.
+- **`initialization: prior`.** The walkers start from independent prior draws. That fails when
+  the posterior has local optima far below its main mode. A typical case is an informative
+  likelihood where the emulator extrapolates into a corner of the prior box. A walker that
+  starts in such a basin cannot leave it, because every stretch move towards the other walkers
+  lowers its log posterior. The posterior then comes out much too wide.
+- **Missed modes are checked (optimized start).** An optimum within the window can lie behind a
+  dip of the log posterior, and no walker starts there. After the sampling, the share of the
+  samples near each such optimum is compared with the posterior probability there, which is
+  computed from the log posterior itself. The run raises a flag if at least 1 % of the
+  probability lies near an optimum but less than a third of that share of the samples. The
+  samples are then not valid: emcee does not weight separated modes reliably. Narrower priors
+  sample such modes one at a time.
+  - **Measured:** on 224 artificial posteriors with two modes of known weight (1 to 8
+    parameters), it reported 122 of the 128 chains that had missed a mode, and none of the
+    other 96. In 24 mock analyses of heavy-ion closure studies, 18 of them with optima behind a
+    dip, the walkers had reached every one that mattered, and no flag was raised.
+  - **Its limit:** a mode that no optimizer run finds cannot be reported. The 6 chains above
+    missed a mode with 1/256 of the other's volume, in 8 dimensions.
 - **Stranded walkers are always checked.** A walker is flagged if it is ever too far below
   the ensemble median at the same step. This also catches a walker that escaped part-way
   through the retained chain.
@@ -545,8 +559,7 @@ lowers its log posterior. The posterior then comes out much too wide.
 
   With the default `warn`, flags are reported as warnings and the run completes.
 
-For sharply constrained posteriors use `initialization: optimized`; for unattended runs add
-`on_diagnostic_flags: fail`.
+For unattended runs use `on_diagnostic_flags: fail`.
 
 **Proposal moves.** `moves` sets emcee's proposal mixture. Each step uses one move, chosen
 at random with probability proportional to its `weight`.
@@ -1276,8 +1289,7 @@ Limits and advice:
   - The study checks this assumption for each emulated parameter (a Kolmogorov–Smirnov test
     of evenness) and flags a clearly uneven design.
 - **Sampler flags.** Mocks whose sampler raised flags are counted and reported; stranded
-  walkers make posteriors too wide. For sharply constrained problems, set
-  `closure.inference: {initialization: optimized}`. DE moves make the mocks about 3× cheaper.
+  walkers make posteriors too wide. DE moves make the mocks about 3× cheaper.
 - **Cost.** It is one inference per mock, so use `--jobs`. Each mock needs fewer steps than
   a final analysis, because only its quantiles are used.
 
@@ -1541,7 +1553,7 @@ emulator.save("my_emulator")                        # bpk.load_emulator("my_emul
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
                       data.measurement, data.measurement_cov)
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5,
-                       initialization="optimized", moves=[("de", 1.0)])  # moves default: stretch
+                       moves=[("de", 1.0)])         # default: stretch
 print(result.summary_table(data.truth))
 ```
 
@@ -1624,7 +1636,8 @@ The suite checks:
 - **Multifidelity.** There are two fidelities, and Emukit's models take deterministic runs only
   (see [Multifidelity emulation](#multifidelity-emulation)).
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
-  Separated posterior modes are flagged but not sampled correctly.
+  A separated posterior mode that the walkers missed is flagged, if an optimizer run found it,
+  but not sampled.
 - **Closure tests.** A closure test at one point with one noise realization is a single
   check, not a calibration study.
 - **Resuming.** Only `bpk run` can be resumed; an interrupted `bpk closure`,

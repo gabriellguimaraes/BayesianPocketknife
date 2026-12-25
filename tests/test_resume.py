@@ -64,10 +64,10 @@ def setup(tmp_path_factory):
     config = example / "config.yaml"
     shutil.copy(config, example / "config_optimized.yaml")
     shutil.copy(config, example / "config_long.yaml")
-    _write_config(config, results)
-    _write_config(example / "config_optimized.yaml", results, initialization="optimized",
-                  optimization={"candidates": 256, "starts": 2})
-    _write_config(example / "config_long.yaml", results, nsteps=200)
+    # Prior starts, so that the number of posterior evaluations before each step is known (signal_at).
+    _write_config(config, results, initialization="prior")
+    _write_config(example / "config_optimized.yaml", results, optimization={"candidates": 256, "starts": 2})
+    _write_config(example / "config_long.yaml", results, initialization="prior", nsteps=200)
     reference = _quiet(run_analysis, config)
     return SimpleNamespace(config=config, optimized=example / "config_optimized.yaml",
                            long=example / "config_long.yaml", reference=reference, runs=results / "synthetic_example")
@@ -143,6 +143,7 @@ def test_sigterm_stops_after_the_step_and_resume_reproduces_the_run(setup, signa
     summary = (run_dir / "summary.md").read_text()
     assert "- Status: completed" in summary and "Resumed" in summary
     assert "continued from step 50 to 120" in summary
+    assert "walkers started from independent prior draws" in summary
     with pytest.raises(ConfigError, match="has completed"):
         resume_run(run_dir)
 
@@ -482,7 +483,7 @@ class Gaussian:
 
 
 SAMPLING = {"nwalkers": 8, "nsteps": 300, "discard": 50, "init_seed": 3, "sampler_seed": 4,
-            "moves": [("stretch", 0.7), ("de", 0.3)]}
+            "moves": [("stretch", 0.7), ("de", 0.3)], "initialization": "prior"}  # known calls before each step
 
 
 def _sigint_at(call):

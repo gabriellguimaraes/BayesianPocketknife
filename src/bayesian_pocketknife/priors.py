@@ -169,6 +169,13 @@ class Distribution:
             return u
         return (self._normal.ppf(np.clip(u, UNIT_EPS, 1.0 - UNIT_EPS)) - self._loc) / self._scale
 
+    def to_search(self, theta) -> np.ndarray:
+        """Inverse of :meth:`from_search`."""
+        theta = np.asarray(theta, dtype=float)
+        if self.kind == "uniform":
+            return (theta - self.lower) / (self.upper - self.lower)
+        return (self._to_normal(theta) - self._loc) / self._scale
+
     def from_search(self, x) -> np.ndarray:
         x = np.asarray(x, dtype=float)
         if self.kind == "uniform":
@@ -303,6 +310,17 @@ class Prior:
     def unit_to_search(self, unit) -> np.ndarray:
         unit = np.atleast_2d(np.asarray(unit, dtype=float))
         return np.column_stack([d.unit_to_search(unit[:, j]) for j, d in enumerate(self.distributions)])
+
+    def to_search(self, theta) -> np.ndarray:
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        return np.column_stack([d.to_search(theta[:, j]) for j, d in enumerate(self.distributions)])
+
+    def search_log_jacobian(self, theta) -> np.ndarray:
+        """ln |d theta / d x| of the search coordinates x, up to a constant: added to a log density of theta, it
+        gives that of x (they differ for lognormal priors only)."""
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        logs = [np.log(theta[:, j]) for j, d in enumerate(self.distributions) if d.kind == "lognormal"]
+        return np.sum(logs, axis=0) if logs else np.zeros(len(theta))
 
     def from_search(self, x) -> np.ndarray:
         x = np.atleast_2d(np.asarray(x, dtype=float))

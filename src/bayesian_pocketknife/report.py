@@ -15,6 +15,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from scipy import stats  # noqa: E402
 
+from .emulator import single_best_run  # noqa: E402
 from .validation import inflation_text  # noqa: E402
 
 if TYPE_CHECKING:
@@ -638,6 +639,11 @@ def _section_emulator(record: RunRecord) -> list[str]:
         row["bound hits"] = "; ".join(gp["bound_hits"]) or "none"
         rows.append(row)
         notes += gp.get("notes", [])
+    if alone := [str(gp["component"]) for gp in meta["gaussian_processes"] if single_best_run(gp.get("optimizer_runs"))]:
+        notes.append(
+            f"for {len(alone)} of the {len(rows)} components ({', '.join(alone)}) only one optimizer run reached the best "
+            "hyperparameters found. That is common, and seldom means that a much better fit was missed; more "
+            "emulator.settings.optimizer_restarts would tell")
     lines += ["", markdown_table(pd.DataFrame(rows), 4), ""]
     lines += [f"- Note: {note}." for note in notes]
     return lines + ([""] if notes else [])
@@ -792,7 +798,7 @@ def _describe_initialization(info: dict[str, Any]) -> str:
     settings = info["settings"]
     text = (
         f"walkers started near the best posterior optimum (log posterior {_fmt(info['best_log_posterior'], 6)}), "
-        f"found by L-BFGS-B from the best {len(info['optima'])} of {settings['candidates']} prior draws; initial "
+        f"found by {len(info['optima'])} L-BFGS-B runs from the best of {settings['candidates']} prior draws; initial "
         f"ball sd {info['initial_scale_used']:.3g} x the prior width (x sqrt(12) prior sds for normal and lognormal "
         f"priors) around {info['centers']} connected optimum/optima, "
         f"every walker within {settings['window']:g} nats of the best."
@@ -803,6 +809,13 @@ def _describe_initialization(info: dict[str, Any]) -> str:
         text += (
             f" {info['optima_far_below_window']} optimizer run(s) ended in local optima more than "
             f"{settings['window']:g} nats below the best; no walker started there."
+        )
+    if separate := info.get("separate_optima"):  # runs before 1.0 have no such record
+        text += (
+            f" {len(separate)} other optimum/optima within {settings['window']:g} nats lie(s) behind a dip of the log "
+            "posterior; near them are " + ", ".join(f"{o['share_of_samples']:.1%}" for o in separate)
+            + " of the samples, and the posterior probability there is about "
+            + ", ".join(f"{o['expected_share_of_samples']:.1%}" for o in separate) + "."
         )
     return text
 

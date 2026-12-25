@@ -37,7 +37,7 @@ with a paired log-ratio z of −4.3. The cross-validated likelihood χ²/m is 1.
 the target runs alone. That 1.17 is still flagged: with 12 target runs the emulator error is
 somewhat larger than its covariance says.
 
-**Posterior.** θ₁ = 0.321 ± 0.015 and θ₂ = 1.283 ± 0.050. The truth lies on the 87% HPD contour.
+**Posterior.** θ₁ = 0.322 ± 0.015 and θ₂ = 1.281 ± 0.051. The truth lies on the 88% HPD contour.
 
 **Nested.** With `--nested`, the 12 target points also have source runs:
 - the typical error ratio is 0.35, z = −4.2, χ²/m 1.20;

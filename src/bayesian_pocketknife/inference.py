@@ -1,10 +1,10 @@
 """Direct emcee integration: sampling, native persistence and diagnostics.
 
 The sampler sees only ``Problem.log_posterior`` and ``Problem.prior``.
-Walkers start either from independent prior draws or, with ``initialization
-= "optimized"``, in a small ball around the best optimum found by multi-start
-L-BFGS-B (for posteriors with far-separated local optima, where prior draws
-strand walkers).  Walkers in one ensemble are not independent chains, so no
+Walkers start in a small ball around the best optimum found by multi-start
+L-BFGS-B or, with ``initialization = "prior"``, from independent prior draws
+(which strand walkers in posteriors with far-separated local optima).
+Walkers in one ensemble are not independent chains, so no
 Gelman-Rubin statistic is computed; diagnostics use the integrated
 autocorrelation time, acceptance fractions and per-walker log-posterior levels,
 with explicit heuristic thresholds.
@@ -35,6 +35,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from scipy.optimize import minimize
+from scipy.spatial import cKDTree
+from scipy.special import logsumexp
 
 from .errors import PocketknifeError, RunInterrupted
 from .jsonio import json_text
@@ -55,13 +57,38 @@ DIAGNOSTIC_THRESHOLDS = {
     # paired closure studies (2-7 parameters, 280 mock analyses) reached at most 18 nats; the
     # stranded walkers there sat 51-310 nats below the ensemble.
     "stranded_walker_chi2_tail_probability": 1.0e-12,
+    # An optimum behind a dip in the log posterior is reported as missed if at least this share of the samples
+    # should lie near it (separate_optima), worth at least this many independent samples, but less than this fraction
+    # of them do.
+    "missed_optimum_min_expected_share": 0.01,
+    "missed_optimum_min_expected_independent_samples": 10,
+    "missed_optimum_max_share_over_expected": 1 / 3,
 }
 
-#: Optimized initialization: the initial ball is tried at initial_scale / 2**i, i = 0..INITIAL_SCALE_HALVINGS.
+#: Optimized initialization: an optimizer run starts from a candidate that is better than its nearest neighbours, this
+#: many or twice the number of parameters if that is more (topographical global optimization).  The best candidates
+#: alone crowd around one mode: they found both modes of 328 random two-mode posteriors in 1 to 10 dimensions in 51 %
+#: of the cases, 10 neighbours in 93 %; in 10 dimensions 20 neighbours were better than 10.
+START_NEIGHBOURS = 10
+#: Optimized initialization: the initial ball is tried at initial_scale / 2**i, i = 0..INITIAL_SCALE_HALVINGS, and only
+#: if that fails (a posterior thousands of times narrower than the prior) up to MAX_INITIAL_SCALE_HALVINGS.
 INITIAL_SCALE_HALVINGS = 6
+MAX_INITIAL_SCALE_HALVINGS = 30
 #: Optimized initialization: a dip of more than this many nats along the straight segment between the
-#: best optimum and another optimum marks them as separate modes.
+#: best optimum and another optimum marks them as separate.  The walkers may still reach it another way:
+#: separate_optima checks that after the sampling.
 MODE_SEPARATION_BARRIER = 3.0
+#: separate_optima: finite-difference step for the curvature (prior widths), points drawn around an optimum, and how
+#: many of them are evaluated.  Points more than REGION_LEVEL_MARGIN nats above the optimum belong to another, higher
+#: mode.  Optimizer runs that end closer than SAME_OPTIMUM (prior widths, in every parameter) reached the same optimum.
+CURVATURE_STEP = 1.0e-3
+REGION_TRIALS = 2**15
+REGION_DRAWS = 512
+REGION_LEVEL_MARGIN = 1.0
+SAME_OPTIMUM = 1.0e-2
+#: Optimized initialization: the length unit of L-BFGS-B, in prior widths.  Its first step is the gradient itself, which
+#: in units of a prior width leaps over other modes, to the other end of the prior.
+OPTIMIZER_UNIT = 0.1
 #: Central finite-difference step for the L-BFGS-B gradient, in search coordinates (see optimized_start).
 FINITE_DIFFERENCE_STEP = 1.0e-6
 #: Points per log-posterior call when scoring many candidates.
@@ -219,7 +246,8 @@ def optimized_start(
     """Walker positions near the best posterior optimum, and a record of how they were found.
 
     1. ``candidates`` prior draws are scored by the log posterior.
-    2. The best ``starts`` of them are refined by bounded L-BFGS-B, with batched central
+    2. The best ``starts`` of those that are better than their nearest neighbours (START_NEIGHBOURS), so that they
+       do not all sit in one mode, are refined by bounded L-BFGS-B, with batched central
        finite-difference gradients, in search coordinates: for a uniform prior the position as a
        fraction of the prior width; for normal and lognormal priors the standardized underlying
        normal, (theta - mean) / sd or (ln theta - ln median) / sigma (so a posterior in the prior's
@@ -231,9 +259,9 @@ def optimized_start(
        prior.  If too few are, those outside the prior are reflected at its bounds.
 
     Optima more than ``window`` nats below the best (such as emulator artifacts at the edge of
-    the prior box) receive no walkers.  Optima inside the window but separated from the best by a
-    dip are recorded and reported: emcee cannot weight separated modes reliably.  The truth is
-    never used.
+    the prior box) receive no walkers, and neither do optima inside the window but separated from the best by a
+    dip.  These are recorded, and :func:`separate_optima` checks after the sampling whether the walkers reached them.
+    The truth is never used.
     """
     settings = settings or OptimizedStart()
     prior, ndim = problem.prior, problem.ndim
@@ -254,11 +282,14 @@ def optimized_start(
     finite = np.flatnonzero(np.isfinite(scores))
     if finite.size == 0:
         raise PocketknifeError("optimized initialization: no prior draw has a finite log posterior")
-    best_candidates = finite[np.argsort(scores[finite])[::-1][: settings.starts]]
+    ranked = finite[np.argsort(scores[finite])[::-1]]
+    best_candidates = ranked[_peaks(candidates[ranked] / spread, settings.starts)]
 
     eye = np.eye(ndim) * FINITE_DIFFERENCE_STEP
+    unit = OPTIMIZER_UNIT * spread
 
-    def objective(x: np.ndarray) -> tuple[float, np.ndarray]:
+    def objective(scaled: np.ndarray) -> tuple[float, np.ndarray]:
+        x = np.clip(scaled * unit, low, high)
         up, down = np.clip(x + eye, low, high), np.clip(x - eye, low, high)
         values = log_post(np.vstack([x[None, :], up, down]))
         if not np.isfinite(values[0]):
@@ -266,13 +297,13 @@ def optimized_start(
         step = np.diag(up - down)
         gradient = (values[1 : ndim + 1] - values[ndim + 1 :]) / step
         gradient[~np.isfinite(gradient)] = 0.0
-        return -float(values[0]), -gradient
+        return -float(values[0]), -gradient * unit
 
     optima = []
+    bounds = [(a if np.isfinite(a) else None, b if np.isfinite(b) else None) for a, b in zip(low / unit, high / unit)]
     for index in best_candidates:
-        bounds = [(a if np.isfinite(a) else None, b if np.isfinite(b) else None) for a, b in zip(low, high)]
-        result = minimize(objective, candidates[index], jac=True, method="L-BFGS-B", bounds=bounds)
-        optima.append({"x": np.clip(result.x, low, high), "log_posterior": -float(result.fun),
+        result = minimize(objective, candidates[index] / unit, jac=True, method="L-BFGS-B", bounds=bounds)
+        optima.append({"x": np.clip(result.x * unit, low, high), "log_posterior": -float(result.fun),
                        "converged": bool(result.success), "iterations": int(result.nit)})
     optima.sort(key=lambda o: -o["log_posterior"])
     best = optima[0]
@@ -297,9 +328,11 @@ def optimized_start(
     positions = None
     # An optimum at the prior bounds of several parameters leaves few trials inside, however small the ball (1 in 2^6
     # for six bounds): if that fails, the trials outside are reflected at the bounds.
-    for reflect, halving in itertools.product((False, True), range(INITIAL_SCALE_HALVINGS + 1)):
+    halvings = range(INITIAL_SCALE_HALVINGS + 1), range(INITIAL_SCALE_HALVINGS + 1, MAX_INITIAL_SCALE_HALVINGS + 1)
+    for reflect, halving in itertools.chain(*(itertools.product((False, True), steps) for steps in halvings)):
         scale = settings.initial_scale / 2**halving
-        trial = centers[rng.integers(len(centers), size=n_trial)] + rng.normal(0.0, scale, size=(n_trial, ndim)) * spread
+        trial = centers[rng.integers(len(centers), size=n_trial)]
+        trial = trial + rng.normal(0.0, scale, size=(n_trial, ndim)) * spread
         if reflect:
             trial = np.where(trial < low, 2 * low - trial, trial)
             trial = np.where(trial > high, 2 * high - trial, trial)
@@ -341,6 +374,112 @@ def optimized_start(
         "truth_used": False,
     }
     return prior.from_search(positions), info
+
+
+def _peaks(points: np.ndarray, number: int) -> np.ndarray:
+    """Indices of the first ``number`` of ``points`` (the best first) that are better than their nearest neighbours,
+    START_NEIGHBOURS or 2 n_parameter of them; if there are not enough, also the best of the other points."""
+    neighbours = min(max(START_NEIGHBOURS, 2 * points.shape[1]), len(points) - 1)
+    tree = cKDTree(points)
+    peaks: list[int] = []
+    for start in range(0, len(points), EVALUATION_CHUNK):
+        index = np.arange(start, min(start + EVALUATION_CHUNK, len(points)))
+        nearest = tree.query(points[index], neighbours + 1)[1].reshape(len(index), -1)  # with the point itself
+        peaks.extend(index[nearest.min(axis=1) >= index])
+        if len(peaks) >= number:
+            break
+    others = np.setdiff1d(np.arange(len(points)), peaks)
+    return np.concatenate([peaks[:number], others[: max(number - len(peaks), 0)]]).astype(int)
+
+
+def _surroundings(problem: Problem, centre: np.ndarray, level: float,
+                  rng: np.random.Generator) -> tuple[Callable[[np.ndarray, np.ndarray], np.ndarray], float]:
+    """The surroundings of a point (search coordinates over their spread) with log posterior ``level``: a function
+    telling which samples lie in them, and the log of their posterior probability, up to a common constant.
+
+    They are the ellipsoid that the local curvature of the log posterior gives, at a Mahalanobis distance up to
+    sqrt(n_parameter), without what lies outside the prior or in a higher mode (REGION_LEVEL_MARGIN).  They hold about
+    half of a Gaussian mode.  The probability is their volume times the mean density at uniform draws in them."""
+    prior, ndim = problem.prior, problem.ndim
+    spread = prior.search_spread()
+    low, high = (bound / spread for bound in prior.search_bounds())
+
+    def evaluate(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        theta = prior.from_search(points * spread)
+        log_post = _evaluate(problem.log_posterior, theta)
+        return log_post, log_post + prior.search_log_jacobian(theta)  # the second: the density in these coordinates
+
+    step = np.eye(ndim) * CURVATURE_STEP
+    middle = np.clip(centre, low + 1.01 * CURVATURE_STEP, high - 1.01 * CURVATURE_STEP)
+    pairs = list(itertools.combinations(range(ndim), 2))
+    crossed = [middle + a * step[i] + b * step[j] for i, j in pairs for a in (1, -1) for b in (1, -1)]
+    values = evaluate(np.vstack([middle[None], middle + step, middle - step, *crossed]))[0]
+    up, down = values[1 : ndim + 1], values[ndim + 1 : 2 * ndim + 1]
+    # At a prior bound the density falls off as exp(-|gradient| x): the squared gradient stands in for the curvature.
+    precision = np.diag(((up - down) / (2 * CURVATURE_STEP)) ** 2 - (up - 2 * values[0] + down) / CURVATURE_STEP**2)
+    for (i, j), (pp, pm, mp, mm) in zip(pairs, values[2 * ndim + 1 :].reshape(-1, 4)):
+        precision[i, j] = precision[j, i] = -(pp - pm - mp + mm) / (4 * CURVATURE_STEP**2)
+    eigenvalues, axes = np.linalg.eigh(np.nan_to_num(precision, nan=0.0, posinf=0.0, neginf=0.0))
+    scale = np.sqrt(np.maximum(eigenvalues, 12.0))  # a standard deviation is at most the prior's
+
+    ball = rng.standard_normal((REGION_TRIALS, ndim))
+    radius = np.sqrt(ndim) * rng.uniform(size=(REGION_TRIALS, 1)) ** (1 / ndim)
+    ball *= radius / np.linalg.norm(ball, axis=1, keepdims=True)
+    trials = middle + (ball / scale) @ axes.T
+    inside = np.all((trials > low) & (trials < high), axis=1)
+    log_mass = -np.inf
+    if inside.any():
+        log_post, density = evaluate(trials[inside][:REGION_DRAWS])
+        density = np.where(log_post <= level + REGION_LEVEL_MARGIN, density, -np.inf)
+        log_mass = float(logsumexp(density) - np.log(len(density)) + np.log(np.mean(inside)) - np.log(scale).sum())
+
+    def contain(points: np.ndarray, log_post: np.ndarray) -> np.ndarray:
+        distance = np.sum(((points - middle) @ axes * scale) ** 2, axis=1)
+        return (distance <= ndim) & (log_post <= level + REGION_LEVEL_MARGIN)
+
+    return contain, log_mass
+
+
+def separate_optima(problem: Problem, info: dict[str, Any], chain: np.ndarray,
+                    log_prob: np.ndarray) -> list[dict[str, Any]]:
+    """The optima that a dip separates from the best one in ``info`` (of :func:`optimized_start`), each with the share
+    of the samples that lie near it (``share_of_samples``) and the share that should (``expected_share_of_samples``).
+
+    A dip on the straight line between two optima need not stop the walkers, and an optimum that is narrow or far
+    down need not matter.  So the samples near each optimum are counted and compared with the posterior probability
+    there (:func:`_surroundings`); the samples per probability are those near the chain's best sample.  Nothing is
+    assumed about the shape of the modes: both numbers are of the same region."""
+    separate = [optimum for optimum in info["optima"] if optimum["separated_from_best"]]
+    if not separate:
+        return []
+    rng = np.random.default_rng(0)  # its own random numbers: one chain, one result
+    log_prob = log_prob.ravel()
+    spread = problem.prior.search_spread()
+    points = problem.prior.to_search(chain.reshape(-1, problem.ndim)) / spread
+
+    def near(centre: np.ndarray, level: float) -> tuple[float, float]:
+        contain, log_mass = _surroundings(problem, centre, level, rng)
+        return float(np.mean(contain(points, log_prob))), log_mass
+
+    best = int(np.argmax(log_prob))
+    share, log_mass = near(points[best], float(log_prob[best]))
+    if not (share > 0 and np.isfinite(log_mass)):
+        return []
+    log_rate = np.log(share) - log_mass
+    found, centres = [], []
+    for optimum in separate:
+        position = [optimum["position"][name] for name in problem.parameter_names]
+        centre = problem.prior.to_search(position)[0] / spread
+        if any(np.max(np.abs(centre - other)) < SAME_OPTIMUM for other in centres):
+            continue  # several optimizer runs reached it
+        centres.append(centre)
+        share, log_mass = near(centre, optimum["log_posterior"])
+        found.append({"position": optimum["position"], "relative_to_best": optimum["relative_to_best"],
+                      "share_of_samples": share,
+                      "expected_share_of_samples": float(np.exp(min(log_rate + log_mass, 700.0)))})
+    # So far relative to the samples there are; those that are missing would add to them.
+    total = 1.0 + sum(max(o["expected_share_of_samples"] - o["share_of_samples"], 0.0) for o in found)
+    return [{**o, "expected_share_of_samples": o["expected_share_of_samples"] / total} for o in found]
 
 
 def stranded_walker_limit(ndim: int) -> float:
@@ -404,13 +543,18 @@ def emcee_diagnostics(
             f"{gap.max():.1f}); they sat in another region, typically a local optimum, so the posterior samples "
             "are not valid (consider initialization: optimized, or a longer burn-in)"
         )
-    if initialization and initialization.get("optima_separated_within_window"):
-        flags.append(
-            f"optimized initialization found {initialization['optima_separated_within_window']} optimum/optima within "
-            f"{initialization['settings']['window']:g} nats of the best but separated from it by a log-posterior dip: "
-            "the posterior may have several modes; walkers started only around the best one, and emcee does not "
-            "weight separated modes reliably"
-        )
+    for optimum in (initialization or {}).get("separate_optima", []):
+        share, expected = optimum["share_of_samples"], optimum["expected_share_of_samples"]
+        if (expected >= thresholds["missed_optimum_min_expected_share"]
+                and expected * nwalkers * n_post
+                >= thresholds["missed_optimum_min_expected_independent_samples"] * tau_max
+                and share < thresholds["missed_optimum_max_share_over_expected"] * expected):
+            place = ", ".join(f"{name} = {value:.4g}" for name, value in optimum["position"].items())
+            flags.append(
+                f"the walkers missed a mode of the posterior: about {expected:.1%} of the probability lies near the "
+                f"optimum at {place}, but only {share:.1%} of the samples do; the posterior samples are not valid "
+                "(emcee does not weight separated modes reliably: sample each mode with its own prior range)"
+            )
     return {
         "n_steps_after_discard": int(n_post),
         "autocorrelation_time": tau.tolist(),
@@ -665,7 +809,7 @@ def check_continuation(
     nsteps: int,
     init_seed: int | None = None,
     sampler_seed: int | None = None,
-    initialization: str = "prior",
+    initialization: str = "optimized",
     optimization: OptimizedStart | None = None,
     moves: Sequence[tuple[str, float]] | None = None,
     **_: Any,
@@ -694,7 +838,7 @@ def run_emcee(
     sampler_seed: int | None = None,
     backend_path: str | Path | None = None,
     progress: bool = False,
-    initialization: str = "prior",
+    initialization: str = "optimized",
     optimization: OptimizedStart | None = None,
     moves: Sequence[tuple[str, float]] | None = None,
     resume: bool = False,
@@ -707,8 +851,8 @@ def run_emcee(
     proportional to its weight, drawn from the sampler's random state.  The default is emcee's
     stretch move alone.
 
-    Walkers start from independent prior draws (``initialization="prior"``) or near the best
-    posterior optimum (``"optimized"``, see :func:`optimized_start`); either way the starting
+    Walkers start near the best posterior optimum (``initialization="optimized"``, see
+    :func:`optimized_start`) or from independent prior draws (``"prior"``); either way the starting
     positions come from ``init_seed``.  The sampler's own random state is set from
     ``sampler_seed``.  With ``backend_path`` the chain is stored in emcee's native HDF5 format
     (a new file is required, unless ``resume``).
@@ -794,6 +938,9 @@ def run_emcee(
         "backend": str(backend_path) if backend_path is not None else None,
     }
     settings = json.loads(json.dumps(settings, default=_json_default))  # plain values for settings.json
+    if init_info:
+        separate = separate_optima(problem, init_info, chain[discard:], log_prob[discard:])
+        init_info = {**init_info, "separate_optima": separate}
     diagnostics = emcee_diagnostics(chain, log_prob, acceptance, discard, init_info)
     diagnostics["resumes"] = resumes
     return EmceeResult(

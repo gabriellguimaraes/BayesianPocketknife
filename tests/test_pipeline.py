@@ -21,7 +21,7 @@ from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.jsonio import json_text
 from bayesian_pocketknife.likelihood import Problem, UniformPrior, gaussian_loglike
-from bayesian_pocketknife.report import write_summary
+from bayesian_pocketknife.report import _describe_initialization, _section_emulator, write_summary
 from bayesian_pocketknife.runner import run_analysis
 
 from .conftest import EXAMPLE, edit_yaml
@@ -143,7 +143,7 @@ def test_cli_validate_and_errors(first_run, tmp_path, capsys):
     assert main(["validate", str(config)]) == 0
     out = capsys.readouterr().out
     assert "inputs and configuration are valid" in out
-    assert "walker initialization: prior; sampler flags: warn" in out
+    assert "walker initialization: optimized; sampler flags: warn" in out
     bad = tmp_path / "bad.yaml"
     bad.write_text(config.read_text().replace("kernel: matern52", "kernel: rbf"))
     assert main(["validate", str(bad)]) == 2
@@ -216,6 +216,30 @@ def test_failing_sampler_checks_stop_the_run(first_run, capsys):
     assert not (run_dir / "predictions").exists()
     summary = (run_dir / "summary.md").read_text()
     assert "**failed**" in summary and "shown for diagnosis only" in summary and "figures/trace.png" in summary
+
+
+def test_the_report_tells_of_a_fit_that_one_optimizer_run_found(first_run, monkeypatch):
+    record, _, _ = first_run
+    metadata = copy.deepcopy(record.emulator.metadata())
+    fits = metadata["gaussian_processes"]
+    for gp in fits:
+        gp["optimizer_runs"] = [{"negative_log_marginal_likelihood": value} for value in (1.0, 1.05, 9.0)]
+    monkeypatch.setattr(record.emulator, "metadata", lambda: metadata)
+    assert "only one optimizer run" not in "\n".join(_section_emulator(record))
+    fits[1]["optimizer_runs"][1]["negative_log_marginal_likelihood"] = 1.5
+    text = "\n".join(_section_emulator(record))
+    assert "for 1 of the 3 components (2) only one optimizer run reached the best hyperparameters found" in text
+
+
+def test_the_report_tells_of_optima_behind_a_dip(first_run):
+    info = dict(first_run[0].inference.diagnostics["initialization"])
+    assert info["method"] == "optimized" and info["separate_optima"] == []
+    assert "behind a dip" not in _describe_initialization(info)
+    shares = [{"share_of_samples": 0.033, "expected_share_of_samples": 0.031}]
+    text = _describe_initialization({**info, "separate_optima": shares})
+    assert "behind a dip" in text and "3.3% of the samples" in text and "about 3.1%" in text
+    del info["separate_optima"]  # a run of an earlier version
+    assert "near the best posterior optimum" in _describe_initialization(info)
 
 
 def test_optimized_initialization_in_a_run(first_run):

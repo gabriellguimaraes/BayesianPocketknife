@@ -16,8 +16,9 @@ def test_example_config_resolves_defaults(example_dir):
     assert resolved["inference"]["settings"]["thin"] == 1
     assert resolved["predictions"] == {"posterior_draws": 500}
     assert resolved["inputs"]["measurement_covariance"] is None
-    assert resolved["inference"]["settings"]["initialization"] == "prior"
-    assert resolved["inference"]["settings"]["optimization"] is None
+    assert resolved["inference"]["settings"]["initialization"] == "optimized"
+    assert resolved["inference"]["settings"]["optimization"] == {
+        "candidates": 4096, "starts": 16, "window": 20.0, "initial_scale": 0.02}
     assert resolved["inference"]["settings"]["on_diagnostic_flags"] == "warn"
     assert resolved["inference"]["settings"]["moves"] == [{"type": "stretch", "weight": 1.0}]
 
@@ -32,13 +33,15 @@ def test_move_mixture_is_parsed(example_dir):
     assert load_config(path).inference.settings.moves[0].weight == 1.0
 
 
-def test_optimized_initialization_gets_default_settings(example_dir):
+def test_optimization_settings_belong_to_the_optimized_start(example_dir):
     path = example_dir / "config.yaml"
-    edit_yaml(path, lambda c: c["inference"]["settings"].update(initialization="optimized"))
-    settings = load_config(path).resolved()["inference"]["settings"]
-    assert settings["optimization"] == {"candidates": 4096, "starts": 16, "window": 20.0, "initial_scale": 0.02}
     edit_yaml(path, lambda c: c["inference"]["settings"].update(optimization={"starts": 4, "window": 30}))
-    assert load_config(path).resolved()["inference"]["settings"]["optimization"]["window"] == 30.0
+    settings = load_config(path).resolved()["inference"]["settings"]
+    assert settings["optimization"] == {"candidates": 4096, "starts": 4, "window": 30.0, "initial_scale": 0.02}
+    edit_yaml(path, lambda c: c["inference"]["settings"].pop("optimization"))
+    edit_yaml(path, lambda c: c["inference"]["settings"].update(initialization="prior"))
+    settings = load_config(path).resolved()["inference"]["settings"]
+    assert settings["initialization"] == "prior" and settings["optimization"] is None
 
 
 def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_path):
@@ -67,7 +70,7 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
         (lambda c: c["run"].update(seed=True), "valid integer"),
         (lambda c: c["inference"]["settings"].update(discard=5000), "discard (5000) must be smaller"),
         (lambda c: c["inference"]["settings"].update(initialization="ball"), "inference.settings.initialization"),
-        (lambda c: c["inference"]["settings"].update(optimization={"starts": 4}),
+        (lambda c: c["inference"]["settings"].update(initialization="prior", optimization={"starts": 4}),
          "only used with initialization: optimized"),
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"starts": 10, "candidates": 5}),
          "starts (10) cannot exceed candidates (5)"),

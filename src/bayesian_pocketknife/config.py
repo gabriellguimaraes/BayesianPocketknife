@@ -334,13 +334,13 @@ class OptimizationSettings(_Section):
 
     #: Prior draws scored by the log posterior.
     candidates: PosInt = 4096
-    #: Best-scoring candidates refined by bounded L-BFGS-B.
+    #: Candidates refined by bounded L-BFGS-B: the best of those that are better than their nearest neighbours.
     starts: PosInt = 16
     #: Log-posterior window (nats): optima this close to the best one seed walkers, and every walker
     #: starts within this distance of the best log posterior.
     window: Annotated[float, Field(gt=0.0)] = 20.0
-    #: Standard deviation of the initial ball, as a fraction of each prior width; halved (up to
-    #: six times) until enough walkers fall inside the window.
+    #: Standard deviation of the initial ball, as a fraction of each prior width; halved until enough
+    #: walkers fall inside the window.
     initial_scale: Annotated[float, Field(gt=0.0, le=0.5)] = 0.02
 
     @model_validator(mode="after")
@@ -363,7 +363,7 @@ class EmceeSettings(_Section):
     nsteps: PosInt
     discard: NonNegInt
     thin: PosInt = 1
-    initialization: Literal["prior", "optimized"] = "prior"
+    initialization: Literal["prior", "optimized"] = "optimized"
     optimization: OptimizationSettings | None = None
     on_diagnostic_flags: Literal["warn", "fail"] = "warn"
     #: Proposal mixture; the default is emcee's stretch move alone.

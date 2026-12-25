@@ -460,7 +460,8 @@ def test_exact_reruns_always_start_optimized(dataset, fitted, monkeypatch):
     import bayesian_pocketknife.inference as inference
 
     config, emulator = fitted
-    assert config.inference.settings.initialization == "prior"
+    config = config.model_copy(deep=True)
+    config.inference.settings.initialization, config.inference.settings.optimization = "prior", None
     calls = []
 
     def fake(problem, **kwargs):

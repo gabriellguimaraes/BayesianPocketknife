@@ -40,7 +40,6 @@ OFF = {
     "emulator": {},  # surmise's section
     "emulator.settings.averaging": {"emulator.settings.hyperparameters": "averaged"},
     "emulator.settings.multifidelity": {"inputs.source_design": "a.csv", "inputs.source_simulations": "b.csv"},
-    "inference.settings.optimization": {"inference.settings.initialization": "optimized"},
     "inference.settings.moves": {},
     "closure.inference": {},
     "comparison.emulators": {},
@@ -252,7 +251,7 @@ def test_switched_off_options_work_as_explained():
             with pytest.raises(ConfigError):
                 config_from_mapping(with_changes(base, {path: value}))
         config = config_from_mapping(with_changes(base, {**OFF[path], path: value}))
-        if path in ("emulator.settings.averaging", "emulator.settings.multifidelity", "inference.settings.optimization"):
+        if path in ("emulator.settings.averaging", "emulator.settings.multifidelity"):
             # The values shown are the defaults.
             left_out = config_from_mapping(with_changes(base, {**OFF[path], path: {}}))
             assert config.resolved() == left_out.resolved() != default

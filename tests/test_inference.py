@@ -15,6 +15,7 @@ from bayesian_pocketknife.errors import PocketknifeError
 from bayesian_pocketknife.inference import (
     OptimizedStart,
     SamplerResult,
+    _peaks,
     emcee_diagnostics,
     optimized_start,
     run_emcee,
@@ -22,6 +23,7 @@ from bayesian_pocketknife.inference import (
     truth_credible_level,
 )
 from bayesian_pocketknife.likelihood import Problem, UniformPrior
+from bayesian_pocketknife.priors import Distribution, Prior
 
 
 class LinearStub:
@@ -212,20 +214,40 @@ class TrapProblem:
         return np.where(self.prior.in_support(theta), logsumexp([main, trap], axis=0), -np.inf)
 
 
-class TwoModeProblem(TrapProblem):
-    """Two equally high, well separated Gaussian modes."""
+class TwoModeProblem:
+    """Two Gaussian modes, ``distance`` standard deviations apart, the second with probability ``weight``: in the
+    parameters for uniform priors, in their logarithms for lognormal ones."""
 
-    MODES, SIGMA = np.array([[0.25, 0.25], [0.75, 0.75]]), 0.03
+    SIGMA = 0.03
+
+    def __init__(self, weight=0.5, distance=20.0, lognormal=False):
+        kind = Distribution("lognormal", {"median": 1.0, "sigma": 0.3}, 0.0) if lognormal else Distribution.uniform(0, 1)
+        self.parameter_names, self.ndim = ("a", "b"), 2
+        self.prior, self.lognormal, self.weight = Prior(self.parameter_names, [kind, kind]), lognormal, weight
+        first = np.full(2, -0.2 if lognormal else 0.25)
+        self.modes = np.array([first, first + distance * self.SIGMA / np.sqrt(2)])
+
+    def log_densities(self, theta):
+        x = np.log(theta) if self.lognormal else theta
+        return np.array([np.log(w) - 0.5 * np.sum((x - m) ** 2, axis=1) / self.SIGMA**2
+                         for w, m in zip((1 - self.weight, self.weight), self.modes)])
 
     def log_posterior(self, theta):
         theta = np.atleast_2d(theta)
-        terms = [-0.5 * np.sum((theta - m) ** 2, axis=1) / self.SIGMA**2 for m in self.MODES]
-        return np.where(self.prior.in_support(theta), logsumexp(terms, axis=0), -np.inf)
+        inside = self.prior.in_support(theta) & np.all(theta > 0, axis=1)
+        safe = np.where(inside[:, None], theta, 0.5)
+        jacobian = np.log(safe).sum(axis=1) if self.lognormal else 0.0  # the density of theta, not of ln theta
+        return np.where(inside, logsumexp(self.log_densities(safe), axis=0) - jacobian, -np.inf)
+
+    def share_of_second(self, theta):
+        first, second = self.log_densities(theta)
+        return np.mean(second > first)
 
 
 def test_prior_start_can_strand_walkers_and_is_flagged():
     problem = TrapProblem()
-    result = run_emcee(problem, nwalkers=16, nsteps=2000, discard=500, init_seed=0, sampler_seed=100)
+    result = run_emcee(problem, nwalkers=16, nsteps=2000, discard=500, init_seed=0, sampler_seed=100,
+                       initialization="prior")
     # Walker 1 spends part of the retained chain in the corner basin; its median looks normal.
     assert result.diagnostics["walker_log_posterior_gap"]["stranded_walkers"] == [1]
     assert any("stranded" in flag for flag in result.diagnostics["flags"])
@@ -292,16 +314,84 @@ def test_optimized_start_at_a_corner_of_the_prior():
     assert "reflected_at_prior_bounds" not in optimized_start(CornerProblem(2), 24, np.random.default_rng(0))[1]
 
 
-def test_separated_modes_are_reported():
-    problem = TwoModeProblem()
-    settings = OptimizedStart(candidates=256, starts=32)
-    positions, info = optimized_start(problem, 16, np.random.default_rng(3), settings)
+def _missed(result):
+    return [flag for flag in result.diagnostics["flags"] if "missed a mode" in flag]
+
+
+@pytest.mark.parametrize("lognormal", [False, True])
+@pytest.mark.parametrize("weight", [0.5, 0.05])
+def test_a_missed_mode_is_reported(weight, lognormal):
+    problem = TwoModeProblem(weight, lognormal=lognormal)
+    positions, info = optimized_start(problem, 16, np.random.default_rng(3))
     assert info["optima_separated_within_window"] >= 1
     best = np.array(list(info["optima"][0]["position"].values()))
     assert np.all(np.linalg.norm(positions - best, axis=1) < 0.2)  # walkers start around the best mode only
-    result = run_emcee(problem, nwalkers=16, nsteps=200, discard=50, init_seed=3, sampler_seed=4,
-                       initialization="optimized", optimization=settings)
-    assert any("several modes" in flag for flag in result.diagnostics["flags"])
+    result = run_emcee(problem, nwalkers=16, nsteps=3000, discard=500, init_seed=3, sampler_seed=4)
+    assert problem.share_of_second(result.flat_samples()) in (0.0, 1.0)  # and stay there
+    (optimum,) = result.diagnostics["initialization"]["separate_optima"]  # one, however many runs reached it
+    assert optimum["share_of_samples"] == 0
+    # The surroundings counted hold 1 - exp(-1) of a Gaussian mode in 2 dimensions.
+    missing = weight if problem.share_of_second(result.flat_samples()) == 0 else 1 - weight
+    inside = (1 - np.exp(-1)) * missing / (1 - missing)
+    assert optimum["expected_share_of_samples"] == pytest.approx(inside / (1 + inside), rel=0.15)
+    (flag,) = _missed(result)
+    assert f"about {optimum['expected_share_of_samples']:.1%} of the probability" in flag and "0.0% of the samples" in flag
+
+
+def test_a_continued_chain_gives_the_same_check(tmp_path):
+    kw = dict(nwalkers=16, discard=500, init_seed=3, sampler_seed=4)
+    whole = run_emcee(TwoModeProblem(), nsteps=2000, **kw)
+    run_emcee(TwoModeProblem(), nsteps=900, backend_path=tmp_path / "chain.h5", **kw)
+    continued = run_emcee(TwoModeProblem(), nsteps=2000, backend_path=tmp_path / "chain.h5", resume=True, **kw)
+    assert continued.diagnostics["initialization"] == whole.diagnostics["initialization"]
+    assert _missed(continued) == _missed(whole) and len(_missed(whole)) == 1
+
+
+def test_a_mode_that_does_not_matter_is_not_reported():
+    result = run_emcee(TwoModeProblem(weight=0.001), nwalkers=16, nsteps=3000, discard=500, init_seed=3, sampler_seed=4)
+    (optimum,) = result.diagnostics["initialization"]["separate_optima"]
+    assert optimum["share_of_samples"] == 0 and 0 < optimum["expected_share_of_samples"] < 0.002
+    assert result.diagnostics["flags"] == []
+
+
+@pytest.mark.parametrize("lognormal", [False, True])
+def test_a_mode_that_the_walkers_reach_is_not_reported(lognormal):
+    """A dip between two optima need not stop the walkers: both modes are sampled, with the right weights."""
+    problem = TwoModeProblem(weight=0.3, distance=6.0, lognormal=lognormal)
+    result = run_emcee(problem, nwalkers=32, nsteps=6000, discard=1000, init_seed=3, sampler_seed=4,
+                       moves=[("de", 1.0)])
+    assert result.diagnostics["initialization"]["optima_separated_within_window"] >= 1
+    assert problem.share_of_second(result.flat_samples()) == pytest.approx(0.3, abs=0.05)
+    (optimum,) = result.diagnostics["initialization"]["separate_optima"]
+    assert optimum["share_of_samples"] == pytest.approx(optimum["expected_share_of_samples"], rel=0.25)
+    assert optimum["share_of_samples"] == pytest.approx(0.3 * (1 - np.exp(-1)), abs=0.04)
+    assert result.diagnostics["flags"] == []
+
+
+def test_the_optimizer_starts_in_every_mode():
+    """The best candidates alone all lie around one mode."""
+    points = np.random.default_rng(0).uniform(size=(2000, 1))
+    value = np.logaddexp(-0.5 * ((points[:, 0] - 0.2) / 0.05) ** 2, np.log(0.1) - 0.5 * ((points[:, 0] - 0.8) / 0.05) ** 2)
+    points = points[np.argsort(value)[::-1]]
+    assert np.all(points[:16] < 0.5)
+    chosen = _peaks(points, 16)
+    assert chosen[0] == 0 and len(set(chosen)) == 16
+    np.testing.assert_allclose(np.sort(points[chosen[:2], 0]), [0.2, 0.8], atol=0.01)
+    np.testing.assert_array_equal(_peaks(points[:3], 3), [0, 1, 2])  # fewer points than neighbours
+    np.testing.assert_array_equal(_peaks(points[:1], 1), [0])
+
+
+@pytest.mark.parametrize("width", [1e-4, 1e-8])
+def test_optimized_start_in_a_very_narrow_posterior(width):
+    """Far narrower than the first ball: the ball shrinks until the walkers fit."""
+    problem = TrapProblem()
+    problem.log_posterior = lambda theta: np.where(
+        problem.prior.in_support(theta),
+        -0.5 * np.sum((np.atleast_2d(theta) - TrapProblem.MU) ** 2, axis=1) / width**2, -np.inf)
+    result = run_emcee(problem, nwalkers=16, nsteps=3000, discard=500, init_seed=0, sampler_seed=1)
+    assert result.diagnostics["flags"] == []
+    assert result.diagnostics["initialization"]["initial_scale_used"] < 100 * width
+    np.testing.assert_allclose(result.flat_samples().std(axis=0), width, rtol=0.1)
 
 
 def test_optimized_start_is_reproducible():
@@ -320,7 +410,9 @@ def test_initialization_arguments_are_checked(linear_reference):
     with pytest.raises(PocketknifeError, match="initialization must be"):
         run_emcee(problem, nwalkers=8, nsteps=10, discard=1, initialization="ball")
     with pytest.raises(PocketknifeError, match="only used with initialization='optimized'"):
-        run_emcee(problem, nwalkers=8, nsteps=10, discard=1, optimization=OptimizedStart())
+        run_emcee(problem, nwalkers=8, nsteps=10, discard=1, initialization="prior", optimization=OptimizedStart())
+    default = run_emcee(problem, nwalkers=8, nsteps=10, discard=1)
+    assert default.settings["initialization"] == "optimized" and default.settings["optimization"]["starts"] == 16
 
 
 def _random_chain(rng, nsteps=400, nwalkers=8):

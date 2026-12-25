@@ -84,20 +84,20 @@ counted as truncation error.
 
 ## Results (seed 5021)
 
-No sampler flags (64 walkers × 10,000 steps from an optimized start, DE moves; τ ≈ 32–38,
-ESS ≈ 13,000–16,000).
+No sampler flags (64 walkers × 10,000 steps from an optimized start, DE moves; τ ≈ 31–35,
+ESS ≈ 14,500–16,500).
 
 | parameter | posterior mean ± sd | truth | posterior sd / prior sd |
 | --- | --- | --- | --- |
 | R_p | 6.65 ± 0.14 | 6.68 | 1.00 |
-| a_p | 0.476 ± 0.044 | 0.447 | 1.01 |
+| a_p | 0.475 ± 0.043 | 0.447 | 1.01 |
 | R_n | 6.83 ± 0.23 | 6.69 | 0.99 |
 | a_n | 0.549 ± 0.028 | 0.56 | 0.38 |
 | p | 0.022 ± 0.035 | 0 | 0.06 |
 | w | 0.578 ± 0.023 | 0.6 | 0.13 |
 | k | 1.38 ± 0.21 | 1.2 | 0.49 |
 
-The truth lies on the 57% highest-posterior-density contour, which is consistent.
+The truth lies on the 56% highest-posterior-density contour, which is consistent.
 
 The radii R_p and R_n and the proton diffuseness are not constrained individually. These
 observables see the combined nucleon density, and through it mainly the surface thickness
@@ -105,7 +105,7 @@ dominated by the neutrons. a_n is constrained in combination with R_p (+0.49 cor
 a_p (−0.36) and the nucleon width w (+0.58), which smears the surface too. A neutron skin
 is not resolvable from these observables alone.
 
-The run warns that 1.6% of the posterior samples lie outside the emulator's training
+The run warns that 1.5% of the posterior samples lie outside the emulator's training
 bounds. Unconstrained parameters keep their posterior mass up to the prior edges. The Latin
 hypercube's outermost points sit about 0.25% of each range inside them.
 
