@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .errors import PocketknifeError
 from .likelihood import Problem
 
 LEVELS = ("emulator_mean", "latent", "replicate")
@@ -28,9 +29,13 @@ QUANTILES = (0.025, 0.05, 0.16, 0.5, 0.84, 0.95, 0.975)
 
 
 def _psd_sqrt(cov: np.ndarray) -> np.ndarray:
-    """Symmetric square root of (batched) PSD matrices; tiny negative eigenvalues clipped."""
-    eigval, eigvec = np.linalg.eigh(cov)
-    return eigvec * np.sqrt(np.clip(eigval, 0.0, None))[..., None, :]
+    """A square root R of (batched) PSD matrices, R R^T = cov; tiny negative eigenvalues clipped.
+
+    From the correlation matrix, which keeps it accurate for every observable, however different their sizes are."""
+    sd = np.sqrt(np.clip(np.diagonal(cov, axis1=-2, axis2=-1), 0.0, None))
+    unit = np.where(sd > 0, sd, 1.0)
+    eigval, eigvec = np.linalg.eigh(cov / (unit[..., :, None] * unit[..., None, :]))
+    return unit[..., :, None] * eigvec * np.sqrt(np.clip(eigval, 0.0, None))[..., None, :]
 
 
 @dataclass(eq=False)
@@ -74,7 +79,13 @@ def posterior_predictive(
     observable_ids,
     chunk: int = 256,
 ) -> PosteriorPredictive:
-    """Draw posterior predictive values for a random subset of posterior samples."""
+    """Draw posterior predictive values for a random subset of posterior samples.  ``observable_ids`` names the
+    observables in the order of the problem's data."""
+    observable_ids = tuple(observable_ids)
+    if len(observable_ids) != problem.data.shape[0]:
+        raise PocketknifeError(f"{len(observable_ids)} observable_ids for {problem.data.shape[0]} observables: "
+                               "observable_ids must name all of them, in the order of the data")
+    samples = problem.prior.as_points(samples)
     n_draws = min(n_draws, len(samples))
     index = np.sort(rng.choice(len(samples), size=n_draws, replace=False))
     thetas = samples[index]
@@ -91,7 +102,7 @@ def posterior_predictive(
         out["latent"][part] = latent
         out["replicate"][part] = replicate
     return PosteriorPredictive(
-        observable_ids=tuple(observable_ids),
+        observable_ids=observable_ids,
         parameters=thetas,
         draws=out,
         measurement=problem.data,

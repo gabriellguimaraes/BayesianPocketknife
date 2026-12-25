@@ -89,7 +89,7 @@ class MultiFidelitySettings(_Section):
     #: builtin: BPK's own kernel on scikit-learn (every training-noise mode).  emukit: Emukit's models
     #: (optional dependency, pip install 'emukit[gpy]'; deterministic training data only).
     implementation: Literal["builtin", "emukit"] = "builtin"
-    #: Monte Carlo samples per prediction of the nonlinear model (Emukit's n_samples).
+    #: Values of the source over which a prediction of the nonlinear model is averaged (Emukit's n_samples).
     samples: Annotated[int, Field(ge=10)] = 100
 
     @model_validator(mode="after")
@@ -388,6 +388,9 @@ class EmceeSettings(_Section):
     def _check_budget(self) -> EmceeSettings:
         if self.discard >= self.nsteps:
             raise ValueError(f"discard ({self.discard}) must be smaller than nsteps ({self.nsteps})")
+        if self.thin > self.nsteps - self.discard:
+            raise ValueError(f"thin ({self.thin}) is larger than the {self.nsteps - self.discard} steps kept after "
+                             "discard")
         if self.initialization == "optimized" and self.optimization is None:
             self.optimization = OptimizationSettings()
         if self.initialization == "prior" and self.optimization is not None:
@@ -457,7 +460,7 @@ class SensitivityConfig(_Section):
     #: fast: linearized (Fisher-information) constraints; exact: one MCMC per left-out
     #: observable group; both.
     constraints: Literal["fast", "exact", "both"] = "fast"
-    #: Parameter points (posterior or prior draws) over which the linearized information is averaged.
+    #: Parameter points (posterior or prior draws) over which the linearized posterior variances are averaged.
     constraint_points: Annotated[int, Field(ge=10)] = 200
     #: Also analyse the linearized constraints per observable (not only per group); the exact reruns
     #: are per group only.
@@ -613,8 +616,8 @@ class Config(_Section):
         return self
 
     def compared_settings(self, entry: ComparedEmulator) -> PCAGPSettings:
-        """The settings of a compared emulator: ``entry``'s changes applied to emulator.settings (ValueError if
-        they do not fit together)."""
+        """The settings of a compared emulator: ``entry``'s changes applied to emulator.settings, ``averaging`` key by
+        key and ``multifidelity`` as a whole (ValueError if they do not fit together)."""
         base = self.emulator.settings.model_dump(exclude_unset=True)
         backend = entry.backend or self.emulator.backend
         if backend != self.emulator.backend:
@@ -629,21 +632,25 @@ class Config(_Section):
         elif entry.settings.get("hyperparameters") == "averaged":
             base.pop("optimizer_restarts", None)
         try:
-            return SETTINGS_CLASSES[backend].model_validate({**base, **entry.settings})
+            return SETTINGS_CLASSES[backend].model_validate(_changed(base, entry.settings, "averaging"))
         except ValidationError as error:
             raise ValueError("; ".join(line.strip().removeprefix("(top level): ")
                                        for line in _format_validation_error(error).splitlines())) from None
 
     def closure_inference_settings(self) -> EmceeSettings:
-        """inference.settings with closure.inference applied, validated."""
+        """inference.settings with closure.inference applied (``optimization`` key by key), validated."""
         overrides = self.closure.inference
+        if "on_diagnostic_flags" in overrides:
+            raise ValueError("closure.inference.on_diagnostic_flags would have no effect: the sampler flags of the mock "
+                             "analyses are counted in the study's report. To make a study with calibration flags fail, "
+                             "set closure.on_diagnostic_flags")
         base = self.inference.settings.model_dump(exclude_unset=True)
         # An override to prior initialization cannot keep the base optimization block (it is rejected
         # with prior starts); any other override keeps it.
         if overrides.get("initialization") == "prior" and "optimization" not in overrides:
             base.pop("optimization", None)
         try:
-            return EmceeSettings.model_validate({**base, **overrides})
+            return EmceeSettings.model_validate(_changed(base, overrides, "optimization"))
         except ValidationError as error:
             raise ValueError(
                 "closure.inference (overrides of inference.settings) is invalid:\n"
@@ -683,6 +690,14 @@ class Config(_Section):
         return self.model_dump(mode="json")
 
 
+def _changed(settings: dict[str, Any], changes: dict[str, Any], section: str) -> dict[str, Any]:
+    """``settings`` with ``changes`` in their place; of the nested ``section`` only the keys that are given."""
+    changed = {**settings, **changes}
+    if isinstance(settings.get(section), dict) and isinstance(changes.get(section), dict):
+        changed[section] = {**settings[section], **changes[section]}
+    return changed
+
+
 def _format_validation_error(error: ValidationError) -> str:
     lines = []
     for item in error.errors():
@@ -695,7 +710,7 @@ def _format_validation_error(error: ValidationError) -> str:
             message = "unknown key (not part of the configuration schema)"
         elif item["type"] == "literal_error":
             message += "; other values are not supported in this version"
-        elif item["type"] == "union_tag_invalid":
+        elif item["type"] in ("union_tag_invalid", "union_tag_not_found"):
             location += ".backend"
             message = f"Input should be one of {list(SETTINGS_CLASSES)}; other values are not supported in this version"
         elif item["type"] == "missing":
@@ -736,6 +751,8 @@ def load_config(path: str | Path, output_root: str | Path | None = None) -> Conf
         data = load_yaml(path)
     except yaml.YAMLError as error:
         raise ConfigError(f"{path}: cannot parse YAML: {error}") from None
+    except OSError as error:
+        raise ConfigError(f"cannot read the configuration file: {error}") from None
     if output_root is not None and isinstance(data, dict) and isinstance(data.get("run"), dict):
         data["run"]["output_root"] = str(Path(output_root).expanduser().resolve())
     return config_from_mapping(data, path)

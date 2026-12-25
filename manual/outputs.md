@@ -25,7 +25,7 @@ The columns `q025`, `q050`, `q160`, `q500`, `q840`, `q950` and `q975` are the 2.
 
 | File | Content |
 | --- | --- |
-| `status.json` | `status`: `running`, `completed`, `failed` or `interrupted`. `failed_stage` and `error` say what went wrong. `warnings` lists every warning (`stage`, `message`). `timings_seconds`: time per stage |
+| `status.json` | `status`: `running`, `completed`, `failed` or `interrupted`. `failed_stage` and `error` say what went wrong (`failed_stage` is null if it was between two stages). `warnings` lists every warning (`stage`, `message`). `timings_seconds`: time per stage. `study`: null, or the command that wrote the directory, such as `bpk closure` |
 | `summary.md` | The report: warnings, inputs, design coverage, emulator, validation, sampler checks, posterior, comparison with the data, sensitivity, assumptions |
 | `figures/` | The figures of the report (PNG): design coverage, validation, trace, corner plot, model against measurement, sensitivity |
 | `run.log` | The log, with the traceback of an error |
@@ -35,10 +35,10 @@ The columns `q025`, `q050`, `q160`, `q500`, `q840`, `q950` and `q975` are the 2.
 | File | Content |
 | --- | --- |
 | `inference/posterior_samples.csv` | One row per posterior draw, all with the same weight. One column per parameter, then `log_prob` (log posterior, not normalized) and `log_likelihood`. emcee adds `step` and `walker` |
-| `inference/posterior_summary.csv` | One row per `parameter`: `mean`, `sd`, `q025`, `q050`, `q160`, `q500`, `q840`, `q950`, `q975`. With a truth: `truth`, `truth_percentile`, `truth_in_68`, `truth_in_95` |
-| `inference/diagnostics.json` | `flags`: what the [sampler checks](sampling.md#checks) found (empty if nothing). `effective_sample_size`: independent draws per parameter. The other keys are emcee's: `autocorrelation_time`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` |
+| `inference/posterior_summary.csv` | One row per `parameter`: `mean`, `sd`, `q025`, `q050`, `q160`, `q500`, `q840`, `q950`, `q975`. With a truth: `truth`, `truth_percentile` (the share of the draws below it, 0 to 1), `truth_in_68`, `truth_in_95` |
+| `inference/diagnostics.json` | `flags`: what the [sampler checks](sampling.md#checks) found (empty if nothing). `effective_sample_size`: how many independent draws the samples are worth, per parameter. The other keys are emcee's: `autocorrelation_time`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` |
 | `inference/settings.json` | The sampler's settings and seeds |
-| `inference/extrapolation.json` | `fraction_outside_training_bounds`: share of the posterior samples outside the range of the design (with source runs: of the target runs) |
+| `inference/extrapolation.json` | `fraction_outside_training_bounds`: share of the posterior samples outside the range of the runs that the emulator was fitted to (with source runs: of the target runs) |
 | `inference/closure.json` | With a truth: `hpd_level_of_truth`, the smallest joint highest-posterior-density region that holds the truth (0.68: the truth lies on the 68 % contour), and `inside_95_hpd` |
 | `inference/chain.h5` | The whole chain, in emcee's own format |
 
@@ -60,7 +60,7 @@ The columns `q025`, `q050`, `q160`, `q500`, `q840`, `q950` and `q975` are the 2.
 | `validation/split.csv` | The holdout split: `design_id`, `subset` (`train` or `test`) |
 | `validation/predictions.csv` | One row per held-out value: `design_id`, `observable_id`, `simulated`, `simulated_se`, `predicted_mean`, `predicted_sd`, `z` |
 | `validation/metrics_by_observable.csv` | One row per `observable_id`: `rmse`, `rmse_over_training_sd`, `rmse_over_measurement_sd`, `mean_predicted_sd`, `rms_z` and others |
-| `validation/cross_validation.csv` | One row per `design_id`: its `fold` and `likelihood_chi2_per_observable`. The largest show where the emulator fails, often at the edges of the design |
+| `validation/cross_validation.csv` | One row per `design_id`: its `fold` and `likelihood_chi2_per_observable`. The largest show where the emulator fails, often at the edges of the design. Not with `cross_validation_folds: null` |
 
 In `validation/metrics.json`:
 
@@ -71,7 +71,7 @@ In `validation/metrics.json`:
 | `truncation.energy_ratio` | The held-out error outside the retained components over its estimate |
 | `error_vs_measurement.mean_chi2_per_observable` | The emulator's error in units of the measurement covariance. Small if the emulator does not limit the analysis |
 | `cross_validation.likelihood_chi2_per_observable` | [The cross-validation check](emulator.md#the-cross-validation-check): 1 if the emulator's error is as large as the likelihood assumes. `cross_validation.excess_z`: its significance |
-| `cross_validation.emulator_inflation.factor` | [The same along the parameter directions](emulator.md#along-the-parameter-directions), as a factor on the emulator covariance. `cross_validation.emulator_inflation.factor_se`: its standard error. `cross_validation.emulator_inflation.applied`: the factor the likelihood uses |
+| `cross_validation.emulator_inflation.factor` | [The same along the parameter directions](emulator.md#along-the-parameter-directions), as a factor on the emulator covariance. `cross_validation.emulator_inflation.factor_se`: its standard error. Both are null if there is no estimate. `cross_validation.emulator_inflation.applied`: the factor the likelihood uses, 1 with `emulator_uncertainty: false` |
 | `warnings` | The validation's warnings |
 
 ### Sensitivity
@@ -81,7 +81,7 @@ In `validation/metrics.json`:
 | File | Content |
 | --- | --- |
 | `sensitivity/sobol_indices.csv` | One row per output and parameter: `kind` (`group`, `observable` or `component`), `output`, `parameter`, the first-order index `S1` and the total index `ST`, with the half-widths `S1_conf` and `ST_conf` of their 95 % intervals. With `emulator_draws`, `S1_draws_low`, `S1_draws_high`, `ST_draws_low` and `ST_draws_high`: bands from the emulator's uncertainty |
-| `sensitivity/constraints.csv` | `kind` (`all`, `group` or `observable`), `unit` (which one), `subset` (`all`, `only` this unit, or everything `without` it), `parameter`, `method` (`linearized` or `exact`), and the parameter's `sd`, `sd_over_prior_sd` and `sd_over_sd_all` |
+| `sensitivity/constraints.csv` | `kind` (`all`, `group` or `observable`), `unit` (which one), `subset` (`all`, `only` this unit, or everything `without` it), `parameter`, `method` (`linearized`, or `mcmc` for the exact constraints), and the parameter's `sd`, `sd_over_prior_sd` and `sd_over_sd_all`. With exact constraints, `sampler_flags`: what the sampler checks of that rerun found (empty if nothing) |
 | `sensitivity/derivatives.csv` | One row per `observable_id` and `parameter`: `response`, the mean derivative in measurement sd per prior sd, and `response_spread`, its sd over the points |
 | `sensitivity/observables.csv` | One row per `observable_id`: `prior_sd_over_measurement_sd` (how strongly it responds at all) and `emulator_variance_share` |
 | `sensitivity/sobol_bounds.csv` | One row per `parameter`: the range used, `lower` and `upper`, and `clipped_fraction`, the prior probability outside it |
@@ -90,12 +90,12 @@ In `validation/metrics.json`:
 
 | File | Content |
 | --- | --- |
-| `config/original.yaml` | The configuration as given |
+| `config/original.yaml` | The configuration file as given. Changes made to it in Python after loading are only in `resolved.yaml` |
 | `config/resolved.yaml` | The configuration with every default, pointing at the copies in `inputs/`. `bpk run` repeats the analysis from it |
 | `inputs/` | Copies of all input files |
 | `data/ordering.json` | The order of `parameters`, `observables` and `design_ids` in all arrays |
 | `data/observables.csv` | The observables with their metadata |
-| `provenance.json` | `inputs`: hashes of the input files. `packages`: versions of the libraries. `seeds`, `command`, `python`, `platform` and, in a git clone, `code_revision` |
+| `provenance.json` | `inputs`: hashes of the input files. `packages`: versions of the libraries, with the optional ones that were used. `seeds`, `command`, `python`, `platform` and, in a git clone, `code_revision` |
 
 ## A closure study (`bpk closure`)
 
@@ -105,21 +105,22 @@ In `validation/metrics.json`:
 | File | Content |
 | --- | --- |
 | `closure/calibration.json` | `quantities`: for each parameter and `joint`, the `coverage` at 50, 68, 90 and 95 %, `uniformity_p_value` and `verdict`; for the parameters also `mean_standardized_bias`. `binomial_band_95`: the range a calibrated study gives. `n_mocks`, `effective_mocks`, `mocks_with_sampler_flags`, `flags`. `linear`: the linear check |
-| `closure/mocks.csv` | One row per `mock`: `design_id`, `fold`, for each parameter `truth_<name>`, `mean_<name>`, `sd_<name>` and `quantile_<name>` (share of the samples below the truth), `hpd_level` (joint), `prior_weight`, `emulator_inflation` (the factor applied), `n_flags` and `flags` (of the sampler). `linear_...`: the linear check. emcee adds `tau_max`, `walker_gap_max` and `acceptance_mean` |
+| `closure/mocks.csv` | One row per `mock`, written as they finish, so that a study that is stopped keeps those it has: `design_id`, `fold`, for each parameter `truth_<name>`, `mean_<name>`, `sd_<name>` and `quantile_<name>` (share of the samples below the truth), `hpd_level` (joint), `prior_weight`, `emulator_inflation` (the factor applied), `n_flags` and `flags` (of the sampler). `linear_...`: the linear check. emcee adds `tau_max`, `walker_gap_max` and `acceptance_mean` |
 | `closure/folds.csv` | One row per `design_id`: its `fold`, `inside_prior`, and its `mock` (−1: none). Not with validation points |
-| `closure/validation_check.json`, `closure/validation_points.csv` | Only with validation points: the check of the emulator at all points jointly (`joint.factor`, `joint.factor_interval`, `applied_factor`), and per point |
+| `closure/validation_check.json`, `closure/validation_points.csv` | Only with validation points: the check of the emulator at all points jointly (`joint.factor`, null if there is no estimate, for the reason in `joint.no_estimate`; `joint.factor_interval`; `applied_factor`), and per point |
 | `closure/held_out_banks.json` | Only with held-out banks: the groups and their caveats |
 | `closure/emulator_inflation.json` | Only with `likelihood.emulator_inflation`: the factors |
 | `closure/ignored_shared_noise_error.json` | Only with noise shared between design points and `emulator_uncertainty: false`: the error the likelihood leaves out |
 
 ## A sensitivity analysis (`bpk sensitivity`)
 
-The files of `sensitivity/`, as in a run, the emulator, and `summary.md` and the others above.
+The files of `sensitivity/`, as in a run, `emulator/` (not with `--run`, which uses the run's), and `summary.md` and
+the others above. `sensitivity/info.json`: `source_run`, the run it used, or null.
 
 ## A comparison of emulators (`bpk compare-emulators`)
 
 | File | Content |
 | --- | --- |
-| `emulators.csv` | One row per `emulator`: `error` and `stated_error` (in units of each observable's spread), `factor_needed`; at validation points also `factor_joint`, with its 95 % interval `factor_joint_low` to `factor_joint_high` (0.01 or 100 is a limit of the search: the end lies there or beyond); `components`, `fit_seconds`, `predict_milliseconds`; `failed`: the reason, if it did not run |
+| `emulators.csv` | One row per `emulator`: `error`, the `noise` of the simulations that was subtracted from it, and `stated_error` (in units of each observable's spread). `error` is empty if nothing was left. `factor_needed`, empty if there is no estimate; at validation points also `factor_joint`, likewise, with its 95 % interval `factor_joint_low` to `factor_joint_high` (0.01 or 100 is a limit of the search: the end lies there or beyond); `components`, `fit_seconds`, `predict_milliseconds`; `failed`: the reason, if it did not run |
 | `comparison.json` | The same with every emulator's full settings, and how they were judged |
 | `figures/emulators.png` | The table as a figure |

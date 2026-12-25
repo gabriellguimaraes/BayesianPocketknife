@@ -7,17 +7,16 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import matplotlib
+import corner
+import numpy as np
+import pandas as pd
+from matplotlib.patches import Rectangle
+from scipy import stats
 
-matplotlib.use("Agg")
-import corner  # noqa: E402
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
-from scipy import stats  # noqa: E402
-
-from .emulator import single_best_run  # noqa: E402
-from .validation import inflation_text  # noqa: E402
+from ._figures import drawn, new_figure, save, subplots
+from .emulator import single_best_run
+from .inference import significant_digits
+from .validation import inflation_text
 
 if TYPE_CHECKING:
     from .runner import RunRecord
@@ -219,12 +218,6 @@ def _label(parameter) -> str:
     return f"{parameter.label} [{parameter.unit}]" if parameter.unit else parameter.label
 
 
-def _save(fig, path: Path) -> str:
-    fig.savefig(path, dpi=120, bbox_inches="tight")
-    plt.close(fig)
-    return path.name
-
-
 # --------------------------------------------------------------------------- figures
 
 
@@ -238,7 +231,7 @@ def plot_design(record: RunRecord, path: Path) -> str:
     if truth is not None:
         truth = truth[dataset.emulated_index]
     size = max(p - 1, 1)
-    fig, axes = plt.subplots(size, size, figsize=(3.2 * size + 0.8, 3.2 * size), squeeze=False)
+    fig, axes = subplots(size, size, figsize=(3.2 * size + 0.8, 3.2 * size), squeeze=False)
     if p == 1:
         ax = axes[0, 0]
         x = dataset.design[:, 0]
@@ -250,7 +243,7 @@ def plot_design(record: RunRecord, path: Path) -> str:
         ax.set_yticks([])
         ax.set_xlabel(_label(parameters[0]))
         ax.legend(fontsize=8)
-        return _save(fig, path)
+        return save(fig, path)
     for i in range(1, p):
         for j in range(p - 1):
             ax = axes[i - 1, j]
@@ -258,8 +251,8 @@ def plot_design(record: RunRecord, path: Path) -> str:
                 ax.axis("off")
                 continue
             px, py = parameters[j], parameters[i]
-            ax.add_patch(plt.Rectangle((px.lower, py.lower), px.width, py.width, fill=False, ls="--",
-                                       color="0.5", label="prior support"))
+            ax.add_patch(Rectangle((px.lower, py.lower), px.width, py.width, fill=False, ls="--",
+                                   color="0.5", label="prior support"))
             ax.plot(dataset.design[~is_test, j], dataset.design[~is_test, i], "o", ms=3, label="training")
             ax.plot(dataset.design[is_test, j], dataset.design[is_test, i], "x", ms=6, label="held out")
             if truth is not None:
@@ -271,7 +264,7 @@ def plot_design(record: RunRecord, path: Path) -> str:
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(handles, labels, fontsize=8, loc="center left", bbox_to_anchor=(1.0, 0.5))
     fig.suptitle("Design points and prior support")
-    return _save(fig, path)
+    return save(fig, path)
 
 
 def plot_validation(record: RunRecord, path: Path) -> str:
@@ -280,7 +273,7 @@ def plot_validation(record: RunRecord, path: Path) -> str:
     m = len(result.test.observable_ids)
     ncols = math.ceil(math.sqrt(m + 1))
     nrows = math.ceil((m + 1) / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(2.8 * ncols, 2.6 * nrows), squeeze=False)
+    fig, axes = subplots(nrows, ncols, figsize=(2.8 * ncols, 2.6 * nrows), squeeze=False)
     flat = axes.ravel()
     sd, se = result.prediction.sd, result.target_se
     included = result.prediction_includes_target_noise
@@ -310,13 +303,13 @@ def plot_validation(record: RunRecord, path: Path) -> str:
     fig.supxlabel("simulated", fontsize=9)
     fig.supylabel("predicted", fontsize=9)
     fig.tight_layout()
-    return _save(fig, path)
+    return save(fig, path)
 
 
 def plot_trace(record: RunRecord, path: Path) -> str:
     result, dataset = record.inference, record.dataset
     p = dataset.n_parameter
-    fig, axes = plt.subplots(p + 1, 1, figsize=(8, 1.8 * (p + 1)), sharex=True, squeeze=False)
+    fig, axes = subplots(p + 1, 1, figsize=(8, 1.8 * (p + 1)), sharex=True, squeeze=False)
     for j, parameter in enumerate(dataset.parameters):
         ax = axes[j, 0]
         ax.plot(result.chain[:, :, j], color="k", alpha=0.15, lw=0.4)
@@ -334,7 +327,15 @@ def plot_trace(record: RunRecord, path: Path) -> str:
     axes[p, 0].set_ylabel("log posterior\n(post-burn-in range)")
     axes[p, 0].set_xlabel("step (red line: end of discarded burn-in)")
     fig.suptitle("emcee walker traces")
-    return _save(fig, path)
+    return save(fig, path)
+
+
+def _math_number(x: float, digits: int) -> str:
+    """``x`` with ``digits`` significant digits for a formula: 0.050, 1235, but 1.2 x 10^-5."""
+    if x == 0 or 1e-4 <= abs(x) < 1e6:
+        return f"{x:.{0 if x == 0 else max(0, digits - 1 - math.floor(math.log10(abs(x))))}f}"
+    mantissa, exponent = f"{x:.{digits - 1}e}".split("e")
+    return rf"{mantissa} \times 10^{{{int(exponent)}}}"
 
 
 def plot_corner(record: RunRecord, path: Path) -> str:
@@ -343,22 +344,26 @@ def plot_corner(record: RunRecord, path: Path) -> str:
     size = 2.8 * dataset.n_parameter + 1.2
     fig = corner.corner(
         samples,
-        fig=plt.figure(figsize=(size, size)),
-        title_kwargs={"fontsize": 9},
+        fig=new_figure(figsize=(size, size)),
         label_kwargs={"fontsize": 9},
         labels=[_label(p) for p in dataset.parameters],
-        titles=list(dataset.parameter_names),  # short names: long labels overlap neighbouring panels
         # corner cannot draw truth lines on a single panel: with one parameter the line is added below.
         truths=dataset.truth_vector() if dataset.n_parameter > 1 else None,
         truth_color="C3",
         quantiles=[0.16, 0.5, 0.84],
-        show_titles=True,
-        title_fmt=".3g",
     )
+    # Not corner's own titles: they have a fixed number of digits, whatever the width.  Names, as the long labels
+    # overlap the neighbouring panels.
+    for i, (name, x) in enumerate(zip(dataset.parameter_names, samples.T)):
+        low, middle, high = np.quantile(x, [0.16, 0.5, 0.84])
+        value = _math_number(middle, significant_digits(middle, min(middle - low, high - middle), 3))
+        fig.axes[i * (dataset.n_parameter + 1)].set_title(
+            f"{name} = ${{{value}}}_{{-{_math_number(middle - low, 2)}}}^{{+{_math_number(high - middle, 2)}}}$",
+            fontsize=9)
     if dataset.truth is not None and dataset.n_parameter == 1:
         fig.axes[0].axvline(dataset.truth_vector()[0], color="C3")
     fig.suptitle("Posterior" + (" (red: truth)" if dataset.truth else ""), y=1.04)
-    return _save(fig, path)
+    return save(fig, path)
 
 
 def plot_model_vs_measurement(record: RunRecord, path: Path) -> str:
@@ -369,12 +374,12 @@ def plot_model_vs_measurement(record: RunRecord, path: Path) -> str:
     members = {g: [o for o, h in zip(observables["observable_id"], group_of) if h == g] for g in groups}
     if len(groups) <= 4:
         ratios = [max(len(members[g]), 2) for g in groups]
-        fig, axes = plt.subplots(1, len(groups), figsize=(min(0.6 * sum(ratios) + 2.5, 24), 4.0),
+        fig, axes = subplots(1, len(groups), figsize=(min(0.6 * sum(ratios) + 2.5, 24), 4.0),
                                  gridspec_kw={"width_ratios": ratios}, squeeze=False)
     else:
         ncols = 3
         nrows = math.ceil(len(groups) / ncols)
-        fig, axes = plt.subplots(nrows, ncols, figsize=(15, 3.8 * nrows), squeeze=False)
+        fig, axes = subplots(nrows, ncols, figsize=(15, 3.8 * nrows), squeeze=False)
     levels = {lv: table[table["level"] == lv].set_index("observable_id") for lv in
               ("emulator_mean", "latent", "replicate")}
     for ax, group in zip(axes.ravel(), groups):
@@ -395,19 +400,20 @@ def plot_model_vs_measurement(record: RunRecord, path: Path) -> str:
     fig.legend(handles, labels, fontsize=8, loc="upper center", ncol=4, bbox_to_anchor=(0.5, 0.0))
     fig.suptitle("Posterior predictive vs measurement")
     fig.tight_layout()
-    return _save(fig, path)
+    return save(fig, path)
 
 
 def make_figures(record: RunRecord) -> list[str]:
     directory = record.run_dir / "figures"
     directory.mkdir(exist_ok=True)
-    return [
-        plot_design(record, directory / "design_coverage.png"),
-        plot_validation(record, directory / "validation.png"),
-        plot_trace(record, directory / "trace.png"),
-        plot_corner(record, directory / "corner.png"),
-        plot_model_vs_measurement(record, directory / "model_vs_measurement.png"),
+    figures = [
+        drawn(plot_design, record, directory / "design_coverage.png"),
+        drawn(plot_validation, record, directory / "validation.png"),
+        drawn(plot_trace, record, directory / "trace.png"),
+        drawn(plot_corner, record, directory / "corner.png"),
+        drawn(plot_model_vs_measurement, record, directory / "model_vs_measurement.png"),
     ]
+    return [name for name in figures if name is not None]
 
 
 # --------------------------------------------------------------------------- summary
@@ -425,6 +431,11 @@ def _fmt(value: Any, digits: int = 4) -> str:
             return "n/a" if np.isnan(value) else str(value)
         return f"{value:.{digits}g}"
     return str(value)
+
+
+def _with_sd(value: float, sd: float, digits: int = 4) -> str:
+    """``value`` with at least ``digits`` significant digits, and as many as show two digits of its ``sd``."""
+    return _fmt(float(value), significant_digits(value, sd, digits))
 
 
 def markdown_table(frame: pd.DataFrame, digits: int = 4) -> str:
@@ -481,11 +492,15 @@ def _section_coverage(record: RunRecord) -> list[str]:
     if record.coverage is None:
         return []
     c = record.coverage
+
+    def limits(low: float, high: float) -> str:
+        return f"[{_with_sd(low, high - low)}, {_with_sd(high, high - low)}]"
+
     rows = [
         {
             "parameter": name,
-            "prior": v.get("distribution") or f"[{_fmt(v['prior'][0])}, {_fmt(v['prior'][1])}]",
-            "design range": f"[{_fmt(v['design_range'][0])}, {_fmt(v['design_range'][1])}]",
+            "prior": v.get("distribution") or limits(*v["prior"]),
+            "design range": limits(*v["design_range"]),
             "prior fraction uncovered": v["prior_fraction_below_design"] + v["prior_fraction_above_design"],
         }
         for name, v in c["per_parameter"].items()
@@ -542,6 +557,9 @@ def _section_emulator(record: RunRecord) -> list[str]:
                                   ranges("source_share_of_target_variance")))) + "."
                if None not in mf["rho"] else "")
         )
+        if absent := mf.get("parameters_absent_from_source"):
+            lines += ["", f"The source model does not have {', '.join(f'`{name}`' for name in absent)} (its runs give one "
+                      "value for it, far from the design): the effect is learned from the target runs alone."]
         rescale = mf.get("source_output_rescale")
         if rescale:
             lines.append("")
@@ -642,10 +660,13 @@ def _section_emulator(record: RunRecord) -> list[str]:
         rows.append(row)
         notes += gp.get("notes", [])
     if alone := [str(gp["component"]) for gp in meta["gaussian_processes"] if single_best_run(gp.get("optimizer_runs"))]:
+        nonlinear = bool(mf) and mf["model"] == "nonlinear"
         notes.append(
             f"for {len(alone)} of the {len(rows)} components ({', '.join(alone)}) only one optimizer run reached the best "
-            "hyperparameters found. That is common, and seldom means that a much better fit was missed; more "
-            "emulator.settings.optimizer_restarts would tell")
+            "hyperparameters found. That is common" + (" with the nonlinear model, whose fits often miss a somewhat "
+                                                       "better one" if nonlinear else
+                                                       ", and seldom means that a much better fit was missed")
+            + "; more emulator.settings.optimizer_restarts would tell")
     lines += ["", markdown_table(pd.DataFrame(rows), 4), ""]
     lines += [f"- Note: {note}." for note in notes]
     return lines + ([""] if notes else [])
@@ -742,6 +763,9 @@ def _section_validation(record: RunRecord) -> list[str]:
                "check with `bpk closure`.**")
         )
         inflation = cv.get("emulator_inflation") or {}
+        if inflation.get("no_estimate") and inflation["setting"] == "cross_validated":
+            lines.append(f"- Cross-validated emulator-covariance inflation: no estimate, so the factor applied is "
+                         f"{_fmt(inflation['applied'], 3)}: {inflation['no_estimate']}")
         if inflation.get("factor") is not None:
             se = inflation.get("factor_se")
             per_fold = ", ".join(inflation_text(f, ".2g") for f in inflation.get("per_fold", []))
@@ -855,7 +879,7 @@ def _section_inference(record: RunRecord) -> list[str]:
     lines.append("")
     for resume in diag.get("resumes", []):
         lines.append(
-            f"The chain was interrupted and continued from step {resume['from_step']} to {resume['to_step']}, from "
+            f"The chain was continued from step {resume['from_step']} to {resume['to_step']}, from "
             "the saved walker positions, log posteriors and random state, as an uninterrupted chain would continue. "
             f"The log posterior recomputed at the restart agreed with the stored values to "
             f"{resume['log_posterior_max_abs_difference']:.2g} nats."
@@ -869,7 +893,10 @@ def _section_inference(record: RunRecord) -> list[str]:
     columns = ["parameter", "mean", "sd", "q025", "q500", "q975"]
     if record.dataset.truth is not None:
         columns += ["truth", "truth_percentile", "truth_in_68", "truth_in_95"]
-    lines += ["### Posterior", "", markdown_table(summary[columns], 4), ""]
+    shown = summary[columns].astype(object)
+    for name in {"mean", "q025", "q500", "q975", "truth"} & set(columns):
+        shown[name] = [_with_sd(value, sd) for value, sd in zip(summary[name], summary["sd"])]
+    lines += ["### Posterior", "", markdown_table(shown, 4), ""]
     if record.closure is not None:
         level = record.closure["hpd_level_of_truth"]
         verdict = "consistent" if record.closure["inside_95_hpd"] else "**not consistent**"
@@ -889,14 +916,18 @@ def _section_predictive(record: RunRecord) -> list[str]:
     table = record.predictive.summary_table()
     latent = table[table["level"] == "latent"].set_index("observable_id")
     replicate = table[table["level"] == "replicate"].set_index("observable_id")
+
+    def intervals(level: pd.DataFrame) -> list[str]:
+        return [f"[{_with_sd(a, sd)}, {_with_sd(b, sd)}]" for a, b, sd in zip(level["q050"], level["q950"], level["sd"])]
+
     rows = pd.DataFrame(
         {
             "observable": latent.index,
-            "measured": latent["measured"].to_numpy(),
+            "measured": [_with_sd(v, sd) for v, sd in zip(latent["measured"], latent["measurement_sd"])],
             "measurement sd": latent["measurement_sd"].to_numpy(),
-            "simulator output median": latent["q500"].to_numpy(),
-            "simulator output 90%": [f"[{_fmt(a)}, {_fmt(b)}]" for a, b in zip(latent["q050"], latent["q950"])],
-            "new measurement 90%": [f"[{_fmt(a)}, {_fmt(b)}]" for a, b in zip(replicate["q050"], replicate["q950"])],
+            "simulator output median": [_with_sd(v, sd) for v, sd in zip(latent["q500"], latent["sd"])],
+            "simulator output 90%": intervals(latent),
+            "new measurement 90%": intervals(replicate),
         }
     )
     lines = ["## Posterior predictive", ""]
@@ -929,10 +960,9 @@ def write_summary(record: RunRecord) -> Path:
     lines.append(f"- Run directory: `{record.run_dir}`")
     lines.append(f"- Started: {record.started}; finished: {record.finished or 'n/a'}")
     if record.status == "interrupted":
-        lines.append(f"- Stopped in stage `{record.failed_stage}` ({record.error}); "
-                     + continue_hint(record.run_dir))
+        lines.append(f"- Stopped {record.stopped_where} ({record.error}); " + continue_hint(record.run_dir))
     elif record.error:
-        lines.append(f"- Failed stage: `{record.failed_stage}`; error: `{record.error}` (see `run.log`)")
+        lines.append(f"- Failed {record.stopped_where}; error: `{record.error}` (see `run.log`)")
     for entry in record.resumed:
         lines.append(f"- Resumed {entry['at']} (was {entry['previous_status']}"
                      + (f" in stage `{entry['previous_failed_stage']}`" if entry.get("previous_failed_stage") else "")
@@ -968,5 +998,5 @@ def write_summary(record: RunRecord) -> Path:
     if record.figures:
         lines += ["## Figures", ""] + [f"![{name}](figures/{name})" for name in record.figures] + [""]
     path = record.run_dir / "summary.md"
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8")
     return path

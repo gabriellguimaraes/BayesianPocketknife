@@ -582,3 +582,35 @@ def test_per_point_correlation_pipeline_runs(example_dir, toy, tmp_path):
     assert "one matrix per design point" in (record.run_dir / "summary.md").read_text()
     metadata = (record.run_dir / "emulator" / "metadata.json").read_text()
     assert "per-design-point matrices" in metadata and '"shared_by_all_design_points": false' in metadata
+
+
+def test_proportional_observables_have_a_correlation_of_one(example_dir, toy):
+    """cov / (sd sd') of two observables that are multiples of each other is 1.0000000000000002 as often as 1."""
+    _add_se_column(example_dir, toy)
+    edit_yaml(example_dir / "config.yaml", _set_correlated)
+    rng = np.random.default_rng(0)
+    factor = rng.normal(size=(9, 30))
+    factor[6] = 1.7 * factor[5]
+    cov = factor @ factor.T
+    sd = np.sqrt(np.diag(cov))
+    corr = cov / np.outer(sd, sd)
+    corr[5, 6] = corr[6, 5] = 1 + 4e-16
+    np.fill_diagonal(corr, 1.0)
+    _write_correlation(example_dir, corr)
+    loaded = load_dataset(load_config(example_dir / "config.yaml")).simulation_corr
+    assert loaded.max() == 1.0 and loaded[5, 6] == 1.0
+    corr[5, 6] = corr[6, 5] = 1 + 1e-6
+    _write_correlation(example_dir, corr)
+    with pytest.raises(InputError, match=r"is 1\.000001, outside \[-1, 1\]"):
+        load_dataset(load_config(example_dir / "config.yaml"))
+
+
+def test_a_rounded_semidefinite_correlation_asks_for_more_digits(example_dir, toy):
+    _add_se_column(example_dir, toy)
+    edit_yaml(example_dir / "config.yaml", _set_correlated)
+    corr = np.corrcoef(np.random.default_rng(1).normal(size=(9, 5)))  # fewer samples than observables: rank 4
+    _write_correlation(example_dir, np.round(corr, 6))
+    with pytest.raises(InputError, match="not positive semidefinite.*at least 10 digits"):
+        load_dataset(load_config(example_dir / "config.yaml"))
+    _write_correlation(example_dir, np.round(corr, 10))
+    load_dataset(load_config(example_dir / "config.yaml"))

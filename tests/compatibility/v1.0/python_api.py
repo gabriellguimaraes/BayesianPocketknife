@@ -68,7 +68,7 @@ np.testing.assert_allclose(bpk.load_emulator("my_emulator").predict([[0.3, 1.0]]
 
 prior = bpk.Prior.from_parameters(data.parameters)
 problem = bpk.Problem(prior, emulator, data.measurement, data.measurement_cov, emulator_uncertainty=True,
-                      emulator_inflation=1.2, scale_powers=data.scale_powers)
+                      emulator_inflation=1.2, scale_powers=data.scale_powers, observable_ids=data.observable_ids)
 at = problem.predict([[0.3, 1.0]])
 np.testing.assert_allclose(at.cov, 1.2 * prediction.cov[:1])
 np.testing.assert_allclose(problem.log_likelihood([[0.3, 1.0]]),

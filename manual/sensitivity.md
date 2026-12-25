@@ -26,7 +26,7 @@ Sobol indices answer this:
   - `observables.csv`, which gives each observable's prior spread over its measurement sd
     (how strongly it responds at all) and its emulator-variance share.
 - **Emulator uncertainty.** With `emulator_draws: 20`, the indices are recomputed on joint
-  draws of the emulator's GP functions, giving emulator-uncertainty bands. This costs about
+  draws of the emulator's GP functions, giving emulator-uncertainty bands about the index. This costs about
   10 s per 20 draws at 2,000 points on TRENTo.
 - **How many samples.** The default of 4096 (`samples`) makes the indices' own error small. With fewer
   than 32 the confidence intervals are too narrow, so BPK refuses that.
@@ -35,9 +35,10 @@ Sobol indices answer this:
 
 `sensitivity.constraints` chooses how this is computed:
 - **`fast` (default).**
-  - **How.** A linearized Gaussian (Fisher-information) approximation averaged over 200
-    posterior draws. It uses the full likelihood covariance, including correlations between
-    groups.
+  - **How.** At each of 200 posterior draws (`constraint_points`), a linearized Gaussian
+    (Fisher-information) approximation gives the posterior for data from there. The variances of the
+    parameters are averaged over the draws. It uses the full likelihood covariance, including
+    correlations between groups.
   - **What it reports per observable group:**
     - the sd of each parameter with the group *alone*, over the prior sd (small: the group
       constrains it);
@@ -47,7 +48,8 @@ Sobol indices answer this:
     near 1 mean the approximation holds.
 - **`exact`.** Reruns the inference once per left-out group; `both` runs both methods. The
   reruns always start from optimized walker positions, because leaving observables out moves
-  and widens the posterior.
+  and widens the posterior. If a rerun fails the [sampler checks](sampling.md#checks), BPK warns, and
+  the tables and the figure mark the group with (!).
 - **Per observable.** With `by_observable: true` (default), each observable is also analysed
   on its own in the linearized method.
 
@@ -64,8 +66,9 @@ A parameter can matter little for the observables' variance and still be constra
 - **Sobol indices:** over the prior, the variance of every group is dominated by `p` and
   `w`. The neutron diffuseness `a_n` has a total index of only 0.03.
 - **Constraints:** once the data pin down `p` and `w`, `a_n` is still constrained to 0.38 of
-  its prior width, almost entirely through `mean_S`. Without `mean_S` its sd grows 1.7×.
-- **Agreement:** here the linearized and exact results agree to within 0.05.
+  its prior width. No group does that alone: the best, `eps3`, leaves 0.72. But without `mean_S`, which
+  alone leaves 0.94, its sd grows 1.7×.
+- **Agreement:** here the ratios without a group agree between the two methods to within 10 %.
 
 ## Commands and files
 

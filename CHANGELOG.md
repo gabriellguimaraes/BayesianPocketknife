@@ -12,6 +12,28 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
   times as many steps. `de` needs nwalkers ≥ 2 (n_parameter + 1); a configuration with fewer walkers and without
   `moves` is refused with that message.
 
+**Corrected numbers.** These were wrong and are now right, so an analysis that uses them gives other results:
+- *Linearized constraints* (`sensitivity.constraints: fast`): the tables could claim that the data constrain a parameter
+  several times better than they do, most of all in `bpk sensitivity CONFIG`, before there are data. BPK averaged the
+  information over the points; now it averages the variances that the information gives.
+- *Their derivatives* were wrong for a parameter whose limits lie far outside its prior.
+- *surmise's PCGP on noisy runs* stated the noise of a new run as an error of the emulator. Posteriors were up to twice
+  too wide.
+- *Emukit's nonlinear model* had its mean shifted by up to 0.3 of its error bar, by the same amount at every point. Fits
+  with a parameter that is constant over the source runs could fail badly.
+- *Averaged hyperparameters with source runs:* a walker left in a region of low probability could make the emulator's
+  error several times too large. Such walkers are now found and moved.
+- *Source runs with a constant parameter:* a placeholder such as -999 spoiled the emulator; the source's part now leaves
+  that parameter out. And the cross-validation did not leave out the source run at a held-out point, so its error looked
+  far too small.
+- *The inflation factor*, cross-validated or at validation points, could be 100 where 1 is right, with a scale parameter
+  and few, noisy runs. Now the factor nearest to 1 is taken, or none if the data do not fix it.
+- *Closure studies at validation points* could call healthy posteriors biased.
+- *The bands of the Sobol indices* (`emulator_draws`) included the sampling error of a smaller sample.
+- *Posterior predictive bands* were wrong for observables whose numbers are very much smaller than those of the others.
+- *Normal priors* that are almost flat between their limits had a wrong standard deviation in the tables.
+- *The effective sample size* did not take `thin` into account.
+
 **New**
 - After the sampling, BPK checks whether the walkers missed a separate mode of the posterior that the optimizer had
   found.
@@ -21,8 +43,14 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
   [citation entry](CITATION.cff).
 - `bpk.SamplerResult`: what the result of every sampler has, so that code need not depend on emcee.
 - Tested on Python 3.10 to 3.14, with the oldest and the newest versions of the libraries. The oldest scikit-learn is
-  1.4.2, matplotlib 3.8.4 and corner 2.2.1.
+  1.4.2, matplotlib 3.8.4, corner 2.2.1 and joblib 1.4.
 - Every later version is tested with [stored configurations](tests/compatibility/README.md) of this one.
+- New warnings: validation points that repeat design points; a scale parameter whose prior or posterior is far from 1; a
+  measurement covariance that is nearly singular; `thin` that leaves few draws; exact constraints from a chain that
+  failed its checks.
+- `bpk compare-emulators` gives the simulations' `noise` beside the error, and says `below the noise` where it gave an
+  error of 0.
+- `status.json` has `study`, the command that wrote the directory, unless that was `bpk run`.
 
 **Changed**
 - The mean acceptance is flagged below 0.02 instead of 0.1, which was a false alarm for healthy chains with
@@ -37,7 +65,15 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
   - in `sensitivity`, fewer than 32 `samples` or `draw_samples`, and `emulator_draws: 1`;
   - `predictions.posterior_draws: 1`;
   - more `averaging.draws` than the chain has samples;
-  - an infinite `weight` of a move or `window` of the optimized start.
+  - an infinite `weight` of a move or `window` of the optimized start;
+  - a measurement covariance that is singular up to rounding. Some of these passed, and gave a far too narrow posterior;
+  - an observable whose simulated values vary only by rounding, and a group with a space at the beginning or end;
+  - a holdout or folds that leave runs in which a parameter or an observable does not vary: now by `bpk validate`, not
+    during the run;
+  - `closure.inference.on_diagnostic_flags`, which had no effect: set `closure.on_diagnostic_flags`;
+  - in Python: a `Problem` whose covariance is not symmetric, or whose parameters, observables or number of data do not
+    fit the emulator; too few `observable_ids` for `posterior_predictive`; a `thin` that keeps nothing; and a
+    `Distribution` with parameters that its kind does not have.
 - Input files: a CSV row with more fields than the header is refused, usually a comma without quotes. So is a group of
   some observables called `all`, or called like an observable without a group. For a file that is not UTF-8 the message
   says so.
@@ -54,6 +90,26 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
   exit code 4.
 - `bpk sensitivity config.yaml --exact` is refused at once, not after fitting the emulator.
 - An observable called `NA` or `null` lost its name in a resumed run, and a `|` in a name broke the summary's tables.
+- Stranded walkers are found even if they are more than half of all.
+- A compared emulator that changes one key of `averaging` keeps the others, and so do changes of `optimization` for the
+  mocks of a closure study.
+- Stopping and resuming:
+  - Ctrl-C and SIGTERM are no longer lost while figures are drawn, work while the inputs are read, and are reported with
+    the stage after which the run stopped. A second one no longer keeps the state from being written.
+  - A run stopped while it wrote a file, a run with a name like `1e6`, `bpk resume ..` from inside a run directory, and a
+    chain file damaged by a full disk are handled, or explained in the message.
+  - A closure study that is stopped or fails keeps the mocks it has finished.
+- Closure studies with held-out banks no longer depend on `--jobs`.
+- The report:
+  - Values are printed with the digits that their standard deviation needs.
+  - A label that Matplotlib cannot draw no longer ends the run: the figure shows it as it is written, with a warning.
+  - With more than 10 parameters the curves of a figure have different styles.
+  - The summary is written in UTF-8 whatever the system's language settings.
+- In Python: BPK no longer changes Matplotlib's back end or closes your figures, and changing a result or an array that
+  you gave does not change other results.
+- YAML files: a value that overrides one of a merged block (`<<`) is no longer called a duplicate.
+- Clearer messages for damaged or incomplete files, an output folder that cannot be created, a prior outside the design's
+  range, and correlation matrices that were rounded.
 
 ## 0.13.0 (2026-12-24)
 

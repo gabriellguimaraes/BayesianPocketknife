@@ -1,4 +1,4 @@
-# surmise's emulator for noisy runs.
+# surmise's emulator for noisy runs, with so few components that the truncation error counts.
 schema_version: 1
 run: {name: surmise_pcsk, seed: 19}
 inputs:
@@ -9,7 +9,7 @@ inputs:
   measurements: inputs/measurements.csv
 emulator:
   backend: surmise
-  settings: {method: PCSK, pca_components: 3, training_noise: independent_standard_errors, truncation_error: training_residual}
+  settings: {method: PCSK, pca_components: 2, training_noise: independent_standard_errors, truncation_error: training_residual}
 validation: {fraction: 0.2, seed: 18}
 likelihood: {measurement_covariance: diagonal_from_standard_errors}
 inference:

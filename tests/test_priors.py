@@ -14,6 +14,7 @@ from bayesian_pocketknife.closure import _weighted_ks, calibration_summary, desi
 from bayesian_pocketknife.config import load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import Prediction
+from bayesian_pocketknife.errors import PocketknifeError
 from bayesian_pocketknife.inference import optimized_start, run_emcee
 from bayesian_pocketknife.likelihood import Problem
 from bayesian_pocketknife.priors import Distribution, Prior, UniformPrior
@@ -388,3 +389,63 @@ def test_run_and_closure_with_non_uniform_priors(example_dir, tmp_path):
     assert calibration["effective_mocks"] < 8 and calibration["weighting"] is not None
     assert calibration["weighting"]["uneven_parameters"] == []
     assert "spread evenly over the prior's range" in (closure.run_dir / "summary.md").read_text()
+
+
+@pytest.mark.parametrize("mean, sd", [(0.5, 1e3), (0.5, 1e6), (0.0, 1e5), (0.0, 1e6), (3e5, 1e6), (0.5, 1e9)])
+def test_an_almost_flat_normal_prior_is_uniform(mean, sd):
+    """scipy's variance of such a prior is a difference of nearly equal numbers: 8.9 instead of 0.29, or not a number."""
+    flat, uniform = Distribution("normal", {"mean": mean, "sd": sd}, 0.0, 1.0), Distribution.uniform(0, 1)
+    assert flat.sd == pytest.approx(uniform.sd, rel=1e-3) and flat.mean == pytest.approx(0.5, abs=1e-3)
+    a, b = flat.search_bounds
+    assert flat.search_spread == pytest.approx(b - a, rel=1e-3)
+    problem = Problem(Prior(["t"], [flat]), Identity(), np.array([0.4]), np.array([[0.05**2]]))
+    positions, info = optimized_start(problem, 16, np.random.default_rng(0))
+    assert info["optima"][0]["position"]["t"] == pytest.approx(0.4, abs=1e-4)
+    assert all(optimum["converged"] for optimum in info["optima"])
+    assert positions[:, 0].std() < 0.05
+
+
+def test_the_moments_agree_where_the_two_formulas_meet():
+    for lower in (-1.0, 0.0, 2.0, 30.0):
+        below, above = (Distribution("normal", {"mean": 0.0, "sd": 1.0}, lower, lower + width) for width in (0.00999, 0.01001))
+        assert above.sd / below.sd == pytest.approx(0.01001 / 0.00999, rel=1e-4)
+        assert above.mean - lower == pytest.approx((below.mean - lower) * 0.01001 / 0.00999, rel=1e-3)
+
+
+def test_a_lognormal_prior_needs_no_bound():
+    free = Distribution("lognormal", {"median": 1.0, "sigma": 0.1})
+    assert free == LOGNORMAL and free.lower == 0.0 and not free.truncated
+
+
+@pytest.mark.parametrize("kind, params", [
+    ("normal", {"mean": 0, "sd": 1, "maximum": 2}), ("normal", {"mean": 0}), ("normal", {"mu": 0, "sigma": 1}),
+    ("lognormal", {"mean": 1, "sd": 0.1}), ("uniform", {"minimum": 0, "maximum": 1}),
+])
+def test_unknown_or_missing_prior_parameters_are_refused(kind, params):
+    with pytest.raises(ValueError, match="its bounds are the arguments lower and upper"):
+        Distribution(kind, params, 0.0, 1.0)
+
+
+def test_priors_do_not_share_the_callers_dict():
+    settings = {"median": 1.0, "sigma": 0.05}
+    first = Distribution("lognormal", settings)
+    expected = first.logpdf(1.1)
+    settings["median"] = 0.6
+    second = Distribution("lognormal", settings)
+    assert first.logpdf(1.1) == expected and first.describe() == "lognormal(median 1, sigma 0.05)"
+    assert second.params["median"] == 0.6
+
+
+def test_points_are_read_by_name_from_a_table():
+    prior = Prior(["a", "b"], [TRUNCATED_NORMAL, LOGNORMAL])
+    points = prior.sample(np.random.default_rng(3), 5)
+    table = pd.DataFrame({"step": 1.0, "b": points[:, 1], "a": points[:, 0]})
+    np.testing.assert_array_equal(prior.as_points(table), points)
+    np.testing.assert_array_equal(prior.log_prob(table), prior.log_prob(points))
+    with pytest.raises(PocketknifeError, match=r"lack parameter column\(s\) \['b'\]"):
+        prior.log_prob(table[["a"]])
+    for wrong in (np.zeros((5, 3)), np.zeros(3), np.zeros((2, 2, 2))):
+        with pytest.raises(PocketknifeError, match=r"must have shape \(n_point, 2\)"):
+            prior.log_prob(wrong)
+    with pytest.raises(PocketknifeError, match=r"must have shape \(n_point, 1\)"):  # five points, not one
+        Prior(["t"], [LOGNORMAL]).log_prob(np.linspace(0.8, 1.2, 5))

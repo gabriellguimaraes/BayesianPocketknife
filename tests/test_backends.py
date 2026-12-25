@@ -7,6 +7,7 @@ import warnings
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern
@@ -463,7 +464,7 @@ def test_a_run_with_each_emulator(example_dir, emulator, library):
 
 @pytest.mark.parametrize("settings, text", [
     ({"method": "PCSK"}, "times a factor fitted with it"),
-    ({"method": "PCGP", "ignore_training_noise": True}, "left out: the noisy runs are fitted as if they were exact"),
+    ({"method": "PCGP", "ignore_training_noise": True}, "fits one noise level of its own"),
 ])
 def test_the_summary_states_surmises_treatment_of_the_noise(settings, text, tmp_path):
     pytest.importorskip("surmise")
@@ -519,9 +520,13 @@ def test_compare_emulators(example_dir, capsys):
                                        data.scale_powers)
     assert rows["as configured"]["factor_needed"] == pytest.approx(factor)
     assert rows["averaged"]["error"] == pytest.approx(rows["as configured"]["error"], rel=0.3)
+    assert rows["as configured"]["noise"] == 0
+    # The versions of all the libraries that were to be fitted, not only of the configured one.
+    assert {"GPy", "surmise", "scikit-learn"} <= set(json.loads((run_dir / "provenance.json").read_text())["packages"])
     assert (run_dir / "figures" / "emulators.png").stat().st_size > 0
     summary = (run_dir / "summary.md").read_text()
     assert "## Not compared" in summary and "| averaged |" in summary
+    assert "noise" not in summary and "this comparison's own" not in summary
 
 
 def test_the_standard_list_names_the_configured_emulator_once(monkeypatch):
@@ -624,7 +629,7 @@ def test_surmise_configured_compares_with_the_other_libraries(example_dir):
     assert table["components"].nunique() == 1
 
 
-def _compared_at_points(example, emulators, n=5):
+def _compared_at_points(example, emulators, n=5, noise_variance=1e-6):
     """The comparison of ``emulators`` for an example, at n points with values that another fit predicts there."""
     from dataclasses import replace
 
@@ -641,7 +646,7 @@ def _compared_at_points(example, emulators, n=5):
     X = lower + (upper - lower) * rng.random((n, len(lower)))
     points = ValidationPoints(ids=tuple(f"v{i}" for i in range(n)), design=X,
                               simulations=bpk.make_emulator(config.emulator.settings, seed=5).fit(training).predict(X).mean,
-                              noise_cov=np.tile(1e-6 * np.eye(training.outputs.shape[1]), (n, 1, 1)), info={})
+                              noise_cov=np.tile(noise_variance * np.eye(training.outputs.shape[1]), (n, 1, 1)), info={})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return compare(config, replace(dataset, validation_points=points), derive_seeds(1))
@@ -653,16 +658,16 @@ def test_nonlinear_multifidelity_is_compared_at_validation_points():
     table = _compared_at_points((EXAMPLE.parent / "synthetic_multifidelity").resolve(), [
         {"name": "linear"},
         {"name": "nonlinear", "settings": {"multifidelity": {"model": "nonlinear", "implementation": "emukit"}}},
-    ]).table.set_index("emulator")
+    ], noise_variance=0.0).table.set_index("emulator")
     assert table["failed"].isna().all()
-    assert np.isfinite(table[["error", "stated_error"]].astype(float)).all().all()
+    assert np.isfinite(table[["error", "stated_error"]]).all().all()
     assert table.loc["linear", "factor_joint_high"] > 0 and np.isnan(table.loc["nonlinear", "factor_joint_high"])
 
 
 def test_a_comparison_at_validation_points_without_source_runs(monkeypatch, tmp_path):
     """An emulator that needs them is named as not compared, and a limit of the factor's search is not written as a
     factor found, neither in the table nor in the figure."""
-    from bayesian_pocketknife import report
+    from bayesian_pocketknife import comparison
     from bayesian_pocketknife.comparison import plot_comparison, summary_lines
 
     result = _compared_at_points(EXAMPLE, [{"name": "as configured"},
@@ -674,9 +679,55 @@ def test_a_comparison_at_validation_points_without_source_runs(monkeypatch, tmp_
     result.table = result.table.assign(factor_needed=100.0, factor_joint=0.5, factor_joint_low=0.01, factor_joint_high=100.0)
     assert "| at least 100 | 0.50 (<0.01 to >100) |" in "\n".join(summary_lines(result))
     figures = []
-    monkeypatch.setattr(report, "_save", lambda figure, path: figures.append(figure))
+    monkeypatch.setattr(comparison, "save", lambda figure, path: figures.append(figure))
     plot_comparison(result, tmp_path / "emulators.png")
     assert [t.get_text() for t in figures[0].axes[1].texts] == [">100"]
+
+
+def test_an_error_below_the_noise_is_not_zero(tmp_path, monkeypatch):
+    """Points noisier than the emulator is wrong: nothing is left of the error, which is not an error of 0."""
+    from bayesian_pocketknife import comparison
+    from bayesian_pocketknife.comparison import plot_comparison, summary_lines
+
+    result = _compared_at_points(EXAMPLE, [{"name": "as configured"}], noise_variance=100.0)
+    [row] = result.table.to_dict("records")
+    assert np.isnan(row["error"]) and row["noise"] > 0.1 and row["stated_error"] > 0
+    text = "\n".join(summary_lines(result))
+    assert f"| as configured | below the noise ({row['noise']:.2g}) |" in text
+    assert "own noise is subtracted" in text and "errors well below it are uncertain" in text
+    figures = []
+    monkeypatch.setattr(comparison, "save", lambda figure, path: figures.append(figure))
+    plot_comparison(result, tmp_path / "emulators.png")
+    assert "error below the simulations' noise" in [t.get_text() for t in figures[0].axes[0].texts]
+
+
+def test_a_factor_that_the_points_do_not_fix_is_not_given(monkeypatch):
+    """As in the cross-validation of a run: 100, the end of the search, looked like a very overconfident emulator."""
+    from bayesian_pocketknife import validation
+    from bayesian_pocketknife.comparison import summary_lines
+
+    estimate = {"factor": None, "excess_z": 0.4, "no_estimate": "no factor up to 100 makes the errors large enough"}
+    monkeypatch.setattr(validation, "inflation_estimate", lambda *args, **kwargs: estimate)
+    result = _compared_at_points(EXAMPLE, [{"name": "as configured"}])
+    text = "\n".join(summary_lines(result))
+    assert "| no estimate |" in text and "- as configured: no factor needed is given: no factor up to 100" in text
+
+
+def test_a_comparison_of_few_runs_without_folds_in_the_configuration(example_dir):
+    """4 design points, cross-validation switched off: `bpk run` works, and the comparison takes 4 folds of its own."""
+    def fewer(c):
+        c["emulator"]["settings"].update(pca_components=1)
+        c["validation"]["cross_validation_folds"] = None
+        c["comparison"] = {"emulators": [{"name": "as configured"}]}
+    edit_yaml(example_dir / "config.yaml", fewer)
+    ids = pd.read_csv(example_dir / "design.csv")["design_id"].iloc[:4]
+    for name in ("design.csv", "simulations.csv"):
+        table = pd.read_csv(example_dir / name)
+        table[table["design_id"].isin(ids)].to_csv(example_dir / name, index=False)
+    record = bpk.run_comparison(example_dir / "config.yaml")
+    assert record.comparison.info["folds"] == 4 and record.comparison.table["failed"].isna().all()
+    assert "with the same 4 folds (this comparison's own: validation.cross_validation_folds is null)" in (
+        record.run_dir / "summary.md").read_text()
 
 
 def test_an_output_root_needs_a_configuration_file(example_dir):
@@ -691,3 +742,129 @@ def test_nothing_comparable_is_an_error(example_dir):
         {"name": "too many", "settings": {"pca_components": 40}}]}))
     with pytest.raises(PocketknifeError, match="no emulator could be compared"):
         bpk.run_comparison(example_dir / "config.yaml")
+
+
+# --------------------------------------------------------------------------- which class loads and fits what
+
+
+def test_the_settings_of_another_back_end_are_refused():
+    with pytest.raises(ConfigError, match="back end sklearn, but these are the settings of emulator.backend gpy"):
+        bpk.PCAGPEmulator(GPySettings(pca_components=2))
+
+
+def test_a_copy_saved_by_another_back_end_is_refused(tmp_path):
+    pytest.importorskip("GPy")
+    bpk.make_emulator(GPySettings(pca_components=2, optimizer_restarts=0), seed=1).fit(_runs()).save(tmp_path / "e")
+    with pytest.raises(PocketknifeError, match="back end gpy, not sklearn; load it with load_emulator"):
+        bpk.PCAGPEmulator.load(tmp_path / "e")
+
+
+def test_independent_runs_in_the_factor_format_lose_nothing():
+    """A factor without a column that two runs share describes independent runs: PCSK then leaves out only the
+    correlations between observables, and says so."""
+    pytest.importorskip("surmise")
+    training = _runs(se=0.05)
+    n, m = training.outputs.shape
+    factor = np.zeros((n, m, 2 * n))
+    values = 0.05 * np.random.default_rng(0).standard_normal((n, m, 2))
+    for i in range(n):
+        factor[i, :, 2 * i:2 * i + 2] = values[i]
+    apart = TrainingData(**{**training.__dict__, "output_se": np.sqrt((factor**2).sum(-1)), "output_corr": None,
+                            "output_noise_factor": factor})
+    settings = SurmiseSettings(method="PCSK", training_noise="design_correlated_standard_errors")
+    with pytest.warns(PocketknifeWarning, match="left out of its fit"):
+        bpk.make_emulator(settings, seed=1).fit(apart)
+
+
+def test_the_noise_that_pcgp_fits_is_not_its_error():
+    """PCGP states the variance of a new noisy run.  With 60 runs of noise 0.3 its error is far smaller."""
+    pytest.importorskip("surmise")
+    training, X = _runs(60, se=0.3), _runs(40, seed=9).design
+    settings = SurmiseSettings(method="PCGP", training_noise=NOISY, ignore_training_noise=True)
+    emulator = bpk.make_emulator(settings, seed=1).fit(training)
+    prediction = emulator.predict(X)
+    error = np.sqrt(np.mean((prediction.mean - _function(X)) ** 2))
+    stated = np.sqrt(np.mean(prediction.sd**2))
+    assert error < 0.2 and 0.5 * error < stated < 2 * error, (error, stated)
+
+
+# --------------------------------------------------------------------------- walkers that wander
+
+
+def _with_source_runs(seed):
+    """8 target and 15 source runs of 2 parameters, exact; the inputs' last column is the fidelity."""
+    rng = np.random.default_rng(seed)
+    X = np.vstack([np.column_stack([rng.uniform(size=(15, 2)), np.zeros(15)]),
+                   np.column_stack([rng.uniform(size=(8, 2)), np.ones(8)])])
+    y = np.sin(3 * X[:, 0]) + X[:, 1] ** 2 + X[:, 2] * (0.3 * X[:, 0] - 0.2)
+    return X, (y - y.mean()) / y.std(), np.full(23, 1e-8)
+
+
+def test_a_walker_that_never_comes_near_the_others_is_reported():
+    log_prob = np.random.default_rng(0).normal(50.0, 1.5, (600, 32))
+    assert not averaging._never_near(log_prob, log_prob).any()
+    log_prob[:, 5] -= 15.0  # far too little for STRANDED_MARGIN, and yet one draw in 32 from where few belong
+    log_prob[:300, 7] -= 15.0  # arrives
+    assert np.flatnonzero(averaging._never_near(log_prob, log_prob)).tolist() == [5]
+
+
+def test_a_walker_that_wanders_below_the_others_is_moved(monkeypatch):
+    """With the old rule alone some of these chains keep a walker 10 to 28 nats below the others, without a word."""
+    settings = AveragingSettings(prior="weak", draws=16, steps=300)
+    left = {}
+    for rule in (np.inf, averaging.STRANDED_BELOW_MEDIAN):
+        monkeypatch.setattr(averaging, "STRANDED_BELOW_MEDIAN", rule)
+        kept = []
+        for seed in range(12):
+            chains = []
+            original = averaging._autocorrelation_time
+            monkeypatch.setattr(averaging, "_autocorrelation_time", lambda x: chains.append(x[:, :, 0]) or original(x))
+            info = averaging.sample_hyperparameters(*_with_source_runs(seed), settings, seed, linked=True)[1]
+            monkeypatch.setattr(averaging, "_autocorrelation_time", original)
+            [log_prob] = chains
+            low = int((log_prob.max(axis=0) < np.median(log_prob) - 3.0).sum())
+            kept.append(low if info["stranded_walkers"] == 0 else 0)
+        left[rule] = sum(kept)
+    assert left[np.inf] > 0 and left[averaging.STRANDED_BELOW_MEDIAN] == 0, left
+
+
+def test_ctrl_c_stops_the_averaging_between_two_steps(monkeypatch, capsys):
+    """Within a step emcee would print a traceback of its own."""
+    import os
+    import signal
+
+    original, calls = averaging._log_likelihoods, []
+
+    def interrupted(*args):
+        calls.append(1)
+        if len(calls) == 7:
+            os.kill(os.getpid(), signal.SIGINT)
+        return original(*args)
+
+    monkeypatch.setattr(averaging, "_log_likelihoods", interrupted)
+    before = signal.getsignal(signal.SIGINT)
+    with pytest.raises(bpk.RunInterrupted, match="SIGINT received"):
+        bpk.make_emulator(_averaged(), seed=1).fit(_runs())
+    out = capsys.readouterr()
+    assert signal.getsignal(signal.SIGINT) is before and len(calls) <= 9
+    assert "Exception while calling" not in out.out + out.err
+
+
+def test_the_terminal_says_what_the_summary_says(monkeypatch, capsys, tmp_path):
+    """An error below the noise was "nan" there, and no estimate of the factor "none", which reads like no need of one."""
+    from types import SimpleNamespace
+
+    from bayesian_pocketknife import comparison
+    from bayesian_pocketknife.cli import main
+
+    row = {"emulator": "a", "error": np.nan, "noise": 0.8, "stated_error": 0.1, "factor_needed": np.nan,
+           "components": 2, "fit_seconds": 1.0, "predict_milliseconds": 2.0, "failed": np.nan}
+    table = pd.DataFrame([row, {**row, "emulator": "b", "error": 0.25, "factor_needed": 1.234},
+                          {**row, "emulator": "c", "factor_needed": 100.0}, {**row, "emulator": "d", "failed": "why"}])
+    record = SimpleNamespace(comparison=SimpleNamespace(table=table), run_dir=tmp_path)
+    monkeypatch.setattr(comparison, "run_comparison", lambda *args, **kwargs: record)
+    assert main(["compare-emulators", "config.yaml"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == ("  a: error below the noise (0.8), stated 0.1, factor needed: no estimate, fit 1 s, prediction 2 ms")
+    assert "error 0.25, stated 0.1, factor needed: 1.23," in lines[1] and "factor needed: at least 100," in lines[2]
+    assert lines[3:] == ["  d: not compared: why", f"summary: {tmp_path / 'summary.md'}"]

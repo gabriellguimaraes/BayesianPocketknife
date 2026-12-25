@@ -1,11 +1,14 @@
 """``bpk compare-emulators``: several emulators on one dataset, judged at the same points.
 
 With validation points (``inputs.validation_*``) every emulator is fitted on the whole design and compared with
-their simulated values.  Otherwise every emulator is cross-validated on the same folds, those of ``bpk run``.
+their simulated values.  Otherwise every emulator is cross-validated on the same folds, those of ``bpk run``
+(or folds of its own, if the configuration turns cross-validation off).
 Per emulator:
 
 * error: rms of prediction - simulated value, over points and observables, each observable in units of its
-  spread over the design, with the simulations' own noise variance subtracted;
+  spread over the design, with the simulations' own noise variance subtracted.  Not given if nothing is left: the
+  emulator is then better than these simulations can tell;
+* noise: rms of the noise that was subtracted, in the same units;
 * stated error: rms of the emulator's standard deviations, in the same units;
 * factor needed: on the emulator covariance, for its errors along the directions the parameters move the
   prediction in to be as large as stated (the factor of ``likelihood.emulator_inflation``), before
@@ -29,6 +32,7 @@ import numpy as np
 import pandas as pd
 from scipy.linalg import block_diag
 
+from ._figures import drawn, save, subplots
 from .backends import check_backend
 from .config import ComparedEmulator, Config, PCAGPSettings, load_config
 from .data import Dataset, load_dataset
@@ -78,7 +82,7 @@ def standard_emulators(config: Config, components: int | None = None) -> list[Co
     if noisy:
         k = settings.pca_components
         entries.append(("surmise PCSK" + alone, "surmise", {"method": "PCSK", "pca_components": k}))
-    entries.append(("surmise PCGP" + (", noise ignored" if noisy else "") + alone, "surmise",
+    entries.append(("surmise PCGP" + (", standard errors ignored" if noisy else "") + alone, "surmise",
                     {"method": "PCGP", "pca_components": "auto", **({"ignore_training_noise": True} if noisy else {})}))
     return [ComparedEmulator(name=name, backend=backend, settings=changes) for name, backend, changes in entries]
 
@@ -115,17 +119,22 @@ def _same(a: PCAGPSettings, b: PCAGPSettings) -> bool:
 
 
 def _measures(terms, spread: np.ndarray, measurement_cov: np.ndarray, noise_included: bool) -> dict[str, Any]:
-    from .validation import solve_inflation
+    from .validation import inflation_estimate
 
     residual2 = np.array([t.residual**2 for t in terms])
     stated2 = np.array([np.diag(t.emulator_cov) for t in terms])
     noise2 = np.array([np.zeros_like(t.residual) if t.other_cov is None else np.diag(t.other_cov) for t in terms])
     if noise_included:
         noise2 = np.zeros_like(noise2)
+    error2, noise = float(np.mean((residual2 - noise2) / spread**2)), float(np.sqrt(np.mean(noise2 / spread**2)))
+    estimate = inflation_estimate(terms, np.zeros(len(terms)), measurement_cov, 1, spread=False)
+    if estimate.get("no_estimate") and estimate["excess_z"] is not None:
+        warnings.warn(f"no factor needed is given: {estimate['no_estimate']}", PocketknifeWarning, stacklevel=2)
     return {
-        "error": float(np.sqrt(max(np.mean((residual2 - noise2) / spread**2), 0.0))),
+        "error": None if noise > 0 and error2 <= 0 else float(np.sqrt(max(error2, 0.0))),
+        "noise": noise,
         "stated_error": float(np.sqrt(np.mean(stated2 / spread**2))),
-        "factor_needed": solve_inflation(terms, measurement_cov),
+        "factor_needed": estimate["factor"],
     }
 
 
@@ -135,8 +144,8 @@ def _compare_one(settings: PCAGPSettings, config: Config, dataset: Dataset, seed
         _cross_validation_pass,
         _with_noise_as_treated,
         check_cross_validation_feasible,
-        factor_interval,
-        solve_inflation,
+        check_training_subsets,
+        joint_factor,
         validation_point_terms,
     )
 
@@ -149,7 +158,9 @@ def _compare_one(settings: PCAGPSettings, config: Config, dataset: Dataset, seed
     spread = np.where(spread > 0, spread, 1.0)
     points = dataset.validation_points
     if points is None:
-        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, folds, settings.min_components)
+        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, folds, settings.min_components,
+                                        required=True)
+        check_training_subsets(training, config.validation.fraction, folds, config.validation.seed)
     start = time.perf_counter()
     emulator = make_emulator(settings, seed=seeds["emulator_final"]).fit(
         training, output_scale_for(settings, dataset.measurement_cov))
@@ -159,10 +170,8 @@ def _compare_one(settings: PCAGPSettings, config: Config, dataset: Dataset, seed
                                                jointly=emulator.gives_covariance_between_points)
         row.update(_measures(single, spread, C, noise_included=False))
         if joint is not None:
-            C_joint = block_diag(*([C] * points.n_point))
-            interval = factor_interval(joint, C_joint)
-            row.update(factor_joint=solve_inflation([joint], C_joint), factor_joint_low=interval["lower"],
-                       factor_joint_high=interval["upper"])
+            factor, interval, _ = joint_factor(joint, block_diag(*([C] * points.n_point)))
+            row.update(factor_joint=factor, factor_joint_low=interval["lower"], factor_joint_high=interval["upper"])
     else:
         treated = _with_noise_as_treated(training, settings)
         terms = _cross_validation_pass(treated, settings, folds, config.validation.seed, seeds["cross_validation"], C,
@@ -180,7 +189,7 @@ def _compare_one(settings: PCAGPSettings, config: Config, dataset: Dataset, seed
     return row
 
 
-COLUMNS = ["emulator", "error", "stated_error", "factor_needed", "factor_joint", "factor_joint_low",
+COLUMNS = ["emulator", "error", "noise", "stated_error", "factor_needed", "factor_joint", "factor_joint_low",
            "factor_joint_high", "components", "fit_seconds", "predict_milliseconds", "failed"]
 
 
@@ -188,16 +197,17 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
     """Fit and judge every emulator of ``comparison.emulators`` (or the standard list)."""
     from .validation import _with_noise_as_treated
 
-    folds = config.validation.cross_validation_folds or DEFAULT_FOLDS
+    folds = config.validation.cross_validation_folds or min(DEFAULT_FOLDS, dataset.n_design)
     points = dataset.validation_points
     n_timed = max(1, config.inference.settings.nwalkers // 2)
     rows, entries = [], []
     todo = _entries(config)
-    with_source_run = None  # validation points on whose source runs some of the emulators are trained
-    if points is not None and dataset.source_design is not None and any(
+    kept = config.validation.source_counterparts == "keep"
+    with_source_run = None  # points on whose source runs some of the emulators are trained
+    if (points is not None or kept) and dataset.source_design is not None and any(
             s is not None and s.multifidelity is not None for _, s, _ in todo):
-        with_source_run = nested_fraction(points.design, dataset.source_design)[0]
-        if with_source_run and config.validation.source_counterparts == "drop":
+        with_source_run = nested_fraction((dataset if points is None else points).design, dataset.source_design)[0]
+        if with_source_run and not kept:
             warnings.warn(
                 f"comparison: {with_source_run} of {points.n_point} validation points also have a source run at the same "
                 "parameters, and the emulators with the source runs are trained on it. They know more there than "
@@ -235,6 +245,7 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
         rows.append(row)
         entries.append(entry)
     table = pd.DataFrame(rows).reindex(columns=COLUMNS)
+    table = table.astype({name: float for name in COLUMNS if name not in ("emulator", "components", "failed")})
     if table["failed"].notna().all():
         raise PocketknifeError("no emulator could be compared: " + "; ".join(
             f"{r['emulator']}: {r['failed']}" for r in rows))
@@ -244,6 +255,7 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
         "n_points": points.n_point if points is not None else dataset.n_design,
         "points_with_source_run": with_source_run,
         "folds": None if points is not None else folds,
+        "folds_of_its_own": points is None and config.validation.cross_validation_folds is None,
         "n_design": dataset.n_design,
         "n_observable": dataset.n_observable,
         "points_per_timed_prediction": n_timed,
@@ -256,22 +268,19 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
 
 def plot_comparison(result: EmulatorComparison, path: Path) -> str:
     """Per emulator, its error against the error it states, and the factor its covariance needs."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    from .report import _save
     from .validation import short_inflation_text
 
     table = result.table[result.table["failed"].isna()].reset_index(drop=True)
     y = np.arange(len(table))
-    fig, (left, right) = plt.subplots(1, 2, figsize=(9.5, 1.4 + 0.42 * len(table)), sharey=True, layout="constrained")
+    fig, (left, right) = subplots(1, 2, figsize=(9.5, 1.4 + 0.42 * len(table)), sharey=True, layout="constrained")
     left.hlines(y, table["error"], table["stated_error"], color="0.8", lw=2, zorder=1)
     left.plot(table["error"], y, "o", color="#257de0", ms=8, mec="white", label="error")
     left.plot(table["stated_error"], y, "D", color="#f47230", ms=7, mec="white", label="stated error")
     left.set_xlim(0, 1.1 * float(np.nanmax(table[["error", "stated_error"]].to_numpy())))
     left.set_xlabel("rms over points and observables,\nin units of the spread over the design")
+    for i in np.flatnonzero(table["error"].isna()):
+        left.annotate("error below the simulations' noise", (0, i), xytext=(3, 7), textcoords="offset points",
+                      fontsize=7, color="0.35")
     left.legend(fontsize=8, frameon=False, ncol=2, loc="lower left", bbox_to_anchor=(0, 1))
     left.set_yticks(y, table["emulator"])
     left.set_ylim(len(table) - 0.5, -0.5)
@@ -295,7 +304,12 @@ def plot_comparison(result: EmulatorComparison, path: Path) -> str:
         ax.set_axisbelow(True)
         ax.spines[["top", "right", "left"]].set_visible(False)
         ax.tick_params(axis="y", length=0)
-    return _save(fig, path)
+    return save(fig, path)
+
+
+def error_text(row) -> str:
+    """A table row's error; empty there if nothing is left of it after subtracting the simulations' noise."""
+    return f"below the noise ({row['noise']:.2g})" if pd.isna(row["error"]) else f"{row['error']:.3g}"
 
 
 def summary_lines(result: EmulatorComparison) -> list[str]:
@@ -306,21 +320,25 @@ def summary_lines(result: EmulatorComparison) -> list[str]:
     if info["judged_by"] == "validation_points":
         how = (f"Every emulator was fitted on the {info['n_design']} design points and compared with the simulated "
                f"values at the {info['n_points']} validation points.")
-        if info["points_with_source_run"]:
-            how += (f" {info['points_with_source_run']} of the {info['n_points']} points also have a source run at the same "
-                    "parameters, on which the emulators with the source runs are trained: their errors tend to be smaller "
-                    "there than at new parameter points.")
     else:
         how = (f"Every emulator was cross-validated on the {info['n_design']} design points, with the same "
-               f"{info['folds']} folds. The fits in the folds have fewer runs than the final emulator.")
+               f"{info['folds']} folds"
+               + (" (this comparison's own: validation.cross_validation_folds is null)" if info["folds_of_its_own"] else "")
+               + ". The fits in the folds have fewer runs than the final emulator.")
+    if info["points_with_source_run"]:
+        how += (f" {info['points_with_source_run']} of the {info['n_points']} points also have a source run at the same "
+                "parameters, on which the emulators with the source runs are trained: their errors tend to be smaller "
+                "there than at new parameter points.")
     ok = result.table[result.table["failed"].isna()]
     rows = []
     for _, r in ok.iterrows():
-        row = {"emulator": r["emulator"], "error": f"{r['error']:.3g}", "stated error": f"{r['stated_error']:.3g}",
-               "factor needed": inflation_text(None if pd.isna(r["factor_needed"]) else r["factor_needed"], ".2f")}
+        row = {"emulator": r["emulator"],
+               "error": error_text(r),
+               "stated error": f"{r['stated_error']:.3g}",
+               "factor needed": inflation_text(r["factor_needed"], ".2f")}
         if info["judged_by"] == "validation_points":
             row["factor needed, jointly (95 % interval)"] = (
-                "no covariance between points" if pd.isna(r["factor_joint"]) else
+                "no covariance between points" if pd.isna(r["factor_joint_low"]) else
                 f"{inflation_text(r['factor_joint'], '.2f')} "
                 f"({interval_text(r['factor_joint_low'], r['factor_joint_high'])})")
         rows.append({**row, "components": int(r["components"]), "fit (s)": f"{r['fit_seconds']:.2g}",
@@ -329,7 +347,10 @@ def summary_lines(result: EmulatorComparison) -> list[str]:
              "- error: rms of prediction - simulated value over points and observables, in units of each observable's "
              "spread over the design" + (" (it includes the simulations' noise, as the stated error does: noise shared "
                                          "between design points)" if info["error_includes_simulation_noise"] else
-                                         "; the simulations' own noise is subtracted") + ".",
+                                         "" if not ok["noise"].max() > 0 else
+                                         "; the simulations' own noise is subtracted, "
+                                         f"{ok['noise'].max():.2g} in these units, and errors well below it are uncertain")
+             + ".",
              "- stated error: the same average of the emulator's own standard deviations. The two need not be equal for "
              "a good emulator: what matters for a posterior is the factor.",
              "- factor needed: on the emulator's covariance, for its errors along the directions the parameters move the "
@@ -382,9 +403,9 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
     out = create_run_directory(config.output_root / f"{config.run.name}-emulators")
     record = ComparisonRecord(run_dir=out, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                               preflight={}, started=started)
-    with _study(record, "comparison", caught):
+    with _study(record, "comparison", "bpk compare-emulators", caught):
         with _stage(record, "archive"):
-            _archive_inputs(record)
+            _archive_inputs(record, [settings for _, settings, _ in _entries(config) if settings is not None])
         with _stage(record, "comparison"):
             result = compare(config, dataset, record.seeds)
             record.comparison = result
@@ -394,12 +415,13 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
                 for entry, row in zip(result.entries, result.table.to_dict("records"))]})
         with _stage(record, "report"):
             (out / "figures").mkdir()
-            record.figures = [plot_comparison(result, out / "figures" / "emulators.png")]
+            figure = drawn(plot_comparison, result, out / "figures" / "emulators.png")
+            record.figures = [] if figure is None else [figure]
             lines = [f"# Emulators compared: {config.run.name}", ""] + summary_lines(result)
-            lines += ["![emulators](figures/emulators.png)", ""]
+            lines += [f"![{Path(name).stem}](figures/{name})" for name in record.figures] + [""]
             if record.warnings:
                 lines += ["## Warnings", ""] + [f"- [{w['stage']}] {w['message']}" for w in record.warnings] + [""]
-            (out / "summary.md").write_text("\n".join(lines))
+            (out / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     return record
 
 

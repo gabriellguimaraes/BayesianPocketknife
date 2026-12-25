@@ -44,17 +44,19 @@ from __future__ import annotations
 import contextlib
 import json
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy import stats
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern, Sum
 
-from .averaging import AveragedGP, describe, sample_hyperparameters
+from .averaging import INSENSITIVE_LENGTH_SCALE, AveragedGP, describe, sample_hyperparameters
 from .config import AveragingSettings, PCAGPSettings
-from .data import TrainingData, matching_points
+from .data import TrainingData, absent_from_source, source_runs_at
 from .emulator import (
     CONSTANT_BOUNDS,
     FORMAT_VERSION,
@@ -65,6 +67,7 @@ from .emulator import (
     MIN_EIGENVALUE_RATIO,
     MIN_INDEPENDENT_NOISE_CAP,
     NOISE_DOMINATED_FRACTION,
+    NO_VARIANCE,
     OPTIMUM_CONFIRMATION_TOLERANCE,
     PCAGPEmulator,
     RecordingLBFGSB,
@@ -75,8 +78,8 @@ from .emulator import (
     _realized_noise_info,
     _realized_noise_state,
     _remove_truncation_noise,
-    _variance_fraction,
     _varying_noise_variance,
+    ill_conditioned_as_error,
     uncertainty_semantics,
 )
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning
@@ -221,10 +224,15 @@ class AutoregressiveKernel(Kernel):
         return f"rho^(l+l') [{self.source_kernel}] + l l' [{self.delta_kernel}], rho={self.rho:.3g}"
 
 
-def level_kernel(n_inputs: int) -> Kernel:
-    """One level's kernel: the fixed prior variance of its mean plus an amplitude times an ARD Matern-5/2."""
+def level_kernel(n_inputs: int, ignored: Sequence[int] = ()) -> Kernel:
+    """One level's kernel: the fixed prior variance of its mean plus an amplitude times an ARD Matern-5/2, which
+    does not depend on the inputs ``ignored`` (columns)."""
+    scales, bounds, ignored = np.full(n_inputs, INITIAL_LENGTH_SCALE), LENGTH_SCALE_BOUNDS, list(ignored)
+    if ignored:
+        bounds = np.tile(LENGTH_SCALE_BOUNDS, (n_inputs, 1))
+        scales[ignored] = bounds[ignored] = INSENSITIVE_LENGTH_SCALE  # equal bounds: not fitted
     return ConstantKernel(LEVEL_MEAN_VARIANCE, "fixed") + ConstantKernel(1.0, CONSTANT_BOUNDS) * Matern(
-        length_scale=np.full(n_inputs, INITIAL_LENGTH_SCALE), length_scale_bounds=LENGTH_SCALE_BOUNDS, nu=2.5)
+        length_scale=scales, length_scale_bounds=bounds, nu=2.5)
 
 
 class FidelityWhiteKernel(Kernel):
@@ -353,7 +361,7 @@ def source_output_rescale(target_outputs: np.ndarray, source_outputs: np.ndarray
 
 def nested_fraction(target_design: np.ndarray, source_design: np.ndarray) -> tuple[int, int]:
     """(target points with a source run at the same parameters, target points)."""
-    return int(matching_points(target_design, source_design).any(axis=1).sum()), len(target_design)
+    return int(source_runs_at(target_design, source_design).any(axis=1).sum()), len(target_design)
 
 
 def _principal_basis(Z_target: np.ndarray, Z_source: np.ndarray, k: int):
@@ -430,18 +438,19 @@ class MultiFidelityEmulator(PCAGPEmulator):
                               f"runs and {m} observables at most {limit} components carry variance "
                               "(min(n_target + n_source - 2, n_observable))")
 
+        constant = training.constant_columns()
+        if constant is not None:
+            raise PocketknifeError(f"no emulator can be fitted: {constant}")
+        # The source's GP ignores a parameter that the source model does not have.  Its value there, a placeholder such as
+        # -999, must not enter the range that scales the inputs.
+        absent = absent_from_source(XT, XS)
+        XS = np.where(absent, 0.5 * (XT.min(axis=0) + XT.max(axis=0)), XS)
         X = np.vstack([XS, XT])
         lower, upper = X.min(axis=0), X.max(axis=0)
-        if np.any(upper <= lower):
-            raise PocketknifeError("a training parameter column is constant; cannot scale inputs")
         mean_T, mean_S = YT.mean(axis=0), YS.mean(axis=0)
         rescale = source_output_rescale(YT, YS)
         source_factor = np.ones(m) if rescale is None else rescale
         spread = np.sqrt(0.5 * (YT.var(axis=0) + source_factor**2 * YS.var(axis=0)))
-        flat = (np.ptp(YT, axis=0) == 0.0) & (np.ptp(YS, axis=0) == 0.0)  # not spread == 0: rounding errors
-        if flat.any():
-            constant = [training.observable_ids[j] for j in np.flatnonzero(flat)]
-            raise PocketknifeError(f"observable(s) constant over the training runs: {constant}")
         if settings.output_scaling == "measurement_sd":
             if output_scale is None:
                 raise PocketknifeError("emulator.settings.output_scaling = 'measurement_sd' requires the measurement "
@@ -467,6 +476,8 @@ class MultiFidelityEmulator(PCAGPEmulator):
         truncation_cov = residual.T @ residual / (nT - 1)
         truncation_cov = 0.5 * (truncation_cov + truncation_cov.T)
         target_total = float(np.trace(ZT.T @ ZT))
+        if target_total <= NO_VARIANCE * ZT.size:  # a rounding error: these target runs' outputs do not vary
+            target_total = float("nan")
         noise_T, noise_S = np.zeros((nT, k)), np.zeros((nS, k))
         varying_noise_T = noise_T  # the part that varies between target runs, for the noise fractions
         noise_info, FT, FS = None, None, None
@@ -519,6 +530,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "W": W, "eigenvalues": eigenvalues, "total": total, "target_total": target_total, "tT": tT, "tS": tS,
             "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
             "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
+            "absent": np.flatnonzero(absent),
             "y_scale": y_scale, "rescale": rescale, "varying_noise_T": varying_noise_T, "nT": nT, "nS": nS,
             "noisy": noisy, "FT": FT, "FS": FS, "source_shared": FS is not None, "unit_XT": unit(XT), "variance_T": variance_T,
             "noise_correlation": None if training.output_corr is None else np.array(training.output_corr, dtype=float),
@@ -566,7 +578,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             else:
                 alpha = settings.jitter + (prep["noise"][:, j] / score_var if prep["noisy"] else 0.0)
             model, info = self._fit_component(j, prep["inputs"], y, alpha, int(seeds[j]), p, training.parameter_names,
-                                              independent_caps=caps)
+                                              prep["absent"], independent_caps=caps)
             if caps is not None:
                 if averaged:
                     info["independent_noise_normalized"] = {
@@ -620,6 +632,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "gps": models,
             "gp_info": infos,
             "nested_target_points": nested,
+            "absent_from_source": tuple(training.parameter_names[i] for i in prep["absent"]),
         }
         independent = np.array(independent)  # (k, 2): source, target
         noise_T, noise_S = prep["noise"][nS:], prep["noise"][:nS]
@@ -637,28 +650,24 @@ class MultiFidelityEmulator(PCAGPEmulator):
                                                       independent_noise_note=SET_FIDELITY_NOISE_NOTE)
         return self
 
-    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, independent_caps=None):
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, absent, independent_caps=None):
         if self.settings.hyperparameters == "averaged":
             y_mean, y_sd = float(y.mean()), float(y.std())
             target, noise = (y - y_mean) / y_sd, np.broadcast_to(np.asarray(alpha, dtype=float), len(y))
             draws, chain = sample_hyperparameters(inputs, target, noise, self.settings.averaging or AveragingSettings(),
-                                                  seed, linked=True)
-            gp = AveragedGP(inputs, target, noise, draws, y_mean, y_sd, linked=True)
+                                                  seed, linked=True, absent_from_source=absent)
+            with ill_conditioned_as_error(j + 1):
+                gp = AveragedGP(inputs, target, noise, draws, y_mean, y_sd, linked=True)
             return gp, describe(gp, chain, j, seed, parameter_names)
-        kernel = AutoregressiveKernel(level_kernel(p), level_kernel(p))
+        kernel = AutoregressiveKernel(level_kernel(p, absent), level_kernel(p))
         if independent_caps is not None:
             kernel = with_fidelity_noise(kernel, independent_caps)
         optimizer = RecordingLBFGSB()
         gp = GaussianProcessRegressor(kernel=kernel, optimizer=optimizer, alpha=alpha, normalize_y=True,
                                       n_restarts_optimizer=self.settings.optimizer_restarts, random_state=seed)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), ill_conditioned_as_error(j + 1):
             warnings.simplefilter("ignore", ConvergenceWarning)
-            try:
-                gp.fit(inputs, y)
-            except np.linalg.LinAlgError as error:
-                raise PocketknifeError(f"GP for principal component {j + 1} failed ({error}); the kernel matrix is "
-                                       "ill-conditioned. Increase emulator.settings.jitter (numerical "
-                                       "regularization)") from None
+            gp.fit(inputs, y)
         return gp, describe_autoregressive_gp(gp, j, seed, parameter_names, optimizer.runs)
 
     # ------------------------------------------------------------------ prediction
@@ -707,7 +716,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
         state = self._require_fitted()
         trunc = state["truncation_cov"]
         trunc_eigen = np.linalg.eigvalsh(trunc)
-        rank = int(np.sum(trunc_eigen > 1e-10 * max(trunc_eigen.max(), 1e-300)))
+        rank = int(np.sum(self.truncation_directions(trunc_eigen)))
         nT, nS = len(state["training_design_ids"]), len(state["source_design_ids"])
         mf = self.settings.multifidelity
         noise, averaged = self.training_noise, self.settings.hyperparameters == "averaged"
@@ -728,6 +737,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "n_source": nS,
                 "source_design_ids": list(state["source_design_ids"]),
                 "nested_target_points": state["nested_target_points"],
+                "parameters_absent_from_source": list(state.get("absent_from_source", ())),
                 "rho": [gp.get("rho") for gp in state["gp_info"]],
                 "source_share_of_target_variance": [gp.get("source_share_of_target_variance")
                                                     for gp in state["gp_info"]],
@@ -792,7 +802,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
                    else "; nothing subtracted: the noise shared between target runs is part of the emulated realized output"
                    if noise == "design_correlated_standard_errors" else ""),
                 "trace_standardized": float(np.trace(trunc)),
-                "fraction_of_standardized_variance": _variance_fraction(trunc, state),
+                "fraction_of_standardized_variance": self.truncated_fraction,
                 "rank": rank,
                 "sd_original_units": np.sqrt(np.clip(np.diag(self.truncation_cov), 0, None)).tolist(),
             },
@@ -969,6 +979,15 @@ def _bound_gpy(kernel) -> None:
         _bound_gpy(part)
 
 
+def _ignore_gpy(kernel, columns) -> None:
+    """Make a GPy Matern kernel independent of the input ``columns``: their length scales are long and not fitted."""
+    if len(columns):
+        scales = kernel.lengthscale
+        scales[columns].unconstrain()
+        scales[columns] = INSENSITIVE_LENGTH_SCALE
+        scales[columns].fix(warning=False)
+
+
 def _emukit_hyperparameters(model, parameter_names) -> dict[str, Any]:
     """The fitted hyperparameters of Emukit's linear model, in the builtin metadata's terms."""
     out = {"rho": float(np.asarray(model.multifidelity.scaling_param).ravel()[0])}
@@ -1065,7 +1084,7 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
             raise PocketknifeError("the Emukit multifidelity models take deterministic training data only")
         return super().fit(training, output_scale)
 
-    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, independent_caps=None):
+    def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, absent, independent_caps=None):
         import GPy
         from emukit.multi_fidelity.kernels import LinearMultiFidelityKernel
         from emukit.multi_fidelity.models import GPyLinearMultiFidelityModel
@@ -1087,6 +1106,7 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                 for kern in kernels:
                     kern.bias.variance.fix()
                     _bound_gpy(kern)
+                _ignore_gpy(kernels[0].Mat52, absent)
                 kernel = LinearMultiFidelityKernel(kernels)
                 kernel.scaling_param.constrain_bounded(*RHO_BOUNDS, warning=False)
                 model = GPyLinearMultiFidelityModel(inputs, Y, kernel, n_fidelities=2)
@@ -1099,8 +1119,17 @@ class EmukitMultiFidelityEmulator(MultiFidelityEmulator):
                 kernels = make_non_linear_kernels(GPy.kern.Matern52, 2, p, ARD=True)
                 for kern in kernels:
                     _bound_gpy(kern)
+                # The first GP sees the source runs only, which say nothing about the length scale of a parameter they do
+                # not vary, absent or not.  Left at its start value, the GP would forget the source away from their
+                # value, where the target runs are.
+                source_runs = inputs[inputs[:, -1] == 0.0, :-1]
+                _ignore_gpy(kernels[0], np.flatnonzero(np.ptp(source_runs, axis=0) == 0.0))
                 model = NonLinearMultiFidelityModel(inputs, Y, n_fidelities=2, kernels=kernels, n_samples=mf.samples,
                                                     verbose=False, optimization_restarts=max(1, restarts + 1))
+                # Emukit averages over random numbers, the same ones at every point, which would shift the mean by a
+                # tenth of its error bar.  The quantiles of the normal distribution, scaled to its sd, do not.
+                quantiles = stats.norm.ppf((np.arange(mf.samples) + 0.5) / mf.samples)
+                model.monte_carlo_rand_numbers = (quantiles / quantiles.std())[:, None]
                 for level in model.models:
                     level.Gaussian_noise.variance.fix(noise)
                 model.optimize()
@@ -1180,7 +1209,10 @@ def make_emulator(settings: PCAGPSettings, seed: int | None = None) -> PCAGPEmul
 def load_emulator(directory: str | Path) -> PCAGPEmulator:
     """Load an emulator saved by ``save`` (of whichever class saved it); trusted files only (pickle)."""
     path = Path(directory) / "metadata.json"
-    meta = json.loads(path.read_text()) if path.is_file() else {}
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError) as error:
+        raise PocketknifeError(f"{path} cannot be read ({error}); fit the emulator again") from None
     method, backend = meta.get("method", PCAGPEmulator.method), meta.get("backend", PCAGPEmulator.backend)
     if method == PCAGPEmulator.method and backend != PCAGPEmulator.backend:
         from .backends import BACKENDS

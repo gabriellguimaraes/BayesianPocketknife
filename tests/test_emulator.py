@@ -12,7 +12,7 @@ from sklearn.decomposition import PCA
 
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
-from bayesian_pocketknife.emulator import PCAGPEmulator
+from bayesian_pocketknife.emulator import PCAGPEmulator, _covariance_root
 from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
 from bayesian_pocketknife.multifidelity import load_emulator
 
@@ -198,3 +198,56 @@ def test_metadata_records_scaling_and_semantics(fitted):
     assert "jitter" in meta and "not a training-noise model" in meta["jitter"]["meaning"]
     assert len(meta["gaussian_processes"]) == 3
     assert "Measurement noise is not included" in meta["uncertainty_semantics"]
+
+
+# --------------------------------------------------------------------------- damaged files, failed factorizations
+
+
+def test_a_damaged_metadata_file_is_explained(fitted, tmp_path):
+    directory = fitted[0].save(tmp_path / "e")
+    assert not list(directory.glob("*.partial"))
+    text = (directory / "metadata.json").read_text()
+    (directory / "metadata.json").write_text(text[: len(text) // 2])  # a copy that was cut
+    with pytest.raises(PocketknifeError, match="metadata.json cannot be read"):
+        load_emulator(directory)
+
+
+def _training(X, Y):
+    return TrainingData(design_ids=tuple(f"d{i}" for i in range(len(X))),
+                        parameter_names=tuple(f"p{j}" for j in range(X.shape[1])),
+                        observable_ids=tuple(f"o{j}" for j in range(Y.shape[1])), design=X, outputs=Y)
+
+
+def test_a_failed_factorization_names_the_component_and_the_setting(monkeypatch):
+    import bayesian_pocketknife.emulator as module
+
+    X = np.random.default_rng(0).uniform(size=(12, 2))
+    training = _training(X, np.column_stack([np.sin(3 * X[:, 0]), X[:, 1]]))
+
+    def fail(*args, **kwargs):
+        raise np.linalg.LinAlgError("2-th leading minor of the array is not positive definite")
+
+    monkeypatch.setattr(module, "AveragedGP", fail)
+    settings = PCAGPSettings(pca_components=2, hyperparameters="averaged", averaging={"draws": 16, "steps": 300})
+    with pytest.raises(PocketknifeError, match="principal component 1 failed .* emulator.settings.jitter"):
+        PCAGPEmulator(settings, seed=1).fit(training)
+
+
+def test_draws_of_a_nearly_linear_output():
+    """The variance left by many exact runs of a linear output is smaller than the rounding error of its computation:
+    the covariance is indefinite, and no jitter helped."""
+    rng = np.random.default_rng(0)
+    X = np.sort(rng.uniform(size=(150, 1)), axis=0)
+    training = _training(X, np.column_stack([1 + 2 * X[:, 0], 3 - X[:, 0] + 1e-3 * X[:, 0] ** 2]))
+    emulator = PCAGPEmulator(PCAGPSettings(pca_components=1, optimizer_restarts=0), seed=1).fit(training)
+    points = np.linspace(0.01, 0.99, 300)[:, None]
+    draws = emulator.sample_component_functions(points, 5, rng)
+    expected = emulator._component_predictions(points)[0]
+    assert np.abs(draws - expected).max() < 1e-2 * np.ptp(expected)
+
+    A = rng.normal(size=(6, 3))
+    root = _covariance_root(A @ A.T)
+    np.testing.assert_allclose(root @ root.T, A @ A.T, atol=1e-6)
+    indefinite = np.diag([1.0, 0.5, -0.2])
+    root = _covariance_root(indefinite)
+    np.testing.assert_allclose(root @ root.T, np.diag([1.0, 0.5, 0.0]), atol=1e-12)

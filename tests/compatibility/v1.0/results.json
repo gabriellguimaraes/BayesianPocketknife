@@ -6,95 +6,155 @@
     "bpk run defaults.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35833, 0.020779], "theta_2": [1.2268, 0.069873]}
+      "posterior": {"theta_1": [0.35858, 0.020713], "theta_2": [1.2263, 0.068418]},
+      "largest log_prob": 6.7478,
+      "draws": 12800,
+      "sobol": {"curve": {"theta_1": 0.96005, "theta_2": 0.10687}, "scalar": {"theta_1": 0.71975, "theta_2": 0.28121}, "all": {"theta_1": 0.8153, "theta_2": 0.21188}},
+      "held out": {"d00": {"curve_00": [0.52882, 0.043005], "curve_02": [0.44742, 0.022121], "curve_04": [0.41555, 0.025362], "curve_06": [0.41424, 0.024708], "scalar_a": [54.525, 8.8584]}, "d02": {"curve_00": [0.78473, 0.057004], "curve_02": [0.58337, 0.033364], "curve_04": [0.53438, 0.034302], "curve_06": [0.56295, 0.033324], "scalar_a": [103.44, 11.362]}},
+      "factor of the cross-validation": [5.5297, 1.0]
     },
     "bpk resume RUN --nsteps 1500 --discard 300 --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35842, 0.021116], "theta_2": [1.2253, 0.070265]}
+      "posterior": {"theta_1": [0.35821, 0.020764], "theta_2": [1.2269, 0.069308]},
+      "largest log_prob": 6.7477,
+      "draws": 19200,
+      "sobol": {"curve": {"theta_1": 0.96005, "theta_2": 0.10687}, "scalar": {"theta_1": 0.71975, "theta_2": 0.28121}, "all": {"theta_1": 0.8153, "theta_2": 0.21188}},
+      "held out": {"d00": {"curve_00": [0.52882, 0.043005], "curve_02": [0.44742, 0.022121], "curve_04": [0.41555, 0.025362], "curve_06": [0.41424, 0.024708], "scalar_a": [54.525, 8.8584]}, "d02": {"curve_00": [0.78473, 0.057004], "curve_02": [0.58337, 0.033364], "curve_04": [0.53438, 0.034302], "curve_06": [0.56295, 0.033324], "scalar_a": [103.44, 11.362]}},
+      "factor of the cross-validation": [5.5297, 1.0]
     },
     "bpk sensitivity --run RUN --exact --output-root OUT": {
       "exit": 0,
-      "absent": ["emulator/", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"]
+      "absent": ["emulator/", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "sobol": {"curve": {"theta_1": 0.96005, "theta_2": 0.10687}, "scalar": {"theta_1": 0.71975, "theta_2": 0.28121}, "all": {"theta_1": 0.8153, "theta_2": 0.21188}}
     }
   },
   "exact_runs": {
     "bpk run exact_runs.yaml --output-root OUT": {
       "exit": 0,
       "absent": [],
-      "posterior": {"theta_1": [0.31906, 0.025499], "theta_2": [1.151, 0.065201], "norm": [1.0691, 0.035594]}
+      "posterior": {"theta_1": [0.31835, 0.025511], "theta_2": [1.1515, 0.063874], "norm": [1.0692, 0.034725]},
+      "largest log_prob": 9.9815,
+      "draws": 25600,
+      "sobol": {"curve": {"theta_1": 0.96612, "theta_2": 0.0071589, "norm": 0.015042}, "scalar": {"theta_1": 0.90816, "theta_2": 0.023101, "norm": 0.047976}, "all": {"theta_1": 0.91096, "theta_2": 0.02233, "norm": 0.046384}},
+      "held out": {"d00": {"curve_00": [0.51814, 0.042271], "curve_02": [0.45984, 0.031466], "curve_04": [0.42868, 0.030055], "curve_06": [0.41637, 0.046693], "scalar_a": [45.209, 0.80328]}, "d01": {"curve_00": [0.31108, 0.028806], "curve_02": [0.29827, 0.023082], "curve_04": [0.36636, 0.017379], "curve_06": [0.46825, 0.030686], "scalar_a": [53.923, 0.92327]}, "d08": {"curve_00": [0.22332, 0.042597], "curve_02": [0.21652, 0.032203], "curve_04": [0.25471, 0.029707], "curve_06": [0.31463, 0.045282], "scalar_a": [31.553, 1.254]}},
+      "factor of the cross-validation": [2.0949, 1.5]
     },
     "bpk closure exact_runs.yaml --mocks 3 --jobs 2 --output-root OUT": {
       "exit": 0,
-      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"]
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"],
+      "mocks": 3,
+      "folds": 2,
+      "mocks' factor": 1.5
     },
     "bpk compare-emulators exact_runs.yaml --output-root OUT": {
       "exit": 0,
-      "absent": []
+      "absent": [],
+      "emulators": {"as configured": [0.42852, 0.4699, 2.0949], "two components": [0.6657, 0.37603, 5.1362], "GPy": [0.65482, 0.35291, 5.5633], "surmise": [0.57981, 0.42536, 5.8577]}
     }
   },
   "independent_errors": {
     "bpk run independent_errors.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "validation/cross_validation.csv", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/derivatives.csv", "sensitivity/observables.csv", "sensitivity/sobol_bounds.csv", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.likelihood_chi2_per_observable", "validation/metrics.json: cross_validation.excess_z", "validation/metrics.json: cross_validation.emulator_inflation.factor", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "validation/metrics.json: cross_validation.emulator_inflation.applied"],
-      "posterior": {"theta_1": [0.36016, 0.060291], "theta_2": [1.175, 0.11178]}
+      "posterior": {"theta_1": [0.35944, 0.061729], "theta_2": [1.1745, 0.11031]},
+      "largest log_prob": 5.0514,
+      "draws": 28800,
+      "held out": {"d04": {"curve_00": [0.70806, 0.094726], "curve_02": [0.56451, 0.063836], "curve_04": [0.4828, 0.046445], "curve_06": [0.43083, 0.046567], "scalar_a": [74.05, 16.25]}, "d10": {"curve_00": [0.20838, 0.12098], "curve_02": [0.16892, 0.081475], "curve_04": [0.25451, 0.0576], "curve_06": [0.4406, 0.059174], "scalar_a": [51.592, 19.382]}}
     },
     "bpk sensitivity independent_errors.yaml --output-root OUT": {
       "exit": 0,
-      "absent": ["sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"]
+      "absent": ["sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "sobol": {"curve": {"theta_1": 0.96168, "theta_2": 0.11252}, "scalar": {"theta_1": 0.71607, "theta_2": 0.28598}, "all": {"theta_1": 0.81479, "theta_2": 0.21626}}
     }
   },
   "correlated_errors": {
     "bpk run correlated_errors.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.39131, 0.095996], "theta_2": [1.2481, 0.1238]}
+      "posterior": {"theta_1": [0.38992, 0.095964], "theta_2": [1.2458, 0.12328]},
+      "largest log_prob": 2.6166,
+      "draws": 12800,
+      "sobol": {"curve": {"theta_1": 0.98419, "theta_2": 0.084435}, "scalar": {"theta_1": 0.71452, "theta_2": 0.30883}, "all": {"theta_1": 0.8229, "theta_2": 0.21865}},
+      "held out": {"d03": {"curve_00": [0.67723, 0.099435], "curve_02": [0.54763, 0.039707], "curve_04": [0.49398, 0.040008], "curve_06": [0.51963, 0.064164], "scalar_a": [83.305, 13.008]}, "d07": {"curve_00": [0.42944, 0.082238], "curve_02": [0.3799, 0.027687], "curve_04": [0.39101, 0.031646], "curve_06": [0.45951, 0.054275], "scalar_a": [59.383, 10.811]}},
+      "factor of the cross-validation": [5.3719, 5.3719]
     },
     "bpk closure correlated_errors.yaml --output-root OUT": {
       "exit": 0,
-      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"]
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"],
+      "mocks": 2,
+      "folds": 2,
+      "mocks' factor": "one per fold"
     }
   },
   "shared_noise_factor": {
     "bpk run shared_noise_factor.yaml --output-root OUT": {
       "exit": 0,
-      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35463, 0.018804], "theta_2": [1.172, 0.052732]}
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35463, 0.018804], "theta_2": [1.172, 0.052732]},
+      "largest log_prob": 6.3462,
+      "draws": 24000,
+      "sobol": {"curve": {"theta_1": 0.88663, "theta_2": 0.094057}, "scalar": {"theta_1": 0.70754, "theta_2": 0.29241}, "all": {"theta_1": 0.77885, "theta_2": 0.21343}},
+      "held out": {"d01": {"curve_00": [0.29537, 0.042421], "curve_02": [0.31124, 0.021204], "curve_04": [0.39848, 0.017327], "curve_06": [0.51091, 0.025067], "scalar_a": [52.595, 3.5201]}, "d03": {"curve_00": [0.76696, 0.050089], "curve_02": [0.5606, 0.025537], "curve_04": [0.49524, 0.020574], "curve_06": [0.48788, 0.029235], "scalar_a": [92.538, 4.3868]}},
+      "factor of the cross-validation": [null, 1.0]
     },
     "bpk closure shared_noise_factor.yaml --output-root OUT": {
       "exit": 0,
-      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/emulator_inflation.json"]
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/emulator_inflation.json"],
+      "mocks": 3,
+      "folds": 2,
+      "mocks' factor": 1.0
     }
   },
   "shared_noise_banks": {
     "bpk run shared_noise_banks.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.34362, 0.034286], "theta_2": [1.2071, 0.077264]}
+      "posterior": {"theta_1": [0.34335, 0.034177], "theta_2": [1.2013, 0.075356]},
+      "largest log_prob": 5.1697,
+      "draws": 12800,
+      "sobol": {"curve": {"theta_1": 0.98557, "theta_2": 0.11164}, "scalar": {"theta_1": 0.72586, "theta_2": 0.29001}, "all": {"theta_1": 0.82884, "theta_2": 0.21928}},
+      "held out": {"d01": {"curve_00": [0.32449, 0.039306], "curve_02": [0.31589, 0.021918], "curve_04": [0.38837, 0.026748], "curve_06": [0.49599, 0.018707], "scalar_a": [56.965, 11.012]}, "d04": {"curve_00": [0.86929, 0.052966], "curve_02": [0.65718, 0.032054], "curve_04": [0.56748, 0.033729], "curve_06": [0.52759, 0.025956], "scalar_a": [93.952, 12.927]}},
+      "factor of the cross-validation": [2.0007, 1.0]
     },
     "bpk closure shared_noise_banks.yaml --output-root OUT": {
       "exit": 0,
-      "absent": ["closure/folds.csv", "closure/held_out_banks.json", "closure/emulator_inflation.json", "closure/ignored_shared_noise_error.json"]
+      "absent": ["closure/folds.csv", "closure/held_out_banks.json", "closure/emulator_inflation.json", "closure/ignored_shared_noise_error.json"],
+      "mocks": 8,
+      "folds": 0,
+      "mocks' factor": 1.0,
+      "factor of the validation points": [0.8963, 1.0]
     }
   },
   "source_runs": {
     "bpk run source_runs.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.36119, 0.026846], "theta_2": [1.2335, 0.087503]}
+      "posterior": {"theta_1": [0.36442, 0.025773], "theta_2": [1.2359, 0.086989]},
+      "largest log_prob": 6.8344,
+      "draws": 12800,
+      "sobol": {"curve": {"theta_1": 0.986, "theta_2": 0.0987}, "scalar": {"theta_1": 0.70722, "theta_2": 0.27535}, "all": {"theta_1": 0.81829, "theta_2": 0.20497}},
+      "held out": {"d02": {"curve_00": [0.89296, 0.033952], "curve_02": [0.60212, 0.020592], "curve_04": [0.48828, 0.017455], "curve_06": [0.52509, 0.016738], "scalar_a": [134.31, 4.6207]}, "d08": {"curve_00": [0.21772, 0.030154], "curve_02": [0.21211, 0.016756], "curve_04": [0.24167, 0.013814], "curve_06": [0.30344, 0.013784], "scalar_a": [29.96, 2.9887]}},
+      "factor of the cross-validation": [2.4674, 1.0]
     }
   },
   "source_runs_shared_noise": {
     "bpk run source_runs_shared_noise.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.34137, 0.026667], "theta_2": [1.2496, 0.080677]}
+      "posterior": {"theta_1": [0.34414, 0.026284], "theta_2": [1.245, 0.079365]},
+      "largest log_prob": 5.7534,
+      "draws": 12800,
+      "sobol": {"curve": {"theta_1": 0.96714, "theta_2": 0.097016}, "scalar": {"theta_1": 0.71062, "theta_2": 0.2816}, "all": {"theta_1": 0.81868, "theta_2": 0.20384}},
+      "held out": {"d00": {"curve_00": [0.49598, 0.026456], "curve_02": [0.45274, 0.013984], "curve_04": [0.41968, 0.010978], "curve_06": [0.38534, 0.0099015], "scalar_a": [45.865, 1.9671]}, "d09": {"curve_00": [0.29345, 0.033849], "curve_02": [0.35991, 0.020173], "curve_04": [0.36452, 0.01588], "curve_06": [0.33476, 0.015292], "scalar_a": [15.772, 3.5274]}},
+      "factor of the cross-validation": [0.52493, 1.0]
     }
   },
   "too_short": {
     "bpk run too_short.yaml --output-root OUT": {
       "exit": 3,
-      "absent": ["inference/extrapolation.json", "inference/closure.json", "predictions/posterior_predictive.csv", "predictions/posterior_predictive_draws.npz", "validation/cross_validation.csv", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/derivatives.csv", "sensitivity/observables.csv", "sensitivity/sobol_bounds.csv", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.likelihood_chi2_per_observable", "validation/metrics.json: cross_validation.excess_z", "validation/metrics.json: cross_validation.emulator_inflation.factor", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "validation/metrics.json: cross_validation.emulator_inflation.applied"]
+      "absent": ["inference/extrapolation.json", "inference/closure.json", "predictions/posterior_predictive.csv", "predictions/posterior_predictive_draws.npz", "validation/cross_validation.csv", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/derivatives.csv", "sensitivity/observables.csv", "sensitivity/sobol_bounds.csv", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.likelihood_chi2_per_observable", "validation/metrics.json: cross_validation.excess_z", "validation/metrics.json: cross_validation.emulator_inflation.factor", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "validation/metrics.json: cross_validation.emulator_inflation.applied"],
+      "held out": {"d08": {"curve_00": [0.2356, 0.032948], "curve_02": [0.22193, 0.01464], "curve_04": [0.2485, 0.01059], "curve_06": [0.29752, 0.018005], "scalar_a": [31.45, 2.7255]}, "d11": {"curve_00": [0.99679, 0.050571], "curve_02": [0.7375, 0.026333], "curve_04": [0.64246, 0.01969], "curve_06": [0.62756, 0.028275], "scalar_a": [104.04, 5.2414]}}
     },
     "bpk closure too_short.yaml --output-root OUT": {
       "exit": 3,
@@ -108,35 +168,60 @@
     "bpk run gpy.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35818, 0.022158], "theta_2": [1.2263, 0.070076]}
+      "posterior": {"theta_1": [0.36014, 0.021088], "theta_2": [1.2197, 0.071192]},
+      "largest log_prob": 6.7477,
+      "draws": 8000,
+      "sobol": {"curve": {"theta_1": 1.0291, "theta_2": 0.095459}, "scalar": {"theta_1": 0.73403, "theta_2": 0.28041}, "all": {"theta_1": 0.85189, "theta_2": 0.20652}},
+      "held out": {"d05": {"curve_00": [0.74224, 0.072945], "curve_02": [0.52418, 0.052658], "curve_04": [0.46678, 0.038416], "curve_06": [0.49191, 0.043202], "scalar_a": [99.855, 13.351]}, "d10": {"curve_00": [0.38589, 0.062454], "curve_02": [0.34852, 0.044901], "curve_04": [0.35368, 0.030276], "curve_06": [0.38309, 0.038746], "scalar_a": [41.685, 10.52]}},
+      "factor of the cross-validation": [8.5104, 1.0]
     }
   },
   "surmise_pcsk": {
     "bpk run surmise_pcsk.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.37119, 0.045491], "theta_2": [1.2117, 0.076855]}
+      "posterior": {"theta_1": [0.39967, 0.081271], "theta_2": [0.91038, 0.47994]},
+      "largest log_prob": 3.8852,
+      "draws": 8000,
+      "sobol": {"curve": {"theta_1": 0.95212, "theta_2": 0.10654}, "scalar": {"theta_1": 0.97013, "theta_2": 0.034515}, "all": {"theta_1": 0.96258, "theta_2": 0.064709}},
+      "held out": {"d05": {"curve_00": [0.65229, 0.12794], "curve_02": [0.50298, 0.091983], "curve_04": [0.45122, 0.068715], "curve_06": [0.46287, 0.070978], "scalar_a": [81.582, 21.144]}, "d10": {"curve_00": [0.36173, 0.12528], "curve_02": [0.33881, 0.091055], "curve_04": [0.35471, 0.066655], "curve_06": [0.38708, 0.068873], "scalar_a": [38.543, 19.931]}},
+      "factor of the cross-validation": [1.0611, 1.0]
     }
   },
   "surmise_pcgp": {
     "bpk run surmise_pcgp.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.38419, 0.053688], "theta_2": [1.2324, 0.085025]}
+      "posterior": {"theta_1": [0.37954, 0.038429], "theta_2": [1.2337, 0.073089]},
+      "largest log_prob": 6.6573,
+      "draws": 8000,
+      "sobol": {"curve": {"theta_1": 0.95896, "theta_2": 0.094234}, "scalar": {"theta_1": 0.72319, "theta_2": 0.2779}, "all": {"theta_1": 0.81496, "theta_2": 0.20641}},
+      "held out": {"d05": {"curve_00": [0.61863, 0.12634], "curve_02": [0.45716, 0.089835], "curve_04": [0.44438, 0.068158], "curve_06": [0.53015, 0.069814], "scalar_a": [92.816, 21.088]}, "d10": {"curve_00": [0.28894, 0.12108], "curve_02": [0.2634, 0.086692], "curve_04": [0.34593, 0.064651], "curve_06": [0.49542, 0.064149], "scalar_a": [51.676, 18.889]}},
+      "factor of the cross-validation": [1.6066, 1.0]
     }
   },
   "emukit_linear": {
     "bpk run emukit_linear.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35615, 0.018623], "theta_2": [1.2172, 0.068303]}
+      "posterior": {"theta_1": [0.35594, 0.017832], "theta_2": [1.2161, 0.067344]},
+      "largest log_prob": 6.862,
+      "draws": 8000,
+      "sobol": {"curve": {"theta_1": 0.90867, "theta_2": 0.12232}, "scalar": {"theta_1": 0.71913, "theta_2": 0.29096}, "all": {"theta_1": 0.79495, "theta_2": 0.2235}},
+      "held out": {"d05": {"curve_00": [0.57527, 0.023889], "curve_02": [0.45195, 0.010949], "curve_04": [0.48808, 0.008667], "curve_06": [0.60021, 0.0083524], "scalar_a": [99.578, 1.7999]}, "d10": {"curve_00": [0.15741, 0.022804], "curve_02": [0.22306, 0.0098854], "curve_04": [0.36746, 0.0080368], "curve_06": [0.54217, 0.0073706], "scalar_a": [53.467, 1.629]}},
+      "factor of the cross-validation": [1.3472, 1.0]
     }
   },
   "emukit_nonlinear": {
     "bpk run emukit_nonlinear.yaml --output-root OUT": {
       "exit": 0,
       "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
-      "posterior": {"theta_1": [0.35788, 0.018977], "theta_2": [1.2163, 0.068921]}
+      "posterior": {"theta_1": [0.35657, 0.018558], "theta_2": [1.2144, 0.06636]},
+      "largest log_prob": 6.8813,
+      "draws": 14400,
+      "sobol": {"curve": {"theta_1": 0.90902, "theta_2": 0.12274}, "scalar": {"theta_1": 0.71808, "theta_2": 0.29192}, "all": {"theta_1": 0.79445, "theta_2": 0.22425}},
+      "held out": {"d05": {"curve_00": [0.58484, 0.022944], "curve_02": [0.44876, 0.009997], "curve_04": [0.48231, 0.0080895], "curve_06": [0.59692, 0.0076396], "scalar_a": [103.15, 1.7587]}, "d10": {"curve_00": [0.17083, 0.025582], "curve_02": [0.22963, 0.01148], "curve_04": [0.36725, 0.0074699], "curve_06": [0.53573, 0.010972], "scalar_a": [53.666, 1.5351]}},
+      "factor of the cross-validation": [6.0547, 1.0]
     }
   }
 }

@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 from bayesian_pocketknife.config import PCAGPSettings, load_config
-from bayesian_pocketknife.data import load_dataset
-from bayesian_pocketknife.errors import ConfigError, PocketknifeWarning
+from bayesian_pocketknife.data import TrainingData, load_dataset
+from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning
+from bayesian_pocketknife.runner import check_inputs
 from bayesian_pocketknife.validation import (
     THRESHOLDS,
     UNINFLATED_CHI2,
@@ -22,7 +23,7 @@ from bayesian_pocketknife.validation import (
     validate_holdout,
 )
 
-from .conftest import EXAMPLE
+from .conftest import EXAMPLE, edit_yaml
 
 
 @pytest.fixture(scope="module")
@@ -208,6 +209,8 @@ def test_too_few_points_to_cross_validate():
         check_cross_validation_feasible(50, 9, 60, 3)
     with pytest.raises(ConfigError, match="raise validation.cross_validation_folds or set it to null"):
         check_cross_validation_feasible(5, 9, 2, 3)
+    with pytest.raises(ConfigError, match="raise validation.cross_validation_folds or lower pca_components$"):
+        check_cross_validation_feasible(5, 9, 2, 3, required=True)  # emulator_inflation: cross_validated needs it
 
 
 def test_commands_that_do_not_cross_validate_archive_the_configured_folds(tmp_path):
@@ -262,3 +265,171 @@ def test_default_cross_validation_is_skipped_when_infeasible(tmp_path):
         config = load_config(work / "config.yaml")
         with pytest.raises(ConfigError, match="for cross-validation"):
             preflight(config, load_dataset(config))
+
+
+def _dependent_outputs(seed, n=30, extra=True):
+    """Runs of three observables, with their sum and mean (nothing new) if ``extra``."""
+    rng = np.random.default_rng(seed)
+    X = rng.uniform(size=(n, 2))
+    Y = np.column_stack([np.sin(3 * X[:, 0]), X[:, 1] ** 2, X[:, 0] * X[:, 1]])
+    if extra:
+        Y = np.column_stack([Y, Y.sum(axis=1), Y.mean(axis=1)])
+    return TrainingData(tuple(f"d{i:02d}" for i in range(n)), ("a", "b"), tuple("uvwxy"[: Y.shape[1]]), X, Y)
+
+
+def _holdout(training, k, **kwargs):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = validate_holdout(training, PCAGPSettings(pca_components=k, optimizer_restarts=0), 0.2, split_seed=1,
+                                  fit_seed=2, **kwargs)
+    return result, [str(w.message) for w in caught]
+
+
+def test_nothing_truncated_is_no_truncation_error():
+    """As many components as there are independent observables: the residuals are rounding errors."""
+    for seed in range(8):
+        result, messages = _holdout(_dependent_outputs(seed), 3)
+        assert not any("truncation" in m for m in messages), seed
+        assert result.metrics["truncation"]["energy_ratio"] is None and result.metrics["truncation"]["rank"] == 0
+        assert result.emulator.metadata()["truncation"]["rank"] == 0
+        assert result.by_observable["truncation_heldout_over_predicted"].isna().all()
+    result, _ = _holdout(_dependent_outputs(0), 2)
+    assert result.metrics["truncation"]["rank"] == 1 and result.metrics["truncation"]["energy_ratio"] > 0
+
+
+def test_as_many_components_as_the_runs_allow_leave_no_estimate_of_the_truncation_error(dataset):
+    training = dataset.training_data().subset(dataset.design_ids[:8])  # 6 of them to fit with
+    result, messages = _holdout(training, 5)
+    (message,) = [m for m in messages if "truncation" in m]
+    assert "5 PCA components reproduce the 6 training runs exactly" in message and "Use fewer components" in message
+    assert "times the training-residual estimate" not in message and "consider more components" not in message
+    assert result.metrics["truncation"]["energy_ratio"] is None
+
+
+def test_the_holdout_checks_the_measurement_covariance_before_the_fit(dataset, monkeypatch):
+    import bayesian_pocketknife.validation as validation
+
+    monkeypatch.setattr(validation, "make_emulator", lambda *args, **kwargs: pytest.fail("fitted"))
+    training, m = dataset.training_data(), dataset.n_observable
+    for cov, message in ((np.eye(m - 1), "covariance has shape"), (np.triu(np.ones((m, m))), "not symmetric"),
+                         (np.ones((m, m)), "not positive definite")):
+        with pytest.raises(InputError, match=message):
+            _holdout(training, 2, measurement_cov=cov)
+
+
+def test_the_overconfidence_check_does_not_depend_on_the_units():
+    """Cross sections in cm2 beside yields: standard deviations 1e18 apart."""
+    from bayesian_pocketknife.validation import _likelihood_chi2
+
+    rng = np.random.default_rng(3)
+    A, B, e = rng.normal(size=(12, 12)), rng.normal(size=(12, 4)), rng.normal(size=12)
+    C, S = A @ A.T, B @ B.T
+    units = np.where(np.arange(12) % 2, 1e-16, 1e2)
+    expected, got = _likelihood_chi2(e, S, C), _likelihood_chi2(e * units, S * np.outer(units, units), C * np.outer(units, units))
+    for key, value in expected.items():
+        assert got[key] == pytest.approx(value, rel=1e-9), key
+
+
+# --------------------------------------------------------------------------- training subsets that vary everything
+
+
+def _write_design(example_dir, toy, design, **validation):
+    """The synthetic example on ``design``."""
+    ids = [f"d{i}" for i in range(len(design))]
+    (example_dir / "design.csv").write_text("design_id,theta_1,theta_2\n" + "".join(
+        f"{i},{a!r},{b!r}\n" for i, (a, b) in zip(ids, np.asarray(design).tolist())))
+    rows = [f"{i},{o},{v!r}" for i, values in zip(ids, toy.simulator(np.asarray(design)).tolist())
+            for o, v in zip(toy.OBSERVABLE_IDS, values)]
+    (example_dir / "simulations.csv").write_text("design_id,observable_id,value\n" + "\n".join(rows) + "\n")
+
+    def change(config):
+        config["emulator"]["settings"].update(pca_components=1, optimizer_restarts=0)
+        config["inference"]["settings"].update(nwalkers=8, nsteps=200, discard=50)
+        config["predictions"] = {"posterior_draws": 20}
+        config["sensitivity"] = {"enabled": False}
+        config["validation"].update(validation)
+
+    edit_yaml(example_dir / "config.yaml", change)
+    return example_dir / "config.yaml"
+
+
+def _one_at_a_time(n=5):
+    """theta_2 differs in a single run: without it the training runs do not vary theta_2."""
+    return np.vstack([np.column_stack([np.linspace(0.1, 0.9, n), np.full(n, 1.0)]), [[0.5, 1.8]]])
+
+
+def test_a_holdout_that_leaves_a_parameter_constant_is_refused_by_name(example_dir, toy):
+    """It passed `bpk validate` and stopped `bpk run` in its second stage, without a word on the hold-out."""
+    messages = {}
+    for seed in range(12):
+        config = _write_design(example_dir, toy, _one_at_a_time(), seed=seed, cross_validation_folds=None)
+        try:
+            _checked(config)
+        except ConfigError as error:
+            messages[seed] = str(error)
+    assert 0 < len(messages) < 12  # one run of six is held out: about 1 seed in 6
+    for message in messages.values():
+        assert "the holdout (validation.fraction = 0.2) leaves runs" in message
+        assert "parameter(s) constant over the training runs: ['theta_2']" in message and "validation.seed" in message
+
+
+def _checked(config):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return check_inputs(config).summary
+
+
+def test_folds_that_leave_a_parameter_constant(example_dir, toy):
+    """Every cross-validation holds that run out once: folds asked for are refused, the default ones are skipped."""
+    seed = next(s for s in range(12) if "d5" not in holdout_split([f"d{i}" for i in range(6)], 0.2, s)[1])
+    config = _write_design(example_dir, toy, _one_at_a_time(), seed=seed)
+    summary = _checked(config)
+    assert summary["cross_validation_folds"] is None and summary["cross_validation_skipped_as_infeasible"]
+    config = _write_design(example_dir, toy, _one_at_a_time(), seed=seed, cross_validation_folds=3)
+    with pytest.raises(ConfigError, match=r"fold . of validation.cross_validation_folds = 3 leaves runs .*theta_2"):
+        _checked(config)
+
+
+def test_an_observable_that_only_one_run_changes(example_dir, toy):
+    config = _write_design(example_dir, toy, toy.design_points(10), cross_validation_folds=5)
+    _checked(config)
+    lines = (example_dir / "simulations.csv").read_text().splitlines()
+    flat = [line if not line.split(",")[1] == "scalar_a" else line.rsplit(",", 1)[0] + (",2.0" if line.startswith("d3,") else ",0.1")
+            for line in lines]
+    (example_dir / "simulations.csv").write_text("\n".join(flat) + "\n")
+    with pytest.raises(ConfigError, match=r"observable\(s\) constant over the training runs: \['scalar_a'\]"):
+        _checked(config)
+
+
+def test_a_closure_fold_that_leaves_a_parameter_constant(example_dir, toy):
+    from bayesian_pocketknife.closure import closure_preflight
+
+    config = load_config(_write_design(example_dir, toy, _one_at_a_time(9), cross_validation_folds=None))
+    config = config.model_copy(update={"closure": config.closure.model_copy(update={"folds": 3, "mocks": 9})})
+    with pytest.raises(ConfigError, match=r"fold . of closure.folds = 3 leaves runs .*theta_2.*run.seed"):
+        closure_preflight(config, load_dataset(config), None)
+
+
+def test_a_comparison_says_which_fold_it_cannot_fit(example_dir, toy):
+    from bayesian_pocketknife.comparison import run_comparison
+
+    config = _write_design(example_dir, toy, _one_at_a_time(9), cross_validation_folds=3)
+    edit_yaml(config, lambda c: c.update(comparison={"emulators": [{"name": "best fit"}]}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(PocketknifeError, match=r"best fit: fold . of .*folds = 3 leaves runs .*theta_2"):
+            run_comparison(config)  # its only emulator
+
+
+@pytest.mark.parametrize("command", ["run", "sensitivity", "compare-emulators"])
+def test_the_archived_configuration_runs_whichever_command_wrote_it(example_dir, toy, command):
+    """With 4 runs the default 5 folds are skipped; the archive of a command that does not cross-validate said 5,
+    which `bpk run` then refused."""
+    from bayesian_pocketknife.cli import main
+
+    config = _write_design(example_dir, toy, [[0.1, 0.5], [0.9, 1.0], [0.4, 1.9], [0.6, 0.2]])
+    edit_yaml(config, lambda c: c["run"].update(output_root=str(example_dir / "results")))
+    main([command, str(config)])
+    (archived,) = (example_dir / "results").glob("*/*/config/resolved.yaml")
+    assert load_config(archived).validation.cross_validation_folds is None
+    assert _checked(archived)["cross_validation_folds"] is None

@@ -24,7 +24,13 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
+import pandas as pd
 from scipy import special, stats
+
+from .errors import PocketknifeError
+
+#: The parameters of each kind of prior.
+PRIOR_PARAMETERS = {"uniform": (), "normal": ("mean", "sd"), "lognormal": ("median", "sigma")}
 
 #: Unit-cube margin for the prior transform of unbounded priors (F^-1(0) = -inf).
 UNIT_EPS = 1e-12
@@ -49,8 +55,15 @@ class Distribution:
     upper: float = np.inf
 
     def __post_init__(self) -> None:
-        if self.kind not in ("uniform", "normal", "lognormal"):
+        if self.kind not in PRIOR_PARAMETERS:
             raise ValueError(f"unknown prior distribution {self.kind!r}")
+        # A copy: the caller may go on to use the dict for another prior.
+        object.__setattr__(self, "params", dict(self.params))
+        if set(self.params) != set(PRIOR_PARAMETERS[self.kind]):
+            raise ValueError(f"a {self.kind} prior has the parameters {list(PRIOR_PARAMETERS[self.kind])}, not "
+                             f"{sorted(self.params)}; its bounds are the arguments lower and upper")
+        if self.kind == "lognormal" and self.lower == -np.inf:
+            object.__setattr__(self, "lower", 0.0)
         if not self.lower < self.upper:
             raise ValueError(f"prior minimum ({self.lower}) must be below maximum ({self.upper})")
         if self.kind == "uniform" and not (np.isfinite(self.lower) and np.isfinite(self.upper)):
@@ -64,7 +77,8 @@ class Distribution:
                 raise ValueError("a lognormal prior lives on positive values: minimum must be >= 0")
         if not self._usable:
             raise ValueError(f"the prior has no probability mass between {self.lower} and {self.upper} that "
-                             "can be computed (the interval lies too far in the tail)")
+                             "can be computed: the interval lies too far in the tail, or is so narrow that a uniform "
+                             "prior is the same")
 
     @classmethod
     def uniform(cls, lower: float, upper: float) -> Distribution:
@@ -86,6 +100,23 @@ class Distribution:
             hi = np.log(self.upper) if np.isfinite(self.upper) else np.inf
         return stats.truncnorm((lo - loc) / scale, (hi - loc) / scale, loc=loc, scale=scale)
 
+    @cached_property
+    def _normal_moments(self) -> tuple[float, float]:
+        """Mean and sd of the truncated normal.  Where the limits are close together compared with the sd (an almost
+        flat prior), by quadrature: scipy's variance there is the difference of nearly equal numbers."""
+        a, b = self.search_bounds
+        if b - a < 0.01 and min(abs(a), abs(b)) < 500:
+            x, w = np.polynomial.legendre.leggauss(16)
+            t = 0.5 * (b - a) * (1 + x)
+            p = w * np.exp(-t * (a + 0.5 * t))
+            p /= p.sum()
+            mean = p @ t
+            return float(self._loc + self._scale * (a + mean)), float(self._scale * np.sqrt(p @ (t - mean) ** 2))
+        with warnings.catch_warnings(), np.errstate(all="ignore"):
+            warnings.simplefilter("ignore")
+            mean, var = self._normal.stats("mv")
+            return float(mean), float(np.sqrt(var))
+
     def _to_normal(self, x: np.ndarray) -> np.ndarray:
         if self.kind == "normal":
             return x
@@ -100,7 +131,9 @@ class Distribution:
         if self.kind == "uniform":
             return True
         mean, sd = self._moments
-        return bool(np.isfinite(mean) and np.isfinite(sd) and sd > 0)
+        a, b = self.search_bounds
+        resolved = b - a > 1e-12 * max(1.0, abs(a) if np.isfinite(a) else 0.0, abs(b) if np.isfinite(b) else 0.0)
+        return bool(np.isfinite(mean) and np.isfinite(sd) and sd > 0 and resolved)
 
     @property
     def truncated(self) -> bool:
@@ -157,9 +190,7 @@ class Distribution:
         when the truncation is narrow, so the walker ball scales like the uniform case."""
         if self.kind == "uniform":
             return 1.0
-        with warnings.catch_warnings(), np.errstate(all="ignore"):
-            warnings.simplefilter("ignore")
-            sd = float(self._normal.std()) / self._scale
+        sd = self._normal_moments[1] / self._scale
         return float(np.sqrt(12.0) * sd) if np.isfinite(sd) and sd > 0 else float(np.sqrt(12.0))
 
     def unit_to_search(self, u) -> np.ndarray:
@@ -203,8 +234,7 @@ class Distribution:
         with warnings.catch_warnings(), np.errstate(all="ignore"):
             warnings.simplefilter("ignore")
             if self.kind == "normal":
-                mean, var = self._normal.stats("mv")
-                return float(mean), float(np.sqrt(var))
+                return self._normal_moments
             if not self.truncated:
                 mu, sigma = np.log(self.params["median"]), self.params["sigma"]
                 mean = np.exp(mu + sigma**2 / 2)
@@ -274,13 +304,26 @@ class Prior:
     def sd(self) -> np.ndarray:
         return np.array([d.sd for d in self.distributions])
 
+    def as_points(self, theta) -> np.ndarray:
+        """``theta`` as an array (n_point, n_parameter).  Of a table, the columns with the parameters' names are used."""
+        if isinstance(theta, pd.DataFrame):
+            missing = [n for n in self.names if n not in theta.columns]
+            if missing:
+                raise PocketknifeError(f"the points lack parameter column(s) {missing}")
+            theta = theta[list(self.names)]
+        points = np.atleast_2d(np.asarray(theta, dtype=float))
+        if points.ndim != 2 or points.shape[1] != self.ndim:
+            raise PocketknifeError(f"the points must have shape (n_point, {self.ndim}) in order {list(self.names)}; got "
+                                   f"{np.shape(theta)}")
+        return points
+
     def in_support(self, theta) -> np.ndarray:
-        theta = np.atleast_2d(theta)
+        theta = self.as_points(theta)
         return np.all((theta >= self.lower) & (theta <= self.upper), axis=1)
 
     def log_prob(self, theta) -> np.ndarray:
         """Normalized log density, ``-inf`` outside the support; shape ``(n_point,)``."""
-        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        theta = self.as_points(theta)
         if self.is_uniform:
             density = -float(np.sum(np.log(self.upper - self.lower)))
             return np.where(self.in_support(theta), density, -np.inf)

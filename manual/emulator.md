@@ -127,6 +127,12 @@ where it matters. The [statistical model](statistical_model.md#the-cross-validat
 - **The run warns** when *a* ≥ 1.2 with an excess of z ≥ 3 and nothing is inflated.
 - **Range.** The search spans 0.01 to 100. A factor at an end is reported as "at most 0.01" or "at least 100"
   (`factor_at_limit`), without a standard error.
+- **No estimate.** If not even 100 is enough although the errors at *a* = 1 are not significantly too large
+  (z < 3), there is no factor: `factor` is null, `no_estimate` gives the reason, and nothing is inflated. That can
+  happen with a scale parameter and few, noisy runs.
+- **It counts all parameter directions alike,** also those about which the data say little. Parameters that the data
+  hardly constrain therefore pull the factor to 1 or below, and the emulator can still be overconfident along
+  the others. If the posterior of some parameters is as wide as the prior, check with [`bpk closure`](closure.md).
 - **It is rough with few runs.** Each fold's emulator has fewer points than the final one, which matters most
   when points are few. On random smooth functions of three and five parameters (14 designs per size, five
   folds), it was more than 1.5 times the factor that 200 independent points needed in 14–79 % of the designs

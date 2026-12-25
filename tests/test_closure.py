@@ -9,19 +9,23 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import bayesian_pocketknife.closure as closure_module
 from bayesian_pocketknife.cli import main
 from bayesian_pocketknife.closure import (
+    LEVELS,
+    _linear_lines,
     _target_noise_cov,
     binomial_band,
     calibration_summary,
     closure_preflight,
+    linear_summary,
     mock_problem,
     plan_folds,
     run_closure,
 )
 from bayesian_pocketknife.config import load_config
 from bayesian_pocketknife.data import load_dataset
-from bayesian_pocketknife.errors import ConfigError
+from bayesian_pocketknife.errors import CalibrationCheckError, ConfigError
 
 from .conftest import edit_yaml
 from .test_training_noise import _add_se_column, _ar1, _set_correlated, _write_correlation
@@ -246,3 +250,99 @@ def test_a_single_mock_completes(example_dir, tmp_path):
     assert record.status == "completed" and len(record.mocks) == 1
     assert record.calibration["quantities"]["theta_1"]["bias_standard_error"] is None
     assert "## Calibration" in (record.run_dir / "summary.md").read_text()
+
+
+def test_a_study_that_fails_keeps_the_mocks_it_has_finished(example_dir, tmp_path, monkeypatch):
+    import bayesian_pocketknife.closure as closure
+
+    run_mock, done = closure._run_mock, []
+
+    def second_fails(*args):
+        if done:
+            raise RuntimeError("no more memory")
+        done.append(run_mock(*args))
+        return done[-1]
+
+    monkeypatch.setattr(closure, "_run_mock", second_fails)
+    with pytest.raises(RuntimeError, match="no more memory"):
+        _run(_setup(example_dir, tmp_path, mocks=3))
+    run = next((tmp_path / "results").glob("synthetic_example-closure/*/"))
+    kept = pd.read_csv(run / "closure" / "mocks.csv")
+    assert kept["mock"].tolist() == [0] and kept["mean_theta_1"][0] == pytest.approx(done[0]["mean_theta_1"])
+    status = json.loads((run / "status.json").read_text())
+    assert status["status"] == "failed" and status["failed_stage"] == "mocks"
+
+
+def test_a_study_failed_by_its_flags_names_the_stage(example_dir, tmp_path, monkeypatch):
+    import bayesian_pocketknife.closure as closure
+
+    real = closure.calibration_summary
+    monkeypatch.setattr(closure, "calibration_summary", lambda *a, **k: {**real(*a, **k), "flags": ["joint: a flag"]})
+    with pytest.raises(CalibrationCheckError, match="joint: a flag"):
+        _run(_setup(example_dir, tmp_path, mocks=1, on_diagnostic_flags="fail"))
+    run = next((tmp_path / "results").glob("synthetic_example-closure/*/"))
+    status = json.loads((run / "status.json").read_text())
+    assert status["status"] == "failed" and status["failed_stage"] == "calibration"
+    assert "failed in stage calibration" in (run / "run.log").read_text()
+    assert (run / "summary.md").is_file()
+
+
+def test_the_sampled_rms_z_is_weighted_as_the_calibration_is():
+    """Two mocks far out in the prior's tail, with large errors, count little; the linear columns count all equally."""
+    z = np.array([0.5, -1.0, 1.0, 6.0, -6.0])
+    weights = np.array([2.0, 1.5, 1.5, 0.0, 0.0])
+    mocks = pd.DataFrame({"mean_a": z, "truth_a": 0.0, "sd_a": 1.0, "linear_z_a": z, "linear_z2_averaged_a": z**2,
+                          "linear_model_share_a": 0.5, "linear_model_z_a": z, "linear_rank": 1, "linear_joint_chi2": z**2,
+                          **{f"linear_joint_coverage_{level}": 0.5 for level in LEVELS}})
+    plain = linear_summary(mocks, ("a",))
+    weighted = linear_summary(mocks.assign(prior_weight=weights), ("a",))
+    rms = np.sqrt(np.mean(z**2))
+    assert plain["parameters"]["a"]["rms_z_sampled"] == pytest.approx(rms)
+    assert weighted["parameters"]["a"]["rms_z_sampled"] == pytest.approx(np.sqrt(np.average(z**2, weights=weights)))
+    assert weighted["parameters"]["a"]["rms_z_linear"] == pytest.approx(rms)
+    assert "except in rms_z_sampled" in weighted["note"] and "except" not in plain["note"]
+    assert any("weighted with the prior" in line for line in _linear_lines(weighted, True, True))
+    assert not any("weighted with the prior" in line for line in _linear_lines(plain, True))
+
+
+def _parallel(order, stop_after=None):
+    """joblib's Parallel in this process: the results come back in another order, as from workers of unequal speed."""
+    def parallel(n_jobs, backend, return_as=None):
+        def run(calls):
+            calls = list(calls)
+            if return_as is None:  # the emulators' fits
+                return [function(*args, **kwargs) for function, args, kwargs in calls]
+            assert (n_jobs, backend, return_as) == (2, "loky", "generator_unordered")
+            return mocks(calls)
+
+        def mocks(calls):
+            for i, k in enumerate(order(len(calls))):
+                if i == stop_after:
+                    raise RuntimeError("a worker died")
+                function, args, kwargs = calls[k]
+                yield function(*args, **kwargs)
+
+        return run
+
+    return parallel
+
+
+def test_mocks_in_parallel_are_kept_as_they_finish(example_dir, tmp_path, monkeypatch):
+    """The workers returned several mocks at once and in order: a study that was stopped lost those done."""
+    config = example_dir / "config.yaml"
+    edit_yaml(config, lambda c: (c["inference"]["settings"].update(nwalkers=8, nsteps=60, discard=20),
+                                 c["emulator"]["settings"].update(optimizer_restarts=0)))
+
+    def study(name, jobs):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return run_closure(config, output_root=tmp_path / name, mocks=6, jobs=jobs)
+
+    one = study("one", 1).mocks.drop(columns="seconds")
+    monkeypatch.setattr(closure_module, "Parallel", _parallel(lambda n: [4, 0, 5, 2, 3, 1]))
+    pd.testing.assert_frame_equal(study("two", 2).mocks.drop(columns="seconds"), one)
+    monkeypatch.setattr(closure_module, "Parallel", _parallel(lambda n: [4, 0, 5, 2, 3, 1], stop_after=3))
+    with pytest.raises(RuntimeError, match="a worker died"):
+        study("stopped", 2)
+    [table] = (tmp_path / "stopped").glob("*/*/closure/mocks.csv")
+    assert pd.read_csv(table)["mock"].tolist() == [0, 4, 5]

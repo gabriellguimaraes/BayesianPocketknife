@@ -229,6 +229,7 @@ def test_the_report_tells_of_a_fit_that_one_optimizer_run_found(first_run, monke
     fits[1]["optimizer_runs"][1]["negative_log_marginal_likelihood"] = 1.5
     text = "\n".join(_section_emulator(record))
     assert "for 1 of the 3 components (2) only one optimizer run reached the best hyperparameters found" in text
+    assert "seldom means that a much better fit was missed" in text
 
 
 def test_the_report_tells_of_optima_behind_a_dip(first_run):
@@ -347,3 +348,215 @@ def test_no_truncation_ratio_when_every_component_is_kept(one_parameter_run):
     assert not any("truncation" in message for message in metrics["warnings"])
     summary = (one_parameter_run.run_dir / "summary.md").read_text()
     assert "PCA truncation: n/a (every component is kept)" in summary and "nan" not in summary
+
+
+# --------------------------------------------------------------------------- places, provenance, the command line
+
+
+@pytest.mark.parametrize("command", ["run", "closure", "sensitivity", "compare-emulators"])
+def test_a_place_that_cannot_be_written_is_a_clear_error(example_dir, tmp_path, capsys, command):
+    (tmp_path / "file").write_text("")  # stands in the way, also for root
+    assert main([command, str(example_dir / "config.yaml"), "--output-root", str(tmp_path / "file" / "results")]) == 2
+    assert "choose another place with --output-root" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_the_repository_of_another_project_is_not_the_code_revision(tmp_path, monkeypatch):
+    """BPK installed in an environment inside the repository of an analysis."""
+    import subprocess
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=x", "-c", "user.email=x@example.org", *args],
+                       check=True, capture_output=True)
+
+    package = tmp_path / ".venv" / "bayesian_pocketknife"
+    package.mkdir(parents=True)
+    (package / "runner.py").write_text("")
+    (tmp_path / "analysis.py").write_text("")
+    git("init")
+    git("add", "analysis.py")
+    git("commit", "-m", "an analysis")
+    monkeypatch.setattr(runner, "__file__", str(package / "runner.py"))
+    assert runner.code_revision() == {"available": False, "reason": "package source is not in a git clone"}
+    git("add", "-f", ".venv")
+    git("commit", "-m", "and now a clone")
+    assert runner.code_revision()["available"]
+
+
+def test_a_run_leaves_the_loggers_level_alone(first_run, tmp_path):
+    import logging
+
+    _, config, _ = first_run
+    logger = logging.getLogger("bayesian_pocketknife")
+    before = logger.level
+    try:
+        for level in (logging.NOTSET, logging.ERROR, logging.DEBUG):
+            logger.setLevel(level)
+            with runner._logging_to(tmp_path):
+                assert logger.isEnabledFor(logging.INFO)
+                logger.info("at level %s", level)
+            assert logger.level == level
+    finally:
+        logger.setLevel(before)
+    assert len((tmp_path / "run.log").read_text().splitlines()) == 3
+
+
+def _bpk(code: str, **environment):
+    """``code`` in a new Python, whose logging and encoding are its own."""
+    import os
+    import subprocess
+    import sys
+
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", errors="replace",
+                          env={**os.environ, "OPENBLAS_NUM_THREADS": "1", **environment})
+
+
+def test_the_command_shows_only_warnings_of_other_libraries():
+    done = _bpk("""
+import logging
+from bayesian_pocketknife import cli, runner
+
+def check(path):
+    logging.getLogger("GP").info("one of three lines per fit")
+    logging.getLogger("GP").warning("a warning of GPy")
+    logging.getLogger("bayesian_pocketknife").info("progress")
+    raise KeyboardInterrupt
+
+runner.check_inputs = check
+raise SystemExit(cli.main(["validate", "config.yaml"]))
+""")
+    assert done.returncode == 4, done.stderr
+    assert "a warning of GPy" in done.stderr and "progress" in done.stderr and "three lines" not in done.stderr
+    assert "interrupted before anything was written" in done.stderr and "Traceback" not in done.stderr
+
+
+def test_a_run_in_a_terminal_without_unicode(first_run, tmp_path):
+    """The summary could not be written after all the sampling, and `validate` could not print the names."""
+    import locale
+
+    _, config, _ = first_run
+    example = tmp_path / "example"
+    shutil.copytree(config.parent, example)
+    text = (example / "observables.csv").read_text(encoding="utf-8")
+    (example / "observables.csv").write_text(text.replace(",curve,", ",\u27e8pT\u27e9,"), encoding="utf-8")
+    parameters = (example / "parameters.yaml").read_text(encoding="utf-8")
+    assert "theta_1" in parameters and locale
+    edit_yaml(example / "config.yaml", lambda c: (c["run"].update(output_root=str(tmp_path / "results")),
+                                                  c["validation"].update(cross_validation_folds=None)))
+    done = _bpk(f"""
+import locale
+from bayesian_pocketknife.cli import main
+assert "UTF" not in locale.getpreferredencoding(False).upper(), locale.getpreferredencoding(False)
+raise SystemExit(main(["run", {str(example / 'config.yaml')!r}]))
+""", LC_ALL="C", PYTHONCOERCECLOCALE="0", PYTHONUTF8="0", PYTHONIOENCODING="ascii")
+    assert done.returncode == 0, done.stderr[-2000:]
+    (run_dir,) = (tmp_path / "results" / "synthetic_example").iterdir()
+    assert "\u27e8pT\u27e9" in (run_dir / "summary.md").read_text(encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- figures
+
+
+def test_figures_with_a_label_that_matplotlib_cannot_draw(first_run, tmp_path):
+    r"""\textrm is LaTeX that Matplotlib's formulas lack: the figures are drawn with the label as it is written."""
+    _, config, _ = first_run
+    example = tmp_path / "example"
+    shutil.copytree(config.parent, example)
+    parameters = yaml.safe_load((example / "parameters.yaml").read_text())
+    parameters["parameters"][0]["label"] = r"$\tau_{\textrm{fs}}$"
+    (example / "parameters.yaml").write_text(yaml.safe_dump(parameters, sort_keys=False))
+    edit_yaml(example / "config.yaml", lambda c: (c["run"].update(output_root=str(tmp_path / "results")),
+                                                  c["validation"].update(cross_validation_folds=None)))
+    record = run_analysis(example / "config.yaml")
+    assert record.status == "completed" and {"corner.png", "trace.png"} <= set(record.figures)
+    said = [w["message"] for w in record.warnings if "Matplotlib could not draw" in w["message"]]
+    assert said and all("shown as they are written" in m for m in said)
+
+
+def test_a_notebooks_own_figures_stay_open(first_run, tmp_path):
+    """BPK chose pyplot's file-only back end and closed every open figure."""
+    import matplotlib
+    import matplotlib.pyplot as plt
+
+    from bayesian_pocketknife.report import make_figures
+
+    record, _, _ = first_run
+    before = matplotlib.get_backend()
+    own = plt.figure()
+    try:
+        copied = copy.copy(record)
+        copied.run_dir = tmp_path
+        assert "corner.png" in make_figures(copied)
+        assert plt.get_fignums() == [own.number] and matplotlib.get_backend() == before
+    finally:
+        plt.close(own)
+
+
+@pytest.mark.parametrize("value, sd, least, expected", [
+    (172.539, 0.254, 3, "172.54"), (1869.66, 0.05, 4, "1869.660"), (1.0350, 0.0058, 3, "1.0350"), (0.123456, 0.2, 4, "0.1235"),
+    (12345.678, 300.0, 4, "12350"), (0.0, 0.1, 4, "0"), (1.5, 0.0, 4, "1.5"), (1.5, float("nan"), 4, "1.5")])
+def test_a_value_is_printed_with_the_digits_its_sd_needs(value, sd, least, expected):
+    from bayesian_pocketknife.report import _with_sd
+
+    assert float(_with_sd(value, sd, least)) == pytest.approx(float(expected), abs=1e-12)
+
+
+@pytest.mark.parametrize("x, digits, expected", [
+    (0.05, 2, "0.050"), (0.0333, 2, "0.033"), (1234.6, 4, "1235"), (1234.6, 2, "1235"), (-2.5, 2, "-2.5"), (0.0, 3, "0"),
+    (1.234e-5, 2, r"1.2 \times 10^{-5}"), (-3e7, 3, r"-3.00 \times 10^{7}")])
+def test_the_numbers_of_a_corner_title(x, digits, expected):
+    from bayesian_pocketknife.report import _math_number
+
+    assert _math_number(x, digits) == expected
+
+
+def test_a_narrow_posterior_far_from_zero_is_readable(example_dir, tmp_path, monkeypatch):
+    """Four digits of theta_1 = 1000.35 +- 0.02: the mean, all quantiles and the truth read 1000."""
+    from bayesian_pocketknife import report
+
+    design = pd.read_csv(example_dir / "design.csv")
+    design.assign(theta_1=design["theta_1"] + 1000).to_csv(example_dir / "design.csv", index=False)
+
+    def shift(c):
+        for name in ("minimum", "maximum"):
+            c["parameters"][0]["prior"][name] += 1000
+    edit_yaml(example_dir / "parameters.yaml", shift)
+    edit_yaml(example_dir / "truth.yaml", lambda c: c["parameters"].update(theta_1=c["parameters"]["theta_1"] + 1000))
+
+    def quick(c):
+        c["run"]["output_root"] = str(tmp_path / "results")
+        c["inference"]["settings"].update(nsteps=400, discard=100)
+        c["sensitivity"] = {"enabled": False}
+        c["validation"]["cross_validation_folds"] = None
+    edit_yaml(example_dir / "config.yaml", quick)
+    drawings = {}
+    original = report.save
+    monkeypatch.setattr(report, "save", lambda fig, path: drawings.update({path.name: fig}) or original(fig, path))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        record = run_analysis(example_dir / "config.yaml")
+    row = record.inference.summary_table().set_index("parameter").loc["theta_1"]
+    [line] = [ln for ln in (record.run_dir / "summary.md").read_text().split("### Posterior")[1].splitlines()
+              if ln.startswith("| theta_1 |")]
+    printed = [float(cell) for cell in line.strip("| ").split(" | ")[1:7]]
+    exact = [*row[["mean", "sd", "q025", "q500", "q975"]], 1000.35]
+    np.testing.assert_allclose(printed, exact, atol=0.05 * row["sd"])
+    title = drawings["corner.png"].axes[0].get_title()
+    assert title.startswith("theta_1 = ") and f"{row['q500']:.2f}" in title
+
+
+def test_corner_titles_of_a_single_parameter(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from bayesian_pocketknife import report
+
+    x = np.random.default_rng(0).normal(172.539, 0.254, size=(5000, 1))
+    parameter = SimpleNamespace(name="m_top", label="m_top", unit="GeV")
+    dataset = SimpleNamespace(n_parameter=1, parameters=(parameter,), parameter_names=("m_top",), truth=None,
+                              truth_vector=lambda: np.array([172.5]))
+    record = SimpleNamespace(dataset=dataset, inference=SimpleNamespace(flat_samples=lambda: x))
+    drawings = []
+    monkeypatch.setattr(report, "save", lambda fig, path: drawings.append(fig))
+    report.plot_corner(record, tmp_path / "corner.png")
+    assert drawings[0].axes[0].get_title().startswith("m_top = ${172.5")
+    drawings[0].savefig(tmp_path / "corner.png")

@@ -42,7 +42,8 @@ from __future__ import annotations
 
 import json
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,11 +63,13 @@ from .averaging import describe as describe_averaged
 from .config import AveragingSettings, PCAGPSettings
 from .data import TrainingData
 from .errors import ConfigError, PocketknifeError, PocketknifeWarning
-from .jsonio import json_text
+from .jsonio import write_json
 
 FORMAT_VERSION = 1
 #: Smallest accepted ratio of the last retained to the first PCA eigenvalue.
 MIN_EIGENVALUE_RATIO = 1e-12
+#: A smaller share than this of the outputs' whole variance is a rounding error.
+NO_VARIANCE = 1e-12
 # Bounds in normalized-target / unit-input units.  For very smooth outputs the marginal likelihood
 # rises along an unbounded amplitude/length-scale ridge; the amplitude cap ends that ridge before the
 # kernel matrix becomes ill-conditioned (fixed jitter vs. growing amplitude).  Upper-bound hits are
@@ -258,6 +261,16 @@ def require_shared_noise_support(settings: PCAGPSettings, emulator_class) -> Non
                           "points (common random numbers); use backend sklearn")
 
 
+@contextmanager
+def ill_conditioned_as_error(component: int) -> Iterator[None]:
+    """A failed factorization while the GP of a principal component (from 1) is fitted, as an error with advice."""
+    try:
+        yield
+    except np.linalg.LinAlgError as error:
+        raise PocketknifeError(f"GP for principal component {component} failed ({error}); the kernel matrix is "
+                               "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)") from None
+
+
 def check_pca_components(k: int, n_train: int, n_observable: int) -> None:
     """Reject a component count that the training data cannot support."""
     limit = min(n_train - 1, n_observable)
@@ -281,6 +294,9 @@ class PCAGPEmulator:
     gives_covariance_between_points = True
 
     def __init__(self, settings: PCAGPSettings, seed: int | None = None) -> None:
+        if settings.backend != self.backend:
+            raise ConfigError(f"{type(self).__name__} fits with back end {self.backend}, but these are the settings of "
+                              f"emulator.backend {settings.backend}: use make_emulator, which chooses the class")
         self.settings = settings
         self.seed = seed
         self._state: dict[str, Any] | None = None
@@ -346,17 +362,14 @@ class PCAGPEmulator:
                 "is 'deterministic'; they must not be ignored"
             )
 
+        constant = training.constant_columns()
+        if constant is not None:
+            raise PocketknifeError(f"no emulator can be fitted: {constant}")
         lower, upper = X.min(axis=0), X.max(axis=0)
-        if np.any(upper <= lower):
-            raise PocketknifeError("a training parameter column is constant; cannot scale inputs")
         unit_X = (X - lower) / (upper - lower)
 
         y_mean = Y.mean(axis=0)
         spread = Y.std(axis=0, ddof=0)
-        flat = np.ptp(Y, axis=0) == 0.0  # not spread == 0: the computed spread of a constant 0.1 is about 1e-17
-        if flat.any():
-            constant = [training.observable_ids[j] for j in np.flatnonzero(flat)]
-            raise PocketknifeError(f"observable(s) constant over the training points: {constant}")
         if settings.output_scaling == "measurement_sd":
             if output_scale is None:
                 raise PocketknifeError(
@@ -539,7 +552,8 @@ class PCAGPEmulator:
             noise = np.broadcast_to(np.asarray(alpha, dtype=float), len(y))
             draws, chain = sample_hyperparameters(unit_X, target, noise, self.settings.averaging or AveragingSettings(),
                                                   seed)
-            gp = AveragedGP(unit_X, target, noise, draws, y_mean, y_sd)
+            with ill_conditioned_as_error(j + 1):
+                gp = AveragedGP(unit_X, target, noise, draws, y_mean, y_sd)
             return gp, describe_averaged(gp, chain, j, seed, parameter_names)
         optimizer = RecordingLBFGSB()
         gp = GaussianProcessRegressor(
@@ -552,15 +566,9 @@ class PCAGPEmulator:
         )
         # scikit-learn's own "close to the bound" ConvergenceWarnings are replaced by the explicit
         # bound checks and per-run optimizer records in _describe_gp.
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), ill_conditioned_as_error(j + 1):
             warnings.simplefilter("ignore", ConvergenceWarning)
-            try:
-                gp.fit(unit_X, y)
-            except np.linalg.LinAlgError as error:
-                raise PocketknifeError(
-                    f"GP for principal component {j + 1} failed ({error}); the kernel matrix is "
-                    "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)"
-                ) from None
+            gp.fit(unit_X, y)
         return gp, _describe_gp(gp, j, seed, parameter_names, optimizer.runs)
 
     # ------------------------------------------------------------------ properties
@@ -777,6 +785,32 @@ class PCAGPEmulator:
         return self._require_fitted()["truncation_cov"].copy()
 
     @property
+    def truncated_fraction(self) -> float:
+        """The truncation covariance's share of the outputs' whole variance (NaN if these runs' outputs do not vary,
+        as the target's may not with source runs)."""
+        truncation = self._require_fitted()["truncation_cov"]
+        whole = self.standardized_variance
+        # Not whole > 0: the computed variance of outputs that do not vary is a rounding error.
+        return float(np.trace(truncation) / whole) if whole > NO_VARIANCE * len(truncation) else float("nan")
+
+    @property
+    def standardized_variance(self) -> float:
+        """The variance of the (target) training outputs in standardized units, summed over the observables."""
+        # Emulators saved before this was stored: the number of observables (right for one fidelity, scaled by its spread).
+        state = self._require_fitted()
+        return float(state.get("standardized_variance", len(state["truncation_cov"])))
+
+    def truncation_directions(self, eigenvalues: np.ndarray) -> np.ndarray:
+        """Which eigenvalues of the standardized truncation covariance are variance, and not rounding errors of the
+        largest one or of the outputs' whole variance (as when the components reproduce every observable)."""
+        return eigenvalues > max(1e-10 * float(np.max(eigenvalues)), NO_VARIANCE * self.standardized_variance)
+
+    @property
+    def nothing_truncated(self) -> bool:
+        """Whether the components reproduce the training outputs up to rounding errors."""
+        return bool(np.trace(self._require_fitted()["truncation_cov"]) <= NO_VARIANCE * self.standardized_variance)
+
+    @property
     def truncation_cov(self) -> np.ndarray:
         """Truncation covariance in original output units (theta-independent)."""
         state = self._require_fitted()
@@ -835,9 +869,9 @@ class PCAGPEmulator:
         u, v = self._component_predictions(unit_X)
         if noise_factor is None:
             return u, v
-        if len(self._standardized_factor(noise_factor)) != len(X):
-            raise PocketknifeError(f"noise factor has {len(noise_factor)} points, but {len(X)} prediction points "
-                                   "were given")
+        given = len(self._standardized_factor(noise_factor))
+        if given != len(X):
+            raise PocketknifeError(f"noise factor has {given} points, but {len(X)} prediction points were given")
         return u, v + self.component_noise_variance(None, noise_factor=noise_factor)
 
     def predict(self, points, noise_factor: np.ndarray | None = None) -> Prediction:
@@ -972,14 +1006,14 @@ class PCAGPEmulator:
         for j, gp in enumerate(state["gps"]):
             if isinstance(gp, AveragedGP):
                 draws[:, :, j] = gp.sample(self._gp_inputs(j, unit_X), n_draws, rng,
-                                           lambda cov, j=j: _psd_cholesky(cov, j))
+                                           _covariance_root)
                 if shared:
                     draws[:, :, j] += xi @ coefficients[:, j, :].T
                 continue
             mean, cov = gp.predict(self._gp_inputs(j, unit_X), return_cov=True)
             if shared:
                 mean = mean + xi @ coefficients[:, j, :].T
-            draws[:, :, j] = mean + rng.standard_normal((n_draws, n)) @ _psd_cholesky(cov, j).T
+            draws[:, :, j] = mean + rng.standard_normal((n_draws, n)) @ _covariance_root(cov).T
         return draws
 
     def transform_outputs(self, outputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -996,7 +1030,7 @@ class PCAGPEmulator:
         pca = state["pca"]
         trunc = state["truncation_cov"]
         trunc_eigen = np.linalg.eigvalsh(trunc)
-        rank = int(np.sum(trunc_eigen > 1e-10 * max(trunc_eigen.max(), 1e-300)))
+        rank = int(np.sum(self.truncation_directions(trunc_eigen)))
         return {
             "format_version": FORMAT_VERSION,
             "backend": self.backend,
@@ -1081,7 +1115,7 @@ class PCAGPEmulator:
                     else ""
                 ),
                 "trace_standardized": float(np.trace(trunc)),
-                "fraction_of_standardized_variance": _variance_fraction(trunc, state),
+                "fraction_of_standardized_variance": self.truncated_fraction,
                 "rank": rank,
                 "sd_original_units": np.sqrt(np.clip(np.diag(self.truncation_cov), 0, None)).tolist(),
             },
@@ -1106,6 +1140,7 @@ class PCAGPEmulator:
         payload = {
             "format_version": FORMAT_VERSION,
             "method": self.method,
+            "backend": self.backend,
             "settings": self.settings.model_dump(mode="json"),
             "seed": self.seed,
             "state": state,
@@ -1113,7 +1148,7 @@ class PCAGPEmulator:
             "reference": self._reference_prediction(),
         }
         joblib.dump(payload, model_path)
-        (directory / "metadata.json").write_text(json_text(self.metadata()))
+        write_json(directory / "metadata.json", self.metadata())  # last and whole: it marks a complete copy
         return directory
 
     @classmethod
@@ -1167,6 +1202,9 @@ class PCAGPEmulator:
             raise cls._unusable(directory, f"cannot be read ({type(error).__name__}: {error})") from error
         if payload.get("format_version") != FORMAT_VERSION or payload.get("method") != cls.method:
             raise PocketknifeError(f"{model_path}: unsupported emulator format")
+        if payload.get("backend", cls.backend) != cls.backend:
+            raise PocketknifeError(f"{model_path}: saved by the emulator of back end {payload['backend']}, not "
+                                   f"{cls.backend}; load it with load_emulator, which chooses the class")
         if "noise_KinvG" in payload["state"]:
             raise refused
         reference = payload.get("reference")
@@ -1187,12 +1225,6 @@ class PCAGPEmulator:
         if not all(np.all(np.abs(now[key] - reference[key]) <= tolerance) for key in reference):
             raise cls._unusable(directory, "gives other predictions than when it was saved")
         return emulator
-
-
-def _variance_fraction(cov: np.ndarray, state: dict[str, Any]) -> float:
-    """The trace of a standardized covariance over the (target) training outputs' standardized variance."""
-    # Emulators saved before this was stored: the number of observables (right for one fidelity, scaled by its spread).
-    return float(np.trace(cov) / state.get("standardized_variance", len(cov)))
 
 
 def ignored_noise_error(noise_covs: np.ndarray, measurement_cov: np.ndarray, observable_ids) -> dict[str, Any]:
@@ -1255,8 +1287,12 @@ def ignored_noise_message(summary: dict[str, Any], mock_noise: float | None = No
     )
 
 
-def _psd_cholesky(cov: np.ndarray, component: int) -> np.ndarray:
-    """Cholesky factor of a posterior covariance, with the smallest jitter that makes it work."""
+def _covariance_root(cov: np.ndarray) -> np.ndarray:
+    """R with R R^T = ``cov``, a posterior covariance: its Cholesky factor, with the smallest jitter that makes it work.
+
+    The variance left by many runs of a nearly linear output can be smaller than the rounding error of its own
+    computation, and the covariance then indefinite beyond any jitter: the root is then taken from its eigenvalues,
+    the negative ones as zero."""
     n = len(cov)
     jitter = 1e-10 * max(float(np.mean(np.diag(cov))), 1e-300)
     for _ in range(8):
@@ -1264,7 +1300,8 @@ def _psd_cholesky(cov: np.ndarray, component: int) -> np.ndarray:
             return np.linalg.cholesky(cov + jitter * np.eye(n))
         except np.linalg.LinAlgError:
             jitter *= 10
-    raise np.linalg.LinAlgError(f"posterior covariance of component {component + 1} is not positive definite")
+    eigenvalues, vectors = np.linalg.eigh(cov)
+    return vectors * np.sqrt(np.clip(eigenvalues, 0.0, None))
 
 
 def _remove_truncation_noise(raw: np.ndarray, mean_noise: np.ndarray, W: np.ndarray):

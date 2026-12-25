@@ -67,7 +67,7 @@ is a toy simulator with two parameters, whose true values are known:
 | `theta_1` | 0.35 | 0.321 ± 0.015 |
 | `theta_2` | 1.2 | 1.29 ± 0.05 |
 
-The truth lies on the 89 % contour of the joint posterior. One measurement can do that by chance. Whether the
+The truth lies on the 88 % contour of the joint posterior. One measurement can do that by chance. Whether the
 posteriors are right *on average* is what a closure study tests:
 
 ```bash

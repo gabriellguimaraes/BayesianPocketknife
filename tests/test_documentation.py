@@ -155,12 +155,28 @@ def test_python_functions_have_the_documented_arguments():
         assert ", ".join(signature) == arguments, function
 
 
+def test_calls_have_the_arguments_of_the_code():
+    """The calls that the page mentions in its text; those of its examples are run."""
+    text = (ROOT / "manual" / "python_api.md").read_text(encoding="utf-8").replace("\n", " ")
+    text = re.sub(r"```.*?```", "", text)
+    holders = [bpk, bpk.PCAGPEmulator, bpk.Problem, bpk.SamplerResult, bpk.PosteriorPredictive, bpk.Dataset]
+    checked = 0
+    for name, given in re.findall(r"`(?:\w+\.)?(\w+)\(([^`]*)\)`", text):
+        found = [inspect.signature(getattr(holder, name)) for holder in holders if hasattr(holder, name)]
+        assert found, name
+        names = re.findall(r"(\w+)(?:=[^,]+)?(?:, |$)", given)
+        accepted = [[p for p in signature.parameters if p != "self"] for signature in found]
+        assert any([p for p in parameters if p in names] == names for parameters in accepted), f"{name}({given})"
+        checked += bool(names)
+    assert checked > 12
+
+
 def test_python_names_exist():
     """Every name of the package that the page mentions, and the attributes of its results."""
     text = (ROOT / "manual" / "python_api.md").read_text(encoding="utf-8")
     assert {n for n in re.findall(r"bpk\.(\w+)", text) if not hasattr(bpk, n)} == set()
     for error in re.findall(r"`(\w+(?:Error|Interrupted|Warning))`", text):
-        assert error in bpk.__all__ or error == "KeyboardInterrupt", error
+        assert error in bpk.__all__ or error in ("KeyboardInterrupt", "ValueError"), error
     assert {n for n in bpk.__all__ if not hasattr(bpk, n)} == set()
 
 
@@ -213,7 +229,7 @@ QUANTILES = ["q025", "q050", "q160", "q500", "q840", "q950", "q975"]
 #: The files, columns and keys (dotted; <name>: one per parameter) that every 1.x version writes.  Add to these lists,
 #: never remove or rename.
 COMMON = {
-    "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
+    "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds", "study"],
     "summary.md": [],
     "run.log": [],
     "figures/": [],
@@ -277,8 +293,9 @@ CONDITIONAL = {
     "closure/ignored_shared_noise_error.json": [],
 }
 COMPARISON = {
-    "emulators.csv": ["emulator", "error", "stated_error", "factor_needed", "factor_joint", "factor_joint_low",
-                      "factor_joint_high", "components", "fit_seconds", "predict_milliseconds", "failed"],
+    "emulators.csv": ["emulator", "error", "noise", "stated_error", "factor_needed", "factor_joint",
+                      "factor_joint_low", "factor_joint_high", "components", "fit_seconds", "predict_milliseconds",
+                      "failed"],
     "comparison.json": [],
     "figures/emulators.png": [],
 }

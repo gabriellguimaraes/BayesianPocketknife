@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -17,6 +20,21 @@ def json_text(data: Any, default: Callable[[Any], Any] | None = None) -> str:
     """
     convert = None if default is None else lambda value: _plain(default(value))
     return json.dumps(_plain(data), indent=2, default=convert, allow_nan=False) + "\n"
+
+
+@contextmanager
+def replacing(path: Path) -> Iterator[Path]:
+    """A path beside ``path`` to write to, which takes the place of ``path`` at the end: a process that is killed, or
+    whose disk is full, never leaves half a file."""
+    partial = path.with_name(path.name + ".partial")
+    yield partial
+    os.replace(partial, path)
+
+
+def write_json(path: Path, data: Any, default: Callable[[Any], Any] | None = None) -> None:
+    """Write :func:`json_text` of ``data`` to ``path``."""
+    with replacing(path) as partial:
+        partial.write_text(json_text(data, default), encoding="utf-8")
 
 
 def _plain(value: Any) -> Any:
@@ -33,4 +51,4 @@ def _plain(value: Any) -> Any:
     return value
 
 
-__all__ = ["json_text"]
+__all__ = ["json_text", "replacing", "write_json"]

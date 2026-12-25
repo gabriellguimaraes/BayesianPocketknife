@@ -68,12 +68,13 @@ to an uninterrupted one.
   - A signal the process ignores stays ignored (for example Ctrl-C for `bpk run ... &`
     started from a script).
   - The run is marked `interrupted` in `status.json` and in its summary, and `bpk` exits
-    with code 4.
+    with code 4. While the inputs are read, nothing is written yet: start the command again.
   - A run killed outright (SIGKILL, a node failure) keeps the status `running`. It can be
     resumed too: `status.json` is updated after every stage.
   - `bpk closure`, `bpk sensitivity` and `bpk compare-emulators` are marked and exit in the same
-    way, but cannot be resumed. A `bpk closure --jobs N` ends its worker processes too, unless it
-    is killed outright: then stop those that are left yourself.
+    way, but cannot be resumed. The mocks that a closure study had finished are in
+    `closure/mocks.csv`. A `bpk closure --jobs N` ends its worker processes too, unless it is
+    killed outright: then stop those that are left yourself.
 - **Resuming** finishes the run in its own directory:
 
   ```bash

@@ -86,6 +86,14 @@ RESERVED_NAMES = frozenset(
 )
 #: Largest accepted |C_ij - C_ji| / sqrt(C_ii C_jj) in a supplied covariance.
 COVARIANCE_SYMMETRY_TOLERANCE = 1e-8
+#: A measurement covariance whose correlation matrix has a smaller eigenvalue is reported: written with 8 digits, a
+#: singular one is accepted with 1e-9 to 1e-8, and moved posteriors by up to 3 sd.
+NEARLY_SINGULAR = 1e-6
+#: A scale parameter that multiplies or divides an observable by more than this is reported: in the middle of a prior that
+#: hardly allows 1, and at the median of the posterior (if the prior did not show it).
+SCALE_PRIOR_FAR, SCALE_POSTERIOR_FAR = 1.5, 2.0
+#: Simulated values that vary by less than this, relative to their size, are constant up to rounding.
+ROUNDING = 1e-13
 _PREVIEW = 5
 
 
@@ -231,11 +239,11 @@ class TrainingData:
         )
 
     def without_points(self, points: np.ndarray) -> TrainingData:
-        """These runs without those at any of ``points`` (n, n_parameter), matched as in
-        :func:`matching_points`."""
+        """These source runs without those at any of ``points`` (n, n_parameter), as :func:`source_runs_at` finds
+        them."""
         if len(points) == 0:
             return self
-        drop = matching_points(self.design, np.asarray(points, dtype=float)).any(axis=1)
+        drop = source_runs_at(np.asarray(points, dtype=float), self.design).any(axis=0)
         return self.subset([d for d, out in zip(self.design_ids, drop) if not out]) if drop.any() else self
 
     def recognize_independent_runs(self) -> TrainingData:
@@ -252,6 +260,24 @@ class TrainingData:
         if corr is None:
             return self if source is self.source else replace(self, source=source)
         return replace(self, output_corr=corr, output_noise_factor=None, source=source)
+
+    def constant_columns(self) -> str | None:
+        """The parameters and observables that are the same in all runs, in words (None if all vary): no emulator can
+        be fitted to them.  With source runs each must vary over the target runs or over the source runs: one value
+        here and another there tells nothing (in the source runs it may be a placeholder)."""
+        runs = [self] if self.source is None else [self, self.source]
+        # Not a zero variance: the computed variance of a constant 0.1 is a rounding error.
+        fixed, flat = (np.all([np.ptp(getattr(r, name), axis=0) == 0 for r in runs], axis=0)
+                       for name in ("design", "outputs"))
+        found = [f"{what}(s) constant over the training runs: {[name for name, x in zip(names, same) if x]}"
+                 for what, names, same in (("parameter", self.parameter_names, fixed),
+                                           ("observable", self.observable_ids, flat)) if same.any()]
+        return "; ".join(found) or None
+
+    def without_noise(self) -> TrainingData:
+        """The runs' parameters and values alone."""
+        source = None if self.source is None else self.source.without_noise()
+        return replace(self, output_se=None, output_corr=None, output_noise_factor=None, source=source)
 
     def without_source(self) -> TrainingData:
         """The target runs alone (for a target-only emulator)."""
@@ -289,20 +315,66 @@ def matching_points(a: np.ndarray, b: np.ndarray, tolerance: float = SAME_POINT_
     return np.all(np.abs(a[:, None, :] - b[None, :, :]) <= tolerance * span, axis=2)
 
 
+def source_runs_at(points: np.ndarray, source_design: np.ndarray, tolerance: float = SAME_POINT_TOLERANCE) -> np.ndarray:
+    """(len(points), len(source_design)) mask of the source runs at the same parameters as each point, compared in the
+    parameters that vary over the source runs: the source model may not have the others (a constant column)."""
+    points, source_design = np.atleast_2d(points), np.atleast_2d(source_design)
+    varied = np.ptp(source_design, axis=0) > 0
+    if not varied.any():
+        varied[:] = True
+    return matching_points(points[:, varied], source_design[:, varied], tolerance)
+
+
+def absent_from_source(design: np.ndarray, source_design: np.ndarray) -> np.ndarray:
+    """Mask of the parameters that the source model does not have, as its runs' column says: one value, further from the
+    design than the design is wide (a placeholder such as -999).  One value nearer is the one it was run at."""
+    low, high, value = np.min(design, axis=0), np.max(design, axis=0), np.asarray(source_design)[0]
+    return (np.ptp(source_design, axis=0) == 0) & (np.maximum(low - value, value - high) > high - low)
+
+
+def _warn_constant_in_source(path: Path, names: Sequence[str], design: np.ndarray, source_design: np.ndarray) -> None:
+    """Warn of the parameters that the source runs do not vary, and say how the emulator takes them."""
+    constant, absent = np.ptp(source_design, axis=0) == 0, absent_from_source(design, source_design)
+    for which, meaning in ((constant & ~absent, "taken as the value(s) at which they were run"),
+                           (absent, "so far from the design that the source model is taken not to have them")):
+        if which.any():
+            values = ", ".join(f"{names[j]} = {source_design[0, j]:g}" for j in np.flatnonzero(which)[:5])
+            _warn(f"{path}: parameter column(s) {_preview([names[j] for j in np.flatnonzero(which)])} are constant across "
+                  f"these runs ({values}), {meaning}; only the target runs inform the emulator of their effect")
+
+
+def _expected_by_chance(n_points: int, design: np.ndarray) -> float:
+    """How many of ``n_points`` unrelated points lie within NEAR_POINT_TOLERANCE of a run of ``design`` (both uniform)."""
+    p = max(1, int((np.ptp(design, axis=0) > 0).sum()))
+    return n_points * min(1.0, len(design) * (2 * NEAR_POINT_TOLERANCE) ** p)
+
+
 def _warn_almost_matching(path: Path, design: np.ndarray, source_design: np.ndarray) -> None:
     """Warn when many target runs have a source run close to them but not at the same parameters: the same design
     rounded differently, whose source counterparts validation then keeps in training."""
-    same = matching_points(design, source_design).any(axis=1)
-    near = matching_points(design, source_design, NEAR_POINT_TOLERANCE).any(axis=1) & ~same
-    n, p = design.shape
-    # Expected number of such pairs for unrelated designs (uniform points).
-    chance = n * min(1.0, len(source_design) * (2 * NEAR_POINT_TOLERANCE) ** p)
+    same = source_runs_at(design, source_design).any(axis=1)
+    near = source_runs_at(design, source_design, NEAR_POINT_TOLERANCE).any(axis=1) & ~same
+    n = len(design)
+    chance = _expected_by_chance(n, source_design)
     if near.sum() >= max(2, 0.2 * n, 3 * chance):
         _warn(
             f"{path}: {int(near.sum())} of {n} target runs have a source run within {NEAR_POINT_TOLERANCE:g} of the "
             f"parameter ranges but not at the same parameters (within {SAME_POINT_TOLERANCE:g}). If these are the same "
             "points written with different numbers of digits, use the same values in both files: otherwise the source "
             "runs at held-out target points stay in the training data, and validation errors come out too small"
+        )
+
+
+def _warn_validation_on_design(path: Path, points: np.ndarray, design: np.ndarray) -> None:
+    """Warn when validation points repeat design points, as with the same seed for both designs."""
+    near = int(matching_points(points, design, NEAR_POINT_TOLERANCE).any(axis=1).sum())
+    n = len(points)
+    if near >= max(1, 0.1 * n, 3 * _expected_by_chance(n, design)):
+        _warn(
+            f"{path}: {near} of {n} validation points lie at design points (within {NEAR_POINT_TOLERANCE:g} of the "
+            "parameter ranges). The emulator is fitted to the runs there, so they cannot show how wrong it is between "
+            "them: the checks at the validation points come out too good. Use other points, for example from another "
+            "random seed"
         )
 
 
@@ -576,7 +648,7 @@ def _csv_header(path: Path) -> tuple[list[str], str | None]:
     try:
         with open(path, newline="", encoding="utf-8-sig") as handle:
             rows = csv.reader(handle)
-            header = next(rows, [])
+            header = next((row for row in rows if row), [])  # pandas skips blank lines too
             for row in rows:
                 if len(row) > len(header):
                     return header, (f"line {rows.line_num} has {len(row)} fields, and the header has {len(header)}: is "
@@ -638,16 +710,21 @@ def read_saved_table(path: Path, **options: Any) -> pd.DataFrame:
 
 def _id_column(table: pd.DataFrame, column: str, path: Path) -> list[str]:
     values = [str(v) for v in table[column]]
-    empty = [i + 2 for i, v in enumerate(values) if v == ""]
+    empty = [i + 1 for i, v in enumerate(values) if v == ""]
     if empty:
-        raise InputError(f"{path}: column {column!r} is empty on line(s) {_preview(empty)}")
+        raise InputError(f"{path}: column {column!r} is empty in data row(s) {_preview(empty)} (the header and blank "
+                         "lines are not counted)")
+    _refuse_padded(values, column, path)
+    return values
+
+
+def _refuse_padded(values: Sequence[str], column: str, path: Path) -> None:
     padded = [v for v in values if v != v.strip()]
     if padded:
         raise InputError(
             f"{path}: column {column!r} has value(s) with leading/trailing whitespace: "
             f"{_preview(padded)}"
         )
-    return values
 
 
 def _require_unique(keys: Sequence[Any], path: Path, what: str) -> None:
@@ -815,8 +892,8 @@ def resolve_scale_powers(
 def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design",
                 allow_constant: bool = False) -> tuple[tuple[str, ...], np.ndarray]:
     """Read ``design.csv`` (or another table of its format, named ``role`` in messages); return sorted design
-    IDs and the design matrix.  ``allow_constant`` (source runs) turns the error for a parameter with one value
-    in the whole design into a warning."""
+    IDs and the design matrix.  ``allow_constant`` (source runs): a parameter may have one value in the whole
+    design (:func:`_warn_constant_in_source` then reports it)."""
     path = Path(path)
     names = [p.name for p in parameters]
     table = _read_table(
@@ -834,11 +911,7 @@ def load_design(path: Path, parameters: Sequence[Parameter], role: str = "design
     design = design[order]
 
     constant = [names[j] for j in range(len(names)) if np.ptp(design[:, j]) == 0.0]
-    if constant and allow_constant:
-        # The source model may not have one of the target's parameters, or may have been run at one value of it.
-        _warn(f"{path}: parameter column(s) {_preview(constant)} are constant across these runs; only the target "
-              "runs inform the emulator of their effect")
-    elif constant:
+    if constant and not allow_constant:
         raise InputError(
             f"{path}: parameter column(s) {_preview(constant)} are constant across the design; "
             "a fixed parameter cannot be emulated or inferred (fixed parameters are not supported yet)"
@@ -872,6 +945,7 @@ def load_observables(path: Path) -> pd.DataFrame:
     _require_unique(ids, path, "observable_id(s)")
     if "group" not in table.columns:
         table.insert(3, "group", "")
+    _refuse_padded(table["group"], "group", path)
     own_group = {o for o, group in zip(ids, table["group"]) if not group}
     if shared := sorted(own_group & set(table["group"])):
         raise InputError(f"{path}: group name(s) {_preview(shared)} are also observables without a group, and those "
@@ -957,8 +1031,11 @@ def load_simulations(
             _warn(f"{path}: all simulation standard errors are zero; the training data are effectively deterministic")
 
     spread = np.ptp(outputs, axis=0)
-    constant = [observable_ids[j] for j in np.flatnonzero(spread == 0.0)]
+    scale = np.max(np.abs(outputs), axis=0)
+    flat = spread <= ROUNDING * scale
+    constant = [observable_ids[j] for j in np.flatnonzero(flat)]
     if constant and allow_constant:
+        outputs[:, flat] = outputs[0, flat]
         # A source model may leave an effect out; the multifidelity emulator scales by both fidelities' spread.
         _warn(f"{path}: observable(s) {_preview(constant)} are constant across these runs, which carry no "
               "information on how they vary")
@@ -967,8 +1044,7 @@ def load_simulations(
             f"{path}: observable(s) {_preview(constant)} are constant across the design and cannot be "
             "standardized or emulated; remove them from observables.csv and the other tables"
         )
-    scale = np.max(np.abs(outputs), axis=0)
-    tiny = [observable_ids[j] for j in np.flatnonzero((spread > 0.0) & (spread <= 1e-10 * scale))]
+    tiny = [observable_ids[j] for j in np.flatnonzero(~flat & (spread <= 1e-10 * scale))]
     if tiny:
         _warn(f"{path}: observable(s) {_preview(tiny)} vary by less than 1e-10 relative to their magnitude")
     return _readonly(outputs), (None if output_se is None else _readonly(output_se))
@@ -1038,19 +1114,35 @@ def load_measurement_covariance(
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Read the long-form covariance file; every ordered pair is required."""
     path = Path(path)
-    cov = _read_pair_matrix(path, "measurement covariance", "covariance", observable_ids)
+    cov, info = check_covariance(
+        _read_pair_matrix(path, "measurement covariance", "covariance", observable_ids), observable_ids, str(path))
+    if info["correlation_min_eigenvalue"] < NEARLY_SINGULAR:
+        _warn(f"{path}: the covariance is nearly singular (smallest eigenvalue of its correlation matrix: "
+              f"{info['correlation_min_eigenvalue']:.2g}): it says that a combination of the observables has almost no "
+              "uncertainty, and the posterior then depends on the last digits of the files. Leave out an observable "
+              "that the others determine (one bin of a normalized spectrum, a sum or a mean), or write the file with "
+              "all digits if the covariance is right")
+    return _readonly(cov), info
 
+
+def check_covariance(cov: np.ndarray, observable_ids: Sequence[str], where: str) -> tuple[np.ndarray, dict[str, Any]]:
+    """(``cov`` symmetrized, facts about it); InputError if it is not symmetric or not positive definite."""
+    n = len(observable_ids)
+    if cov.shape != (n, n):
+        raise InputError(f"{where}: covariance has shape {cov.shape}, expected {(n, n)}")
+    if not np.all(np.isfinite(cov)):
+        raise InputError(f"{where}: covariance has values that are not finite")
     diag = np.diag(cov)
     nonpositive = [observable_ids[k] for k in np.flatnonzero(diag <= 0.0)]
     if nonpositive:
-        raise InputError(f"{path}: diagonal variances must be positive for {_preview(nonpositive)}")
+        raise InputError(f"{where}: diagonal variances must be positive for {_preview(nonpositive)}")
     scale = np.sqrt(np.outer(diag, diag))
     asym = np.abs(cov - cov.T) / scale
     worst = np.unravel_index(np.argmax(asym), asym.shape)
     if asym[worst] > COVARIANCE_SYMMETRY_TOLERANCE:
         a, b = observable_ids[worst[0]], observable_ids[worst[1]]
         raise InputError(
-            f"{path}: covariance is not symmetric: ({a!r}, {b!r}) and ({b!r}, {a!r}) differ by "
+            f"{where}: covariance is not symmetric: ({a!r}, {b!r}) and ({b!r}, {a!r}) differ by "
             f"{asym[worst]:.3g} in correlation units (tolerance {COVARIANCE_SYMMETRY_TOLERANCE:g})"
         )
     cov = 0.5 * (cov + cov.T)
@@ -1058,24 +1150,30 @@ def load_measurement_covariance(
     if np.abs(corr).max() > 1.0 + 1e-12:
         k = np.unravel_index(np.argmax(np.abs(corr)), corr.shape)
         raise InputError(
-            f"{path}: implied correlation of ({observable_ids[k[0]]!r}, {observable_ids[k[1]]!r}) "
-            f"is {corr[k]:.6g}, outside [-1, 1]"
+            f"{where}: implied correlation of ({observable_ids[k[0]]!r}, {observable_ids[k[1]]!r}) "
+            f"is {corr[k]:.10g}, outside [-1, 1]"
         )
     eigenvalues = np.linalg.eigvalsh(corr)
+    # Singular to rounding: then it is chance whether the Cholesky factorization fails.
+    singular = eigenvalues[0] <= n * np.finfo(float).eps * eigenvalues[-1]
     try:
         np.linalg.cholesky(cov)
     except np.linalg.LinAlgError:
+        singular = True
+    if singular:
         raise InputError(
-            f"{path}: covariance is not positive definite (smallest eigenvalue of the correlation "
-            f"matrix: {eigenvalues[0]:.3g})"
-        ) from None
+            f"{where}: covariance is not positive definite (smallest eigenvalue of the correlation matrix: "
+            f"{eigenvalues[0]:.3g}). If that is zero up to rounding, one observable follows from the others (a bin of "
+            "a normalized spectrum, a sum or a mean): leave it out. A covariance estimated from samples needs more "
+            "samples than observables, and one written with few digits needs more of them"
+        )
     info = {
         "max_relative_asymmetry": float(asym[worst]),
         "symmetrized": True,
         "correlation_min_eigenvalue": float(eigenvalues[0]),
         "correlation_condition_number": float(eigenvalues[-1] / eigenvalues[0]),
     }
-    return _readonly(cov), info
+    return cov, info
 
 
 def load_simulation_correlation(
@@ -1140,18 +1238,20 @@ def load_simulation_correlation(
         )
     corr = 0.5 * (corr + np.swapaxes(corr, 1, 2))
     corr[:, np.arange(m), np.arange(m)] = 1.0
-    if np.abs(corr).max() > 1.0:
+    if np.abs(corr).max() > 1.0 + CORRELATION_TOLERANCE:
         b, a, c = np.unravel_index(np.argmax(np.abs(corr)), corr.shape)
         raise InputError(
-            f"{path}: {where(b)}correlation of ({observable_ids[a]!r}, {observable_ids[c]!r}) is {corr[b, a, c]:.6g}, "
+            f"{path}: {where(b)}correlation of ({observable_ids[a]!r}, {observable_ids[c]!r}) is {corr[b, a, c]:.10g}, "
             "outside [-1, 1]"
         )
+    corr = np.clip(corr, -1.0, 1.0)  # cov / (sd sd') of proportional observables is 1 up to rounding
     eigenvalues = np.linalg.eigvalsh(corr)[:, 0]
     if eigenvalues.min() < -CORRELATION_TOLERANCE:
         b = int(np.argmin(eigenvalues))
         raise InputError(
             f"{path}: {where(b)}correlation matrix is not positive semidefinite "
-            f"(smallest eigenvalue {eigenvalues[b]:.3g})"
+            f"(smallest eigenvalue {eigenvalues[b]:.3g}); if it was estimated from fewer samples than observables, "
+            "write it with at least 10 digits"
         )
     off = ~np.eye(m, dtype=bool)
     info = {
@@ -1221,17 +1321,20 @@ def _read_h5_cube(
         extra = [n for n in names if n not in datasets]
         if extra:
             raise InputError(f"{path}: unsupported entries {_preview(extra)}: remove them; they are never ignored")
-        for name in datasets:
-            if not isinstance(handle[name], h5py.Dataset):
-                raise InputError(f"{path}: {name!r} must be a dataset, not a group")
-        file_designs = _h5_ids(path, handle["design_id"], "design_id")
-        file_observables = _h5_ids(path, handle["observable_id"], "observable_id")
-        raw = handle[cube][()]
-        attrs = {key: handle.attrs[key] for key in handle.attrs}
+        try:
+            for name in datasets:
+                if not isinstance(handle[name], h5py.Dataset):
+                    raise InputError(f"{path}: {name!r} must be a dataset, not a group")
+            file_designs = _h5_ids(path, handle["design_id"], "design_id")
+            file_observables = _h5_ids(path, handle["observable_id"], "observable_id")
+            raw = handle[cube][()]
+            attrs = {key: handle.attrs[key] for key in handle.attrs}
+        except (KeyError, OSError) as error:  # a link to nothing, a compression that is not installed, damaged data
+            raise InputError(f"{path}: cannot read its datasets ({error})") from None
     if raw.dtype.kind not in "fiu":
         raise InputError(f"{path}: dataset {cube!r} must hold numbers, not {raw.dtype}")
     expected = (len(file_designs), len(file_observables))
-    if raw.ndim != 3 or raw.shape[:2] != expected or raw.shape[2] < 1:
+    if np.ndim(raw) != 3 or raw.shape[:2] != expected or raw.shape[2] < 1:
         raise InputError(
             f"{path}: dataset {cube!r} has shape {raw.shape}; expected (n_design_id, n_observable_id, k) = "
             f"{expected} + (k,) with k >= 1"
@@ -1375,6 +1478,8 @@ def _replicate_noise(path: Path, replicates: np.ndarray, attrs: dict[str, Any], 
     se = np.sqrt((factor**2).sum(axis=2))
     values = np.asarray(values, dtype=float)
     offset = np.abs(values - mean)
+    size = np.abs(mean)
+    offset[(offset <= 1e-5 * size) | (offset <= ROUNDING * size.max(axis=0))] = 0.0  # rounding, or the file's digits
     z = np.divide(offset, se, out=np.where(offset > 0, np.inf, 0.0), where=se > 0)
     far = z > REPLICATE_VALUE_Z_MAX
     if far.any():
@@ -1585,14 +1690,78 @@ def load_truth(path: Path, parameters: Sequence[Parameter]) -> dict[str, float]:
     return truth
 
 
+def _multiplies_by(p: Parameter, value: float) -> float:
+    """How far from 1, as a factor above it, the scale parameter's factor on an observable is at ``value``."""
+    return float(np.exp(max(abs(term.power * np.log(value)) for term in p.scales)))
+
+
+def _prior_far_from_one(p: Parameter) -> bool:
+    return not 0.025 <= float(p.prior.cdf(1.0)) <= 0.975 and _multiplies_by(p, float(p.prior.ppf(0.5))) > SCALE_PRIOR_FAR
+
+
+def _scale_message(p: Parameter, what: str, middle: float) -> str:
+    return (f"the {what} of the scale parameter {p.name!r} is centred at {middle:.3g}. The checks of the emulator against "
+            "the measurement errors (the inflation factor too) and output_scaling: measurement_sd take scale parameters "
+            "as 1, so here they use the wrong scale. Multiply the simulated values that it scales, and their errors, by "
+            f"{middle:.3g} to its power, and give the prior relative to that value")
+
+
+def _warn_scale_far_from_one(parameters: Sequence[Parameter], path: Path) -> None:
+    """The checks of the emulator compare it with the measurement at scale parameters of 1."""
+    for p in parameters:
+        if p.is_scale and _prior_far_from_one(p):
+            _warn(f"{path}: {_scale_message(p, 'prior', float(p.prior.ppf(0.5)))}")
+
+
+def warn_posterior_scale_far_from_one(parameters: Sequence[Parameter], samples: np.ndarray) -> None:
+    """The same after the sampling (``samples``: one row per draw), for a prior so wide that it did not show it."""
+    for p, median in zip(parameters, np.median(samples, axis=0)):
+        if p.is_scale and not _prior_far_from_one(p) and _multiplies_by(p, float(median)) > SCALE_POSTERIOR_FAR:
+            _warn(_scale_message(p, "posterior", float(median)) + ", then run again")
+
+
+def _check_variation(simulations: np.ndarray, measurement_sd: np.ndarray, observable_ids: Sequence[str],
+                     path: Path) -> None:
+    """Refuse observables whose simulated values vary by nothing but rounding around zero."""
+    flat = np.ptp(simulations, axis=0) <= 1e-10 * measurement_sd
+    if flat.any():
+        raise InputError(
+            f"{path}: observable(s) {_preview([observable_ids[j] for j in np.flatnonzero(flat)])} vary over the design "
+            "by less than 1e-10 of their measurement error: rounding, not a signal, which the emulator would scale up "
+            "to the size of the others. Remove them from observables.csv and the other tables"
+        )
+
+
+def _warn_source_variation(simulations: np.ndarray, source_simulations: np.ndarray, observable_ids: Sequence[str],
+                           path: Path) -> None:
+    """Warn when the source varies so much less than the target that it may be rounding: it is scaled to the target."""
+    spread, source = np.ptp(simulations, axis=0), np.ptp(source_simulations, axis=0)
+    small = (source > 0) & (source < 1e-8 * spread)
+    if small.any():
+        _warn(
+            f"{path}: over the source runs observable(s) {_preview([observable_ids[j] for j in np.flatnonzero(small)])} "
+            "vary by less than 1e-8 of their variation over the target runs, to which they are scaled up. If that is "
+            "the rounding of an effect that the source model leaves out, write 0 for them: scaled up, it spoils the "
+            "emulator of the other observables"
+        )
+
+
 def load_dataset(config: Config) -> Dataset:
     """Load and cross-validate every input named in ``config``."""
+    try:
+        return _load_dataset(config)
+    except OSError as error:
+        raise InputError(f"cannot read an input file: {error}") from None
+
+
+def _load_dataset(config: Config) -> Dataset:
     paths = config.input_paths()
     parameters = load_parameters(paths["parameters"])
     training_noise = config.emulator.settings.training_noise
     design_ids, design = load_design(paths["design"], [p for p in parameters if not p.is_scale])
     observables = load_observables(paths["observables"])
     scale_powers = resolve_scale_powers(parameters, observables, paths["parameters"])
+    _warn_scale_far_from_one(parameters, paths["parameters"])
     observable_ids = tuple(observables["observable_id"])
     from_replicates = "simulation_replicates" in paths
     simulations, simulation_se = load_simulations(
@@ -1630,22 +1799,27 @@ def load_dataset(config: Config) -> Dataset:
         cov = _readonly(np.diag(standard_errors**2))
         info = {"note": "diagonal covariance built from measurement standard errors"}
     info = {"mode": mode, **info}
+    _check_variation(simulations, np.sqrt(np.diag(cov)), observable_ids, paths["simulations"])
     truth = load_truth(paths["truth"], parameters) if "truth" in paths else None
     validation_points = None
     if "validation_design" in paths:
         validation_points = load_validation_points(paths["validation_design"], paths["validation_simulations"],
                                                    paths["validation_replicates"], parameters, observable_ids)
+        _warn_validation_on_design(paths["validation_design"], validation_points.design, design)
     source_ids = source_design = source_simulations = source_se = None
     source_corr = source_factor = source_replicates = source_info = None
     if "source_design" in paths:
         source_ids, source_design = load_design(paths["source_design"], [p for p in parameters if not p.is_scale],
                                                 role="source design", allow_constant=True)
+        _warn_constant_in_source(paths["source_design"], [p.name for p in parameters if not p.is_scale], design,
+                                 source_design)
         if config.validation.source_counterparts == "drop":
             _warn_almost_matching(paths["source_design"], design, source_design)
         source_from_replicates = "source_simulation_replicates" in paths
         source_simulations, source_se = load_simulations(paths["source_simulations"], source_ids, observable_ids,
                                                          training_noise, replicates=source_from_replicates,
                                                          role="source simulations", allow_constant=True)
+        _warn_source_variation(simulations, source_simulations, observable_ids, paths["source_simulations"])
         if training_noise == "correlated_standard_errors":
             source_corr, source_info = load_simulation_correlation(paths["source_simulation_correlation"],
                                                                    observable_ids, source_ids)

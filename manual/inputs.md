@@ -1,7 +1,7 @@
 # Input files
 
 A configuration names its input files under `inputs`. The paths are relative to the configuration
-file, and the files can have any name. Tables are joined by identifier, so their row order does not
+file (for a symbolic link: to the file it points to), and the files can have any name. Tables are joined by identifier, so their row order does not
 matter: parameters follow the order of `parameters.yaml`, and observables that of `observables.csv`.
 
 CSV files start with the column names, have commas between the columns and write numbers with a decimal
@@ -59,9 +59,17 @@ For [multifidelity emulation](multifidelity.md) (`emulator.settings.multifidelit
 | `source_simulation_correlation` | Their noise, in the format of `simulation_correlation` |
 | `source_simulation_replicates` | Their replicates, in the format of `simulation_replicates`, instead of the file above |
 
-A parameter may be constant over the source runs, also at a value outside the prior (a source model
-that does not have it). BPK then warns: only the design's runs tell its effect. An observable may be
-constant over them too, with a warning.
+A parameter may have one value over all source runs. BPK warns, because only the design's runs then tell
+its effect. What to write:
+
+- The source model has the parameter, but was run at one value of it: write that value. The emulator takes
+  the runs as made there.
+- The source model does not have the parameter: write a value far from the design, such as −999 (further
+  from it than the design is wide). The emulator then leaves the parameter out of the source's part, and
+  the value itself does not matter.
+
+An observable may be constant over the source runs too, with a warning; write one value for it, such as 0,
+not rounding errors.
 
 ## Priors
 
@@ -124,19 +132,32 @@ parameters:
   the scale parameters, each to its power. The emulator covariance is scaled by the same factors.
 - **What is not scaled.** The measurement covariance stays unchanged. The checks of the design's
   coverage and of extrapolation consider only the emulated parameters.
+- **Relative to 1.** Give the simulated values at the most likely normalization, so that the prior is
+  centred near 1. The checks of the emulator against the measurement errors and `output_scaling:
+  measurement_sd` take scale parameters as 1. BPK warns if a prior is centred far from it (more than a
+  factor 1.5) or, with a wide prior, if the posterior ends up more than a factor 2 from it. If the yields
+  need a factor of about 40, multiply them and their errors by 40, and let the parameter vary around 1.
+  The posterior is the same, with the parameter divided by 40.
 - **Rules.** Each observable gets at most one power per scale parameter. Several scale parameters
   may act on the same observable; their factors multiply.
 
 ## What is refused
 
 BPK stops with a message that names the file, key or identifier if it finds:
-- duplicate or unknown identifiers;
+- duplicate or unknown identifiers, and identifiers or groups with a space at the beginning or end;
 - missing or non-finite values, and incomplete tables;
 - invalid priors, for example a normal prior on an emulated parameter without `minimum` and
   `maximum`;
-- constant observables or parameters (over the source runs they only warn);
+- observables or parameters that are constant over the design, or whose variation is only rounding
+  (over the source runs they only warn). They must also vary over the runs that the holdout or a fold of
+  the cross-validation leaves for the fit, which can fail for designs that vary one parameter at a time;
 - repeated design points (combine replicated runs into one value and its standard error);
 - columns it would not use, such as `standard_error` while `training_noise` is
   `deterministic`. Uncertainties are never dropped silently;
 - covariances that are asymmetric or not positive definite, and correlation matrices that are not
   symmetric, unit-diagonal and positive semidefinite.
+
+**Covariances that are almost singular.** If one observable follows from the others, as one bin of a normalized
+spectrum or a mean does, their covariance is singular and refused: leave that observable out. With a covariance
+that is only nearly singular, BPK warns, because the posterior then depends on the last digits in the file.
+Write covariances and correlations with at least 10 digits.

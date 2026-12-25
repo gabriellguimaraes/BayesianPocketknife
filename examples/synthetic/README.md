@@ -34,8 +34,8 @@ bpk run examples/synthetic/config_full_covariance.yaml
     note.
 
 **Diagonal example.** The posterior is θ₁ = 0.321 ± 0.015, θ₂ = 1.29 ± 0.05. The truth lies
-on the 89% joint highest-posterior-density contour (consistent), even though the marginal
-95% interval of θ₁ just misses it (truth percentile 0.977).
+on the 88% joint highest-posterior-density contour (consistent), even though the marginal
+95% interval of θ₁ just misses it (truth percentile 0.978).
 
 This comes from the noise realization, not from the emulator. The posterior computed on a
 grid with the true simulator (no emulator) is θ₁ = 0.324 ± 0.014, θ₂ = 1.27 ± 0.04. It puts

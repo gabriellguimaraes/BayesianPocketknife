@@ -90,9 +90,9 @@ The holdout and the cross-validation hold out target points:
 - **Counterparts.** By default (`validation.source_counterparts: drop`), the source run at a
   held-out point's parameters is held out too. The point is then predicted as a new parameter
   point, which is the task inference faces. `keep` keeps that source run. Two runs are at the
-  same parameters if every coordinate agrees within 1e-4 of its range. If many target runs have a
-  source run within 5e-3 but not 1e-4, a warning asks whether the files round the same points
-  differently.
+  same parameters if every parameter that varies over the source runs agrees within 1e-4 of its
+  range. If many target runs have a source run within 5e-3 but not 1e-4, a warning asks whether
+  the files round the same points differently.
 - **Comparison.** The cross-validation also fits the same folds with the target runs alone. For
   each point it takes the squared error over the training variance, and tests the mean log ratio
   of the two against its standard error (|z| ≥ 2). If the target runs alone cannot be fitted in
@@ -111,9 +111,10 @@ They need `pip install 'emukit[gpy]'`.
   Fitted with BPK's hyperparameter bounds, which BPK applies to Emukit too, their ρ agree to 0.4%
   on the toy.
 - **`nonlinear`** models target(θ) = g(θ, source(θ)) (NARGP; Perdikaris et al. 2017). It suits a
-  source related to the target nonlinearly. Its prediction is a Monte Carlo over the source's
-  prediction (`samples` per point). It gives no joint covariance between points and no joint
-  draws, so `sensitivity.emulator_draws` must be 0.
+  source related to the target nonlinearly. Its prediction is an average over `samples` values of the
+  source's prediction. It gives no joint covariance between points and no joint
+  draws, so `sensitivity.emulator_draws` must be 0. With few target runs its fit often misses the best
+  hyperparameters, though the predictions change little; more `optimizer_restarts` help.
 - **Noise.** Both take deterministic runs only: Emukit's noise is one level per fidelity.
 
 ## What it gains on a toy

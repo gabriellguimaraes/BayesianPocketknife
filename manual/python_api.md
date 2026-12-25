@@ -29,7 +29,7 @@ longer = bpk.resume_run(record.run_dir, nsteps=10000)          # a new run that 
 
 `config` is the path of a configuration file. `run_analysis`, `run_closure` and `run_comparison` also take the
 object that `load_config` returns. The output folder is then an argument of
-`load_config(config_path, output_root=None)`, not of the function.
+`load_config(path, output_root=None)`, not of the function.
 
 They return a record of the run, whose files are described in [Outputs](outputs.md):
 
@@ -48,13 +48,27 @@ An attribute is `None` if the run has no such result. The record of a closure st
 `calibration` instead, and that of a comparison has `comparison.table`. `check_inputs` returns the `config`, the
 `dataset` and a list of `warnings`, and writes nothing.
 
-**Errors.** Every error that BPK recognizes is a `PocketknifeError`, with these special cases:
+**Errors.** Every problem that BPK recognizes in a configuration, in its files or during a run is a
+`PocketknifeError`, with these special cases:
 - `ConfigError` and `InputError`: a wrong configuration or input file;
 - `SamplerCheckError` and `CalibrationCheckError`: the checks of a run or closure study found something, and its
-  `on_diagnostic_flags` is `fail`. The run directory is complete and says what.
+  `on_diagnostic_flags` is `fail`. The summary in the run directory says what. A closure study is complete then; a
+  run [ends after the sampling](sampling.md#checks), without predictions and sensitivity analysis.
+
+A wrong argument of a function or class, such as a `Distribution` without its parameters, can also raise a
+`ValueError`.
 
 `RunInterrupted`, a `KeyboardInterrupt`, says that a run or study was stopped with Ctrl-C or SIGTERM. Warnings are
 `PocketknifeWarning`s.
+
+**In a larger program**
+- Run one analysis at a time in each Python process. Analyses in parallel threads mix up their warnings and logs;
+  use several processes.
+- BPK reports its progress to the logger `bayesian_pocketknife`, at the level INFO. To keep these lines out of your
+  own log, set a level on your handler, or `logging.getLogger("bayesian_pocketknife").propagate = False`. `run.log`
+  has them in any case.
+- A run uses a loaded configuration as it is, with the changes you made to it in Python. They are in the run's
+  `config/resolved.yaml`; `config/original.yaml` is the file.
 
 ## Step by step
 
@@ -79,7 +93,8 @@ emulator.save("my_emulator")                    # and later: bpk.load_emulator("
 
 # Sample the posterior
 prior = bpk.Prior.from_parameters(data.parameters)
-problem = bpk.Problem(prior, emulator, data.measurement, data.measurement_cov, scale_powers=data.scale_powers)
+problem = bpk.Problem(prior, emulator, data.measurement, data.measurement_cov, scale_powers=data.scale_powers,
+                      observable_ids=data.observable_ids)
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5)
 print(result.summary_table(data.truth))
 
@@ -94,12 +109,15 @@ print(predictive.summary_table())
   `design_ids`, `design` (points × emulated parameters), `simulations` (points × observables), `measurement`,
   `measurement_cov`, `truth`, `scale_powers`, and `training_data()`.
 - **`make_emulator`** builds the emulator that the settings describe: another library, averaged hyperparameters,
-  source runs. Then `fit(training, scale)`, `predict(points)`, `save(directory)` and `metadata()`.
+  source runs. Then `fit(training, output_scale=None)`, `predict(points)`, `save(directory)` and `metadata()`.
 - **`load_emulator`** reads a saved emulator (a pickle: load only your own). It refuses one that no longer gives the
   predictions it gave when it was saved, for example with another version of scikit-learn.
-- **`Problem`** holds the prior and the likelihood: `log_posterior(points)`, `log_likelihood(points)` and
-  `predict(points)`, with points of shape (points, parameters). Its options are `emulator_uncertainty=True`,
-  `emulator_inflation=1.0` and `scale_powers=None`. `gaussian_loglike(data, mean, cov)` is the density it uses.
+- **`Problem`** holds the prior and the likelihood: `log_posterior(theta)`, `log_likelihood(theta)` and
+  `predict(theta)`. `theta` is an array (points × parameters) in the order of the prior, or a table with the
+  parameters' names. Its options are `emulator_uncertainty=True`, `emulator_inflation=1.0`, `scale_powers=None` and
+  `observable_ids=None`. Give the last one, the names of the data in their order: it is then an error if the
+  emulator's observables or their order differ. `gaussian_loglike(data, mean, cov)` is the density it uses.
+- **`posterior_predictive`** needs the names of all observables, in the order of the data.
 - **`run_emcee`** also takes `thin`, `backend_path` (where the chain is written), `progress`, `initialization` and
   `moves`, for example `moves=[("de", 0.8), ("stretch", 0.2)]`.
 

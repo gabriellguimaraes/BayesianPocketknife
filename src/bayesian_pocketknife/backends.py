@@ -145,7 +145,8 @@ CORRELATIONS_DROPPED = (
 _SURMISE_NOISE = {
     "PCSK": "each run's standard errors enter each component's GP, times a factor fitted with it (surmise's stochastic "
             "kriging); noise correlations between observables are left out of the fit",
-    "PCGP": "left out: the noisy runs are fitted as if they were exact (ignore_training_noise)",
+    "PCGP": "the runs' standard errors are left out of the fit (ignore_training_noise): each component's GP fits one "
+            "noise level of its own, the same for all runs, which is not part of the stated covariance",
 }
 
 
@@ -161,7 +162,7 @@ class SurmiseEmulator(PCAGPEmulator):
     def fit(self, training: TrainingData, output_scale: np.ndarray | None = None) -> SurmiseEmulator:
         _require_surmise()
         if self.settings.method == "PCSK" and self.settings.training_noise != "deterministic" and drops_correlations(
-                training):
+                training.recognize_independent_runs()):
             warnings.warn(CORRELATIONS_DROPPED, PocketknifeWarning, stacklevel=2)
         self._library: dict[str, Any] = {}
         super().fit(training, output_scale)
@@ -227,6 +228,11 @@ class SurmiseEmulator(PCAGPEmulator):
         state = self._require_fitted()
         info, W, scale = state["library"], state["components"], state["output_scale"]
         method = importlib.import_module(f"surmise.emulationmethods.{self.settings.method}")
+        # PCGP's variance is that of a new noisy run: with noisy runs, the noise it fitted is not the emulator's error.
+        noise = 0.0
+        if self.settings.method == "PCGP" and self.training_noise != "deterministic":
+            basis = info["pct"] * (np.ravel(info["scale"]) / scale)[:, None]
+            noise = np.array([gp["sigma2hat"] * np.exp(gp["hypnug"]) for gp in info["emulist"]]) * (basis**2).sum(axis=0)
         means, variances = [], []
         for i in range(0, len(unit_X), SURMISE_CHUNK):
             out: dict[str, Any] = {}
@@ -234,7 +240,8 @@ class SurmiseEmulator(PCAGPEmulator):
                 method.predict(out, info, info["x"], unit_X[i:i + SURMISE_CHUNK])
             means.append(((out["mean"].T - state["output_mean"]) / scale) @ W.T)
             # covxhalf[l, i, j] = sd of component j at point i times its basis vector at observable l.
-            variances.append(((out["covxhalf"] / scale[:, None, None]) ** 2).sum(axis=0))
+            total = ((out["covxhalf"] / scale[:, None, None]) ** 2).sum(axis=0)
+            variances.append(np.where(np.isnan(total), np.nan, np.clip(total - noise, 0.0, None)))
         mean, var = np.concatenate(means), np.concatenate(variances)
         if not (np.isfinite(mean).all() and np.isfinite(var).all()):
             raise PocketknifeError(f"surmise's {self.settings.method} predicted non-finite values: its fit failed")

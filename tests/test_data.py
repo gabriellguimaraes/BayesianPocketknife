@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import random
 import shutil
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from bayesian_pocketknife.config import load_config
-from bayesian_pocketknife.data import load_dataset, read_saved_table
+from bayesian_pocketknife.data import load_dataset, read_saved_table, warn_posterior_scale_far_from_one
 from bayesian_pocketknife.errors import InputError, PocketknifeWarning
+from bayesian_pocketknife.runner import run_analysis
 
 from .conftest import EXAMPLE, edit_text, edit_yaml
 
@@ -335,4 +338,135 @@ def test_one_group_called_all_may_hold_every_observable(example_dir):
 def test_thousands_separators_are_rejected(example_dir):
     edit_text(example_dir / "design.csv", lambda ls: [ls[0], "d000,0.5,1_000", *ls[2:]])
     with pytest.raises(InputError, match="finite numbers"):
+        _load(example_dir)
+
+
+def _covariance(example_dir, cov, digits=17):
+    """Write ``cov`` as the measurement covariance of the full-covariance example."""
+    ids = _load(example_dir).observable_ids
+    rows = ["observable_id_i,observable_id_j,covariance"]
+    rows += [f"{a},{b},{cov[i, j]:.{digits}g}" for i, a in enumerate(ids) for j, b in enumerate(ids)]
+    (example_dir / "measurement_covariance.csv").write_text("\n".join(rows) + "\n")
+
+
+def test_a_singular_covariance_is_refused_whatever_the_rounding(example_dir):
+    """A normalized spectrum's covariance is singular; whether its Cholesky factorization fails is chance."""
+    rng = np.random.default_rng(1)
+    for _ in range(12):
+        p = rng.dirichlet(np.full(9, 5.0))
+        _covariance(example_dir, (np.diag(p) - np.outer(p, p)) / 1000)
+        with pytest.raises(InputError, match="not positive definite.*leave it out"):
+            _load(example_dir, "config_full_covariance.yaml")
+
+
+def test_a_nearly_singular_covariance_warns(example_dir):
+    p = np.random.default_rng(2).dirichlet(np.full(9, 5.0))
+    cov = (np.diag(p) - np.outer(p, p)) / 1000
+    _covariance(example_dir, cov + np.diag(np.diag(cov)) * 1e-8)  # as if written with 8 digits
+    with pytest.warns(PocketknifeWarning, match="nearly singular"):
+        _load(example_dir, "config_full_covariance.yaml")
+    _covariance(example_dir, cov + np.diag(np.diag(cov)) * 1e-3)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _load(example_dir, "config_full_covariance.yaml")
+
+
+def test_a_padded_group_name_is_refused(example_dir):
+    """"curve " would be a group of its own, which a scale parameter of the group "curve" would skip."""
+    _replace("observables.csv", ",curve,", ",curve ,")(example_dir)
+    with pytest.raises(InputError, match="column 'group' has value.*whitespace: 'curve '"):
+        _load(example_dir)
+
+
+def test_blank_lines_do_not_disturb_the_messages(example_dir):
+    edit_text(example_dir / "simulations.csv", lambda lines: ["", lines[0], "", *lines[1:]])
+    _load(example_dir)
+    edit_text(example_dir / "simulations.csv", lambda lines: [*lines[:6], "," + lines[6].split(",", 1)[1], *lines[7:]])
+    with pytest.raises(InputError, match=r"'design_id' is empty in data row\(s\) 4 "):
+        _load(example_dir)
+
+
+def _vanishing(example_dir, size, name="scalar_a"):
+    """One observable simulated as rounding errors of ``size`` around zero."""
+    rng = np.random.default_rng(3)
+
+    def change(lines):
+        return [lines[0], *(f"{ln.rsplit(',', 1)[0]},{size * rng.normal():.17g}" if f",{name}," in ln else ln for ln in lines[1:])]
+
+    edit_text(example_dir / "simulations.csv", change)
+
+
+def test_an_observable_of_rounding_errors_is_refused(example_dir):
+    """Scaled up to unit variance, it took principal components from the others: a posterior sd 7 times too large."""
+    _vanishing(example_dir, 1e-17)
+    with pytest.raises(InputError, match="'scalar_a' vary over the design by less than 1e-10 of their measurement error"):
+        _load(example_dir)
+    _vanishing(example_dir, 1e-3)
+    _load(example_dir)
+
+
+def test_a_constant_with_rounding_errors_is_a_constant(example_dir):
+    values = iter(5.0 * (1 + 2e-16 * np.random.default_rng(4).integers(-3, 4, 50)))
+    edit_text(example_dir / "simulations.csv", lambda lines: [lines[0], *(
+        f"{ln.rsplit(',', 1)[0]},{next(values):.17g}" if ",scalar_a," in ln else ln for ln in lines[1:])])
+    with pytest.raises(InputError, match="'scalar_a' are constant across the design"):
+        _load(example_dir)
+
+
+@pytest.mark.parametrize("prior, power, warns", [
+    ({"distribution": "lognormal", "median": 14.0, "sigma": 0.05}, 1.0, True),
+    ({"distribution": "lognormal", "median": 1.1, "sigma": 0.02}, 1.0, False),  # 10 % off
+    ({"distribution": "lognormal", "median": 1.1, "sigma": 0.02}, -5.0, True),  # to the fifth power: 60 % off
+    ({"distribution": "uniform", "minimum": 0.5, "maximum": 20.0}, 1.0, False),  # wide: 1 is inside
+    ({"distribution": "normal", "mean": 1e-3, "sd": 1e-4, "minimum": 0.0005}, 1.0, True),
+])
+def test_a_scale_parameter_far_from_one_warns(example_dir, prior, power, warns):
+    """The checks of the emulator compare with the measurement at scale parameters of 1."""
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"].append(
+        {"name": "norm", "prior": prior, "scales": [{"group": "curve", "power": power}]}))
+    edit_yaml(example_dir / "truth.yaml", lambda c: c["parameters"].update(norm=1.0))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _load(example_dir)
+    assert any("scale parameter 'norm' is centred at" in str(w.message) for w in caught) == warns
+
+
+def test_a_posterior_far_from_a_scale_of_one_warns(example_dir):
+    """A wide prior passes: that the normalization is 5 shows after the sampling only."""
+    prior = {"distribution": "uniform", "minimum": 0.1, "maximum": 20.0}
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"].append(
+        {"name": "norm", "prior": prior, "scales": [{"group": "curve"}]}))
+    edit_yaml(example_dir / "truth.yaml", lambda c: c["parameters"].update(norm=5.0))
+    edit_yaml(example_dir / "config.yaml", lambda c: (
+        c["inference"]["settings"].update(nwalkers=16, nsteps=300, discard=150), c.update(sensitivity={"enabled": False})))
+    curve = pd.read_csv(example_dir / "observables.csv").query("group == 'curve'")["observable_id"]
+    measured = pd.read_csv(example_dir / "measurements.csv")
+    measured.loc[measured["observable_id"].isin(curve), "value"] *= 5.0
+    measured.to_csv(example_dir / "measurements.csv", index=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        record = run_analysis(example_dir / "config.yaml")
+    assert not any("the prior of the scale parameter" in str(w.message) for w in caught)
+    [found] = [w for w in record.warnings if "the posterior of the scale parameter 'norm' is centred at" in w["message"]]
+    assert found["stage"] == "inference" and "run again" in found["message"]
+
+    parameters = record.dataset.parameters
+
+    def warned(norm, power=1.0):
+        terms = (replace(parameters[-1].scales[0], power=power),)
+        with warnings.catch_warnings(record=True) as raised:
+            warnings.simplefilter("always")
+            warn_posterior_scale_far_from_one([*parameters[:-1], replace(parameters[-1], scales=terms)],
+                                              np.tile([1e3] * (len(parameters) - 1) + [norm], (9, 1)))
+        return len(raised)
+
+    assert [warned(x) for x in (0.4, 0.6, 1.0, 1.9, 2.1)] == [1, 0, 0, 0, 1] and warned(1.3, 3.0) == 1
+
+
+def test_an_unreadable_input_file_is_named(example_dir):
+    path = example_dir / "design.csv"
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this user may read every file")
+    with pytest.raises(InputError, match="cannot read an input file.*design.csv"):
         _load(example_dir)

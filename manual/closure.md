@@ -27,7 +27,9 @@ It analyses mock data whose true parameters are known. They can come from:
    - With noisy training data, the point's own simulation noise is added to the mock's
      covariance. Otherwise the posteriors would look too narrow for the scatter.
 3. **Inference.** Every mock is analysed with the configuration's likelihood, priors and
-   sampler. `closure.inference` can override sampler settings, for example shorter chains.
+   sampler. `closure.inference` can override sampler settings, for example shorter chains; of
+   `optimization` it changes only the keys that are given. To make a study with calibration flags fail, set
+   `closure.on_diagnostic_flags`.
 4. **Calibration.**
    - For each parameter, the quantile of the truth in its marginal posterior should be
      uniform over the mocks. So should the joint highest-posterior-density level of the
@@ -45,7 +47,8 @@ It analyses mock data whose true parameters are known. They can come from:
    of this closure's draws and with the measurement draw averaged out (exact in the linear
    model), the model part's RMS z against its predicted variance, and its share of the
    variance; and the joint coverage both ways (per mock in `mocks.csv`, `linear_*`). The
-   prior bounds are ignored, so the 50 and 68 % numbers are the reliable ones.
+   prior bounds are ignored, so the 50 and 68 % numbers are the reliable ones. Every mock counts
+   equally here, except in the sampled RMS z, which is weighted as [the calibration](#limits-and-advice).
    - **Closures of one `run.seed` share their measurement draws and scale-parameter truths.**
      Two closures that differ in the emulator (k, banks) are then one experiment for the
      parameters the measurement dominates. Compare them by the averaged numbers.
@@ -56,7 +59,8 @@ It analyses mock data whose true parameters are known. They can come from:
 Results go to `<output_root>/<run.name>-closure/<timestamp>/`: `summary.md`, `figures/`, and the tables of
 [Outputs](outputs.md#a-closure-study-bpk-closure).
 
-Each mock has its own seeds, so results do not depend on `--jobs`.
+Each mock has its own seeds, so with `OPENBLAS_NUM_THREADS=1` the results do not depend on `--jobs`. (Another number
+of threads changes the last digits, and with them the chains.)
 
 ## Limits and advice
 
@@ -159,10 +163,13 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   This check needs about 56 × (points × observables)² bytes of memory: 0.16 GB for 30 points and 57
   observables, 5.6 GB for 100 and 100. A warning says when that is more than the computer has free.
 
-  An applied factor outside the interval is a calibration flag, and so is a needed factor beyond
-  100, unless the factor applied removes the excess. The search spans 0.01–100, and an end there is
-  open: below 0.01 the interval reaches 0, so an emulator accurate enough to need no uncertainty is not
-  flagged when that is left out.
+  It is a calibration flag if the errors are not as expected at the factor applied (χ² excess beyond
+  ±1.96 sd). The search for the factor spans 0.01–100, and an end of the interval there is open: `>100` means
+  100 or more. Sometimes no factor makes the errors as expected, because they lie in directions in which the
+  emulator's covariance is small, such as a scale parameter's. The report then says `no estimate` and gives
+  the interval, or `at least 100` if the errors are far larger than expected (3 sd). As in the
+  cross-validation, [all parameter directions count alike](emulator.md#along-the-parameter-directions),
+  also those about which the data say little.
 - Each validation point also becomes a mock, as with design points: its parameters are the
   truth, scale parameters get prior draws, the data are its simulated values plus a
   measurement draw, and the likelihood adds the point's own noise covariance. Coverage, ranks
@@ -175,8 +182,9 @@ as `inputs.validation_design`, `validation_simulations` and `validation_replicat
   between mocks and parameters. The prior is part of the linearized analysis: in a direction the
   data hardly constrain, the posterior mean stays near the prior's, and the error is the truth's
   scatter about it. Per parameter, the mean of z (bias) is compared with its standard
-  error under that correlation, and the mean of z² (spread) with 1 (scaled χ²); jointly, the mean
-  z vector with its covariance (χ²). All are two-sided and Bonferroni-corrected (family-wise 0.01).
+  error under that correlation, and the mean of z² (spread) with 1 (scaled χ²); jointly, the vector of
+  the mean errors, in units of the prior standard deviations, with its covariance (χ²). All are
+  two-sided and Bonferroni-corrected (family-wise 0.01).
   The report gives the effective number of mocks per parameter: what the mocks are worth for the
   bias. The coverages and the uniformity p-values are still shown, without verdicts
   (`calibration.json` keeps theirs as `uniformity_verdict`). A mock whose linearization fails is
@@ -191,6 +199,9 @@ skewed (at a true factor 1: median 0.69, 16–84 % 0.27–2.1), so read the inte
 1.00–1.05, and the spread and joint p-values are uniform. With the standard error of independent
 mocks the same z has sd 1.3–2.8: the first parameter's 10 mocks are worth 2.5–3.7 independent
 ones.
+
+The points must not be those of the design, where the emulator is better than elsewhere. BPK warns if they are, as
+happens when both come from the same generator with the same seed.
 
 The points' noise must be independent of the design's and of each other's: simulate each point
 with random numbers of its own, not the design's common random numbers. BPK cannot check

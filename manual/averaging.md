@@ -81,7 +81,7 @@ Fitting takes seconds instead of a fraction of a second (about 1 s per component
 ## What to check
 
 - The run warns if a component's chain is too short (fewer than 200 independent draws) or if
-  walkers were still far below the best fit after the burn-in. In both cases increase `steps`.
+  walkers were still in a region of low probability after the burn-in. In both cases increase `steps`.
   With 20 parameters and exact runs, `saas` needed 3000.
 - `summary.md` lists the median hyperparameters. A SAAS length scale far above 1 means that the
   runs show no dependence on that parameter.

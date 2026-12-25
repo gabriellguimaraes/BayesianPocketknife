@@ -19,6 +19,7 @@ from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import (
     MIN_REPLICATES,
     TrainingData,
+    _replicate_noise,
     load_dataset,
     load_simulation_replicates,
     read_saved_table,
@@ -347,6 +348,8 @@ def test_leave_group_out_training_data_and_targets(rep_dir):
     deviations = banks[5:][:, :, rest] - banks[5:][:, :, rest].mean(axis=2, keepdims=True)
     np.testing.assert_allclose(training.output_noise_factor, deviations / np.sqrt(len(rest) * (len(rest) - 1)),
                                rtol=1e-10, atol=1e-15)
+    # In the memory order that a worker process receives: in another one the sums round differently.
+    assert plan.noise_factor(dataset, 2).flags.c_contiguous
     value, cov = plan.target(dataset, 2, 3)
     np.testing.assert_allclose(value, banks[3][:, held].mean(axis=1), rtol=1e-12)
     single_bank = np.cov(banks[3][:, rest])  # covariance of one bank, from the other banks only
@@ -502,3 +505,36 @@ def test_emulator_fit_warnings_reach_the_closure_record_with_several_jobs(rep_di
 
     assert fit_warnings(records[1]), "the test needs a fit that warns (pca_components 6)"
     assert fit_warnings(records[2]) == fit_warnings(records[1])
+
+
+def test_damaged_replicate_files_are_named(rep_dir):
+    path = rep_dir / "simulation_replicates.h5"
+    with h5py.File(path, "a") as handle:
+        cube = handle["replicates"][()]
+        del handle["replicates"]
+        handle["replicates"] = h5py.SoftLink("/nowhere")
+    with pytest.raises(InputError, match="simulation_replicates.h5: cannot read its datasets"):
+        load_dataset(load_config(rep_dir / "config.yaml"))
+    with h5py.File(path, "a") as handle:
+        del handle["replicates"]
+        handle.create_dataset("replicates", data=h5py.Empty("f8"))
+    with pytest.raises(InputError, match="has shape None"):
+        load_dataset(load_config(rep_dir / "config.yaml"))
+    assert cube.ndim == 3
+
+
+def test_an_observable_without_noise_is_no_mismatch():
+    """The mean of equal banks is the value up to rounding: with a standard error of 0 that looked like an error."""
+    values = np.array([[34.7283, 0.5], [35.1912, 0.6], [30.25, 0.7]])
+    rng = np.random.default_rng(1)
+    banks = np.repeat(values[:, :, None], 30, axis=2)
+    banks[:, 1] += 0.01 * rng.normal(size=(3, 30))
+    rounded = np.column_stack([values[:, 0] * (1 + 4e-16), banks[:, 1].mean(axis=1)])
+    args = (Path("replicates.h5"), banks, {"kind": "banks"})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        z = _replicate_noise(*args, rounded, ["d0", "d1", "d2"], ["still", "noisy"])[3]
+    assert np.all(z[:, 0] == 0)
+    rounded[2, 1] += 0.02
+    with pytest.warns(PocketknifeWarning, match="1 of 6 simulated values.*largest: d2/noisy"):
+        _replicate_noise(*args, rounded, ["d0", "d1", "d2"], ["still", "noisy"])

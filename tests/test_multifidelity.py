@@ -625,7 +625,7 @@ def test_a_source_parameter_may_be_constant(tmp_path, mf):
     low = pd.read_csv(config_path.parent / "design.csv")[name].min()
     design[name] = low - 0.1
     design.to_csv(table, index=False)
-    with pytest.warns(PocketknifeWarning, match=f"{name}.* constant across these runs; only the target runs"):
+    with pytest.warns(PocketknifeWarning, match=f"{name}.* constant across these runs .* at which they were run; only"):
         dataset = load_dataset(load_config(config_path))
     column = dataset.training_data().parameter_names.index(name)
     assert np.all(dataset.source_design[:, column] == low - 0.1)
@@ -971,6 +971,23 @@ def test_the_comparison_reports_validation_points_with_source_runs(mf, tmp_path)
     assert not told and counted is None and "source run at the same parameters" not in summary
 
 
+def test_the_comparison_reports_design_points_with_source_runs(mf, tmp_path):
+    """With source_counterparts: keep, a held-out design point's own source run is among the training runs."""
+    out = tmp_path / "mf"
+    mf.write_example(out, nested=True)
+    config = _closure_config(out, tmp_path / "results")
+    for counterparts, expected in (("keep", 12), ("drop", None)):
+        def change(c):
+            c["validation"].update(source_counterparts=counterparts)
+            c["comparison"] = {"emulators": [{"name": "with"}]}
+
+        edit_yaml(config, change)
+        record = _quiet(run_comparison, config)
+        assert record.comparison.info["points_with_source_run"] == expected
+        assert ("points also have a source run at the same parameters" in (record.run_dir / "summary.md").read_text()) == (
+            expected is not None)
+
+
 @pytest.mark.parametrize("source_banks", [20, 10])
 def test_held_out_banks_of_the_source_runs(mf, tmp_path, source_banks):
     """As many source banks as target banks: the same ones are held out, values and noise.  Otherwise the
@@ -1101,7 +1118,7 @@ def test_folds_that_leave_too_few_source_runs_are_found_before_the_run(mf, tmp_p
                and not {dataset.design_ids[i], dataset.design_ids[j]} <= kept_out))
     assert checked().summary["cross_validation_skipped_as_infeasible"]  # the default folds are skipped with a warning
     write([dataset.design_ids.index(i) for i in sorted(kept_out)[:2]])
-    with pytest.raises(ConfigError, match="the holdout leaves 1 source run"):
+    with pytest.raises(ConfigError, match=r"the holdout \(validation.fraction = .*\) leaves 1 source run"):
         checked(cross_validation_folds=None)
 
 
@@ -1341,7 +1358,7 @@ def test_constant_observables_are_refused_whatever_their_value(mf):
     assert np.var(np.full(12, 0.1)) != 0.0
     with pytest.raises(PocketknifeError, match=r"constant over the training runs: \['o1'\]"):
         _fitted(_runs(target, Y, "t", _runs(source, YS, "s")))
-    with pytest.raises(PocketknifeError, match=r"constant over the training points: \['o1'\]"):
+    with pytest.raises(PocketknifeError, match=r"constant over the training runs: \['o1'\]"):
         PCAGPEmulator(PCAGPSettings(pca_components=2, optimizer_restarts=0), seed=1).fit(_runs(target, Y, "t"))
     YS[:, 1] = mf.source_model(source)[:, 1]  # varies in the source: emulated
     _fitted(_runs(target, Y, "t", _runs(source, YS, "s")))
@@ -1392,7 +1409,7 @@ def test_a_failed_target_only_fit_skips_the_comparison():
             warnings.simplefilter("always")
             metrics, table = cross_validate(training, settings, 3, seed, 1, 1e-3 * np.eye(4))
         assert len(table) == 8 and np.isfinite(metrics["likelihood_chi2_per_observable"])
-        told = any("was skipped" in str(w.message) and "column is constant" in str(w.message) for w in caught)
+        told = any("was skipped" in str(w.message) and "constant over the training runs" in str(w.message) for w in caught)
         assert told == ("multifidelity" not in metrics)
         skipped += told
     assert 0 < skipped < 4
@@ -1421,3 +1438,189 @@ def test_noise_common_to_all_runs_is_no_part_of_the_score_variance(mf):
             assert not any("noise dominated" in note for note in info["notes"])
         cap = emulator.metadata()["gaussian_processes"][0]["independent_noise_cap_normalized"]
         assert (cap["target"] if isinstance(cap, dict) else cap) > 0.1
+
+
+def test_counterparts_of_a_source_without_one_of_the_parameters(mf):
+    """A source model may lack a parameter (a constant column): its run at a held-out point's other parameters is that
+    point's counterpart all the same."""
+    X = np.random.default_rng(5).uniform([0, 0.5, -1], [1, 2, 1], size=(20, 3))
+    XS = np.column_stack([np.vstack([X[:, :2], np.random.default_rng(6).uniform([0, 0.5], [1, 2], size=(8, 2))]),
+                          np.full(28, 0.0)])
+
+    def runs(points, values, prefix, source=None):
+        return TrainingData(design_ids=tuple(f"{prefix}{i:03d}" for i in range(len(points))), parameter_names=("a", "b", "c"),
+                            observable_ids=("o0", "o1"), design=points, outputs=values, source=source)
+
+    source = runs(XS, XS[:, :2] ** 2, "s")
+    training = runs(X, X[:, :2] ** 2 + X[:, 2:], "t", source)
+    assert nested_fraction(X, XS) == (20, 20)
+    left = training.subset(training.design_ids[5:])
+    assert len(left.source.design_ids) == 23 and not set(left.source.design_ids) & {f"s{i:03d}" for i in range(5)}
+    kept = dataclasses.replace(training, drop_source_counterparts=False).subset(training.design_ids[5:])
+    assert len(kept.source.design_ids) == 28
+
+
+def test_a_source_of_rounding_errors_warns(tmp_path, mf):
+    """1e-17 for an effect that the source leaves out was scaled up to the target's variation; exact zeros are not."""
+    directory = tmp_path / "example"
+    shutil.copytree(EXAMPLE, directory)
+    path = directory / "source_simulations.csv"
+    table = pd.read_csv(path)
+    name = table["observable_id"].iloc[0]
+    rows = table["observable_id"] == name
+    for values, message in ((1e-17 * np.random.default_rng(1).normal(size=rows.sum()), "vary by less than 1e-8"),
+                            (np.zeros(rows.sum()), "constant across these runs"),
+                            (3.0 * (1 + 2e-16 * np.random.default_rng(1).integers(-2, 3, rows.sum())), "constant across these runs")):
+        table.loc[rows, "value"] = values
+        table.to_csv(path, index=False)
+        with pytest.warns(PocketknifeWarning, match=f"{name}.*{message}"):
+            data = load_dataset(load_config(directory / "config.yaml"))
+    assert np.ptp(data.source_simulations[:, list(data.observable_ids).index(name)]) == 0
+
+
+# --------------------------------------------------------------------------- source runs that lack a parameter
+
+
+def _one_constant(mf, value, n_target=12):
+    """The example, but the source runs do not vary theta_2 and give ``value`` for it."""
+    target, source = mf.designs(n_target=n_target)
+    source = np.column_stack([source[:, 0], np.full(len(source), 0.5)])
+    given = np.column_stack([source[:, 0], np.full(len(source), float(value))])
+    return _runs(target, mf.target_model(target), "t", _runs(given, mf.source_model(source), "s"))
+
+
+def _error(emulator, mf, n=60):
+    X = np.random.default_rng(5).uniform(size=(n, 2))
+    prediction = emulator.predict(X)
+    return np.sqrt(np.mean((prediction.mean - mf.target_model(X)) ** 2, axis=0)), prediction
+
+
+SOURCE_MODELS = {
+    "best fit": {"optimizer_restarts": 1, "multifidelity": {"model": "linear"}},
+    "averaged": {"hyperparameters": "averaged", "averaging": {"draws": 16, "steps": 300}, "multifidelity": {"model": "linear"}},
+    "emukit linear": {"optimizer_restarts": 1, "multifidelity": {"model": "linear", "implementation": "emukit"}},
+    "emukit nonlinear": {"optimizer_restarts": 1, "multifidelity": {"model": "nonlinear", "implementation": "emukit"}}}
+
+
+@pytest.mark.parametrize("model", [pytest.param(name, marks=needs_emukit if "emukit" in name else ())
+                                   for name in SOURCE_MODELS])
+def test_a_placeholder_for_a_parameter_the_source_lacks_says_nothing(mf, model):
+    """-999 entered the range that scales the inputs, and the source's outputs were taken as those at that end of the
+    design: the value changed the emulator.  Now the source's GP leaves the parameter out."""
+    settings = PCAGPSettings(pca_components=3, **SOURCE_MODELS[model])
+    fits = {}
+    for value in (0.5, -999.0, 1e6):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fits[value] = make_emulator(settings, seed=1).fit(_one_constant(mf, value))
+    inside, _ = _error(fits[0.5], mf)
+    far, prediction = _error(fits[-999.0], mf)
+    assert (far < 1.5 * inside).all()
+    again = _error(fits[1e6], mf)[1]
+    assert np.array_equal(again.mean, prediction.mean) and np.array_equal(again.cov, prediction.cov)
+    for value, absent in ((0.5, []), (-999.0, ["theta_2"])):
+        meta = fits[value].metadata()
+        assert meta["multifidelity"]["parameters_absent_from_source"] == absent
+        for gp in meta["gaussian_processes"]:
+            scales = gp["length_scales_unit_inputs"]
+            assert scales["theta_1"] < 1e3
+            assert (scales["theta_2"] > 0.99e6) == (bool(absent) or model == "emukit nonlinear")
+    for whole, target in zip(fits[-999.0].input_bounds, fits[-999.0].training_bounds):
+        assert whole[1] == target[1]  # theta_2 is scaled by the target runs' range
+
+
+def test_a_source_without_a_parameter_is_a_function_of_the_others(mf):
+    """The source's part of the kernel, and so its part of a prediction, is the same at every value of the parameter."""
+    X = np.random.default_rng(1).uniform(size=(6, 2))
+    moved = np.column_stack([X[:, 0], np.random.default_rng(2).uniform(size=6)])
+    kernel = level_kernel(2, [1])
+    np.testing.assert_allclose(kernel(X), kernel(moved), rtol=1e-9)
+    assert np.array_equal(kernel.bounds[2], np.log([multifidelity.INSENSITIVE_LENGTH_SCALE] * 2))
+    from bayesian_pocketknife import averaging
+
+    for prior in ("weak", "saas"):
+        model, plain = averaging._Linked(prior, 3, [1]), averaging._Linked(prior, 3)
+        rows = model.start(np.random.default_rng(3), 20)
+        kept = rows.copy()
+        (theta, log_prior), (other, same) = model.prior(rows), plain.prior(rows)
+        assert np.array_equal(rows, kept) and np.array_equal(log_prior, same)
+        assert (theta[:, 2] == np.log(averaging.INSENSITIVE_LENGTH_SCALE)).all()
+        assert np.array_equal(np.delete(theta, 2, axis=1), np.delete(other, 2, axis=1))
+
+
+def test_one_value_here_and_another_there_is_no_variation(tmp_path, mf):
+    """A parameter that neither the target runs of a fold nor the source runs vary passed, because the two values
+    differ (a placeholder in the source): the emulator then stated a small error for an effect it had never seen."""
+    target, source = mf.designs(n_target=12)
+    target[1:, 1] = 0.5  # one run alone varies theta_2
+    source[:, 1] = -999.0
+    X = np.column_stack([source[:, 0], np.full(len(source), 0.5)])
+    training = _runs(target, mf.target_model(target), "t", _runs(source, mf.source_model(X), "s"))
+    assert training.constant_columns() is None
+    without = training.subset(training.design_ids[1:])
+    assert "theta_2" in without.constant_columns() and "theta_1" not in without.constant_columns()
+    with pytest.raises(PocketknifeError, match="no emulator can be fitted.*theta_2"):
+        _fitted(without)
+    from bayesian_pocketknife.validation import check_training_subset
+
+    with pytest.raises(ConfigError, match="fold 1 leaves runs that no emulator can be fitted to.*theta_2"):
+        check_training_subset(training, training.design_ids[1:], "fold 1")
+
+
+def test_the_warning_says_how_a_constant_source_parameter_is_taken(tmp_path, mf):
+    config_path = _config(tmp_path, lambda c: None)
+    table = config_path.parent / "source_design.csv"
+    design = pd.read_csv(table, dtype={"design_id": str})
+    for value, meaning in ((0.25, r"theta_2 = 0.25\), taken as the value\(s\) at which they were run"),
+                           (-999, r"theta_2 = -999\), so far from the design that the source model is taken not to have")):
+        design["theta_2"] = value
+        design.to_csv(table, index=False)
+        with pytest.warns(PocketknifeWarning, match=meaning):
+            load_dataset(load_config(config_path))
+
+
+@needs_emukit
+def test_emukits_nonlinear_model_ignores_a_parameter_the_source_lacks(mf):
+    settings = PCAGPSettings(pca_components=3, optimizer_restarts=1,
+                             multifidelity={"model": "nonlinear", "implementation": "emukit"})
+    alone = PCAGPEmulator(PCAGPSettings(pca_components=3, optimizer_restarts=1), seed=1)
+    training = _one_constant(mf, 0.95, n_target=20)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fitted = make_emulator(settings, seed=1).fit(training)
+        alone.fit(dataclasses.replace(training, source=None))
+    assert (_error(fitted, mf)[0] < 3 * _error(alone, mf)[0]).all()
+    source_gp = fitted._state["gps"][0].model.models[0]
+    assert source_gp.kern.lengthscale[1] == multifidelity.INSENSITIVE_LENGTH_SCALE
+
+
+@needs_emukit
+def test_emukits_averages_do_not_depend_on_the_sign_of_an_output(mf):
+    """The random numbers it averages over were the same at every point: the mean was shifted, one way for an output
+    and the other way for its negative."""
+    settings = PCAGPSettings(pca_components=2, optimizer_restarts=0,
+                             multifidelity={"model": "nonlinear", "implementation": "emukit"})
+    training = _example_training(mf)
+    fits = []
+    for sign in (1.0, -1.0):
+        source = dataclasses.replace(training.source, outputs=sign * training.source.outputs)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fits.append(make_emulator(settings, seed=1).fit(
+                dataclasses.replace(training, outputs=sign * training.outputs, source=source)))
+    X = np.random.default_rng(3).uniform(size=(20, 2))
+    a, b = (fit.predict(X) for fit in fits)
+    assert np.abs((a.mean + b.mean) / a.sd).max() < 0.02
+
+
+def test_an_observable_flat_over_the_target_runs_gives_no_numerical_warning(mf):
+    target, source = mf.designs()
+    Y, YS = mf.target_model(target).copy(), mf.source_model(source).copy()
+    Y[:] = Y.mean(axis=0)  # nothing varies over the target runs, everything over the source runs
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        warnings.simplefilter("ignore", PocketknifeWarning)
+        settings = PCAGPSettings(pca_components=3, optimizer_restarts=0, multifidelity=MultiFidelitySettings())
+        emulator = make_emulator(settings, seed=1).fit(_runs(target, Y, "t", _runs(source, YS, "s")))
+        meta = emulator.metadata()
+    assert np.isnan(emulator.truncated_fraction) and np.isnan(meta["pca"]["target_explained_variance_ratio"]).all()

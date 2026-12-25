@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
-from bayesian_pocketknife.config import load_config
+from bayesian_pocketknife._yaml import dump_yaml, load_yaml
+from bayesian_pocketknife.config import ComparedEmulator, load_config
 from bayesian_pocketknife.errors import ConfigError
 
-from .conftest import edit_text, edit_yaml
+from .conftest import ROOT, edit_text, edit_yaml
 
 
 def test_example_config_resolves_defaults(example_dir):
@@ -83,6 +86,7 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"restarts": 2}),
          "inference.settings.optimization.restarts: unknown key"),
         (lambda c: c["inference"]["settings"].update(on_diagnostic_flags="ignore"), "inference.settings.on_diagnostic_flags"),
+        (lambda c: c.update(closure={"inference": {"on_diagnostic_flags": "fail"}}), "set closure.on_diagnostic_flags"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "walk"}]), "inference.settings.moves.0.type"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "weight": 0}]), "inference.settings.moves.0.weight"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "weight": float("inf")}]),
@@ -148,3 +152,73 @@ def test_de_moves_need_more_walkers_than_parameters(example_dir):
         check_inputs(path)
     edit_yaml(path, lambda c: c["inference"]["settings"].update(nwalkers=6))
     assert check_inputs(path).summary["moves"] == "de"
+
+
+@pytest.mark.parametrize("text, message", [
+    ("a: &a {x: 1}\nb:\n  <<: *a\n  <<: *a\n", "duplicate key '<<'"),
+    ("pca_components: {{N}}\n", "unhashable key"),
+    ("when: 2026-02-30\n", "cannot be read"),
+])
+def test_yaml_that_cannot_be_read_is_explained(tmp_path, text, message):
+    (tmp_path / "config.yaml").write_text(text)
+    with pytest.raises(ConfigError, match=message):
+        load_config(tmp_path / "config.yaml")
+
+
+def test_a_merged_value_may_be_replaced(tmp_path):
+    (tmp_path / "file.yaml").write_text("base: &base {nsteps: 100, thin: 2}\nlist:\n  - &more {<<: *base, nsteps: 200}\n"
+                                        "last: {<<: *more, thin: 5}\n")
+    data = load_yaml(tmp_path / "file.yaml")
+    assert data == {"base": {"nsteps": 100, "thin": 2}, "list": [{"nsteps": 200, "thin": 2}],
+                    "last": {"nsteps": 200, "thin": 5}}
+
+
+def test_a_name_like_a_number_is_archived_as_text(example_dir, tmp_path):
+    names = ["1e6", "682e51", "-3E4", "1.5e-3", "007", "yes", "2026-01-02", "plain"]
+    dump_yaml({"names": names, "value": 1e-3, "count": 5}, tmp_path / "file.yaml")
+    assert load_yaml(tmp_path / "file.yaml") == {"names": names, "value": 1e-3, "count": 5}
+    edit_text(example_dir / "config.yaml", lambda lines: ['  name: "1e6"' if ln.startswith("  name:") else ln for ln in lines])
+    config = load_config(example_dir / "config.yaml")
+    dump_yaml(config.resolved(), example_dir / "resolved.yaml")
+    assert load_config(example_dir / "resolved.yaml").run.name == "1e6"
+
+
+def test_an_unreadable_configuration_is_named(example_dir):
+    path = example_dir / "config.yaml"
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this user may read every file")
+    with pytest.raises(ConfigError, match="cannot read the configuration file.*config.yaml"):
+        load_config(path)
+
+
+def test_overrides_change_only_the_keys_they_give(example_dir):
+    """Of the nested sections, optimization and averaging are changed key by key, and multifidelity as a whole."""
+    def change(c):
+        c["inference"]["settings"]["optimization"] = {"candidates": 1024, "window": 3.0}
+        c["closure"] = {"inference": {"optimization": {"candidates": 512}}}
+        c["emulator"]["settings"].update(hyperparameters="averaged", averaging={"prior": "weak", "draws": 80})
+        c["comparison"] = {"emulators": [{"name": "longer", "settings": {"averaging": {"steps": 3000}}}]}
+
+    edit_yaml(example_dir / "config.yaml", change)
+    config = load_config(example_dir / "config.yaml")
+    optimization = config.closure_inference_settings().optimization
+    assert (optimization.candidates, optimization.window) == (512, 3.0)
+    averaging = config.compared_settings(config.comparison.emulators[0]).averaging
+    assert (averaging.prior, averaging.draws, averaging.steps) == ("weak", 80, 3000)
+    mf = ROOT / "examples" / "synthetic_multifidelity" / "config.yaml"
+    config = load_config(mf)
+    entry = ComparedEmulator(name="kennedy", settings={"multifidelity": {"model": "linear", "implementation": "emukit"}})
+    assert config.compared_settings(entry).multifidelity.implementation == "emukit"
+
+
+def test_an_empty_backend_is_explained(example_dir):
+    edit_yaml(example_dir / "config.yaml", lambda c: c["emulator"].update(backend=None))
+    with pytest.raises(ConfigError, match=r"emulator\.backend: Input should be one of \['sklearn', 'gpy', 'surmise'\]"):
+        load_config(example_dir / "config.yaml")
+
+
+def test_thin_must_leave_steps(example_dir):
+    edit_yaml(example_dir / "config.yaml", lambda c: c["inference"]["settings"].update(nsteps=1000, discard=400, thin=601))
+    with pytest.raises(ConfigError, match=r"thin \(601\) is larger than the 600 steps"):
+        load_config(example_dir / "config.yaml")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -10,7 +11,9 @@ import subprocess
 import sys
 import time
 import warnings
+import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,14 +23,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import bayesian_pocketknife._signals as _signals
 import bayesian_pocketknife.closure as closure
 import bayesian_pocketknife.comparison as comparison
 import bayesian_pocketknife.inference as inference
+import bayesian_pocketknife.report as report
 import bayesian_pocketknife.runner as runner
 import bayesian_pocketknife.sensitivity as sensitivity
 from bayesian_pocketknife.cli import main
 from bayesian_pocketknife.config import load_config
-from bayesian_pocketknife.errors import ConfigError, PocketknifeError, RunInterrupted
+from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeError, RunInterrupted
 from bayesian_pocketknife.inference import check_continuation, read_chain_file, run_emcee
 from bayesian_pocketknife.likelihood import Problem, UniformPrior
 from bayesian_pocketknife.runner import LOCK_FILE, resume_run, run_analysis, run_in_use
@@ -300,6 +305,87 @@ def test_an_interrupted_study_says_so(setup, monkeypatch, capsys, command, modul
     assert ("SIGTERM received" in status["error"]) == (sig == signal.SIGTERM)
 
 
+SIGNALS = pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+
+
+def _stop(sig, *_, **__):
+    """Send ``sig`` to this process, which must not die of it."""
+    assert signal.getsignal(sig) not in (signal.SIG_DFL, signal.SIG_IGN)
+    os.kill(os.getpid(), sig)
+    raise AssertionError("the signal did not stop the command")
+
+
+@SIGNALS
+@pytest.mark.parametrize("command, module", [
+    ("run", runner), ("validate", runner), ("closure", closure), ("sensitivity", sensitivity),
+    ("compare-emulators", comparison), ("resume", runner),
+], ids=["run", "validate", "closure", "sensitivity", "compare-emulators", "resume"])
+def test_a_signal_while_the_inputs_are_read(setup, tmp_path, monkeypatch, capsys, command, module, sig):
+    """SIGTERM killed the command there: no message, and not the exit code 4 that says it can be started again."""
+    monkeypatch.setattr(module, "load_dataset", partial(_stop, sig))
+    before = [signal.getsignal(s) for s in _signals.STOPPING]
+    target = str(setup.config)
+    if command == "resume":
+        target = str(_copy_run(setup.reference.run_dir, tmp_path / "stopped", status="interrupted",
+                               failed_stage="inference", error_type="RunInterrupted"))
+        status = (Path(target) / "status.json").read_bytes()
+    folders = set(setup.runs.parent.glob("*/*"))
+    assert main([command, target]) == 4
+    assert "interrupted before anything was written: start it again" in capsys.readouterr().err
+    assert set(setup.runs.parent.glob("*/*")) == folders
+    assert [signal.getsignal(s) for s in _signals.STOPPING] == before and not _signals._received
+    if command == "resume":
+        assert (Path(target) / "status.json").read_bytes() == status
+
+
+@SIGNALS
+def test_a_signal_while_a_run_is_copied_leaves_no_copy(setup, tmp_path, monkeypatch, capsys, sig):
+    monkeypatch.setattr(runner, "_restore", partial(_stop, sig))
+    command = ["resume", str(setup.reference.run_dir), "--nsteps", "200", "--output-root", str(tmp_path)]
+    assert main(command) == 4
+    assert "interrupted before anything was written" in capsys.readouterr().err
+    assert not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+@pytest.mark.parametrize("where", ["write_summary", "write_status"])
+def test_a_second_signal_does_not_keep_the_state_from_being_written(setup, signal_at, monkeypatch, capsys, where):
+    """Whoever presses Ctrl-C twice: the run is marked, has its summary, and the message says how to go on."""
+    signal_at(101, signal.SIGINT)
+    holder = report if where == "write_summary" else runner.RunRecord
+    original = getattr(holder, where)
+
+    def twice(record, *args):
+        if record.status == "interrupted":
+            os.kill(os.getpid(), signal.SIGINT)
+        return original(record, *args)
+
+    monkeypatch.setattr(holder, where, twice)
+    before = set(setup.runs.iterdir())
+    assert _quiet(main, ["run", str(setup.config)]) == 4
+    run_dir = _new_run(setup.runs, before)
+    error = capsys.readouterr().err
+    assert f"bpk resume {run_dir}" in error and "before anything was written" not in error
+    assert _status(run_dir)["status"] == "interrupted"
+    assert f"bpk resume {run_dir}" in (run_dir / "summary.md").read_text()
+
+
+def test_a_signal_lost_before_a_run_begins_is_found_when_it_does():
+    """The command's handler is the run's too; a run within a command must not forget what the command received."""
+    entered = []
+    with pytest.raises(RunInterrupted, match="SIGTERM received"):
+        with _signals.raised():
+            with contextlib.suppress(RunInterrupted):  # as Python does in a weakref callback
+                os.kill(os.getpid(), signal.SIGTERM)
+            with _signals.raised():
+                entered.append(True)
+    assert not entered and not _signals._received
+    with _signals.raised():
+        outer = [signal.getsignal(s) for s in _signals.STOPPING]
+        with _signals.raised():
+            assert [signal.getsignal(s) for s in _signals.STOPPING] == outer
+        assert [signal.getsignal(s) for s in _signals.STOPPING] == outer
+
+
 def _running(group: int) -> list[str]:
     """The processes of a process group that have not ended, as `ps` shows them."""
     table = subprocess.run(["ps", "-A", "-ww", "-o", "pgid=,stat=,args="], capture_output=True, text=True, check=True).stdout
@@ -327,6 +413,86 @@ def test_a_closure_stopped_by_sigterm_ends_its_workers(setup, tmp_path):
         if study.poll() is None or _running(study.pid):
             os.killpg(study.pid, signal.SIGKILL)
         study.wait()
+
+
+def test_an_interrupted_mock_stops_after_its_step(setup, signal_at, capsys):
+    """Within a step emcee would print a traceback of its own; and a mock has no chain file to tell about."""
+    signal_at(150, signal.SIGINT)
+    folder = setup.runs.with_name(f"{setup.runs.name}-closure")
+    before = set(folder.iterdir()) if folder.is_dir() else set()
+    assert _quiet(main, ["closure", str(setup.config), "--mocks", "2"]) == 4
+    run_dir = _new_run(folder, before)
+    status = _status(run_dir)
+    assert (status["error"], status["failed_stage"]) == ("RunInterrupted: SIGINT received", "mocks")
+    out = capsys.readouterr()
+    assert "Exception while calling" not in out.out + out.err and "nothing is saved" not in out.err
+    # Nothing of `bpk run` is in the directory of a study: neither command looks for it.
+    for command in (["resume", str(run_dir)], ["resume", str(run_dir), "--nsteps", "200"],
+                    ["sensitivity", "--run", str(run_dir)]):
+        assert main(command) == 2
+        assert "was written by `bpk closure`, not by `bpk run`" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- signals between and within stages
+
+
+def _in_a_callback(sig):
+    """Send ``sig`` inside a weakref callback, where Python drops the exception that its handler raises."""
+
+    class Thing:
+        pass
+
+    thing = Thing()
+    keep = weakref.ref(thing, lambda _: os.kill(os.getpid(), sig))
+    del thing
+    return keep
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+def test_a_signal_whose_exception_python_dropped_still_stops_the_run(setup, monkeypatch, sig):
+    monkeypatch.setattr(report, "make_figures", lambda record: _in_a_callback(sig) and [])
+    before = set(setup.runs.iterdir())
+    assert _quiet(main, ["run", str(setup.config)]) == 4
+    run_dir = _new_run(setup.runs, before)
+    status = _status(run_dir)
+    assert (status["status"], status["failed_stage"]) == ("interrupted", "report")
+    monkeypatch.undo()
+    assert _quiet(main, ["resume", str(run_dir)]) == 0
+    _assert_same_results(setup.reference.run_dir, run_dir)
+
+
+def test_an_interruption_between_two_stages_says_so(setup, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "_analyse", lambda *args, **kwargs: os.kill(os.getpid(), signal.SIGTERM))
+    before = set(setup.runs.iterdir())
+    assert _quiet(main, ["run", str(setup.config)]) == 4
+    run_dir = _new_run(setup.runs, before)
+    assert "run interrupted after stage emulator (RunInterrupted: SIGTERM received)" in capsys.readouterr().err
+    assert "- Stopped after stage emulator (" in (run_dir / "summary.md").read_text()
+    with pytest.raises(ConfigError, match="was interrupted before its inference had finished"):
+        run_sensitivity(run_dir=run_dir)
+    monkeypatch.undo()
+
+    # After the inference the samples are complete, whether the run stopped in a later stage or between two.
+    monkeypatch.setattr(sensitivity, "analyse", lambda *args, **kwargs: pytest.fail("reached"))
+    stopped = _copy_run(setup.reference.run_dir, tmp_path / "stopped", **{**INTERRUPTED, "failed_stage": None})
+    with pytest.raises(pytest.fail.Exception, match="reached"):
+        _quiet(run_sensitivity, run_dir=stopped, output_root=tmp_path)
+
+
+def test_a_summary_that_cannot_be_written_leaves_a_valid_posterior(setup, tmp_path, monkeypatch):
+    def full(record):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(report, "write_summary", full)
+    before = set(setup.runs.iterdir())
+    with pytest.raises(OSError, match="No space left"):
+        _quiet(run_analysis, setup.config)
+    run_dir = _new_run(setup.runs, before)
+    assert (_status(run_dir)["status"], _status(run_dir)["failed_stage"]) == ("failed", "report")
+    monkeypatch.setattr(sensitivity, "analyse", lambda *args, **kwargs: pytest.fail("reached"))
+    with pytest.raises(pytest.fail.Exception, match="reached"):
+        _quiet(run_sensitivity, run_dir=run_dir, output_root=tmp_path)
 
 
 # --------------------------------------------------------------------------- extending a run
@@ -380,6 +546,7 @@ INTERRUPTED = {"status": "interrupted", "failed_stage": "inference", "error": "R
 @pytest.mark.parametrize("closure, expected", [
     ({"nsteps": 60}, {"nsteps": 60, "discard": 40}),  # with the new burn-in of 80 nothing would be left of its chains
     ({"nsteps": 60, "thin": 2}, {"nsteps": 60, "discard": 40, "thin": 2}),
+    ({"nsteps": 100, "thin": 30}, {"nsteps": 100, "discard": 40, "thin": 30}),  # 20 steps left would be too few to thin
     ({"nsteps": 100}, {"nsteps": 100}),
     ({"nsteps": 60, "discard": 10}, {"nsteps": 60, "discard": 10}),
 ])
@@ -389,6 +556,23 @@ def test_a_longer_burn_in_leaves_the_closure_studys_chains_alone(setup, tmp_path
     record = _quiet(resume_run, source, discard=80, output_root=tmp_path / "results")
     assert record.config.inference.settings.discard == 80
     assert load_config(record.run_dir / "config" / "resolved.yaml").closure.inference == expected
+
+
+def test_an_extension_that_leaves_fewer_steps_than_thin_is_refused(setup, tmp_path, monkeypatch):
+    """The messages name the run that was given, not its copy, which is deleted."""
+    source = _copy_run(setup.reference.run_dir, tmp_path / "source")
+    edit_yaml(source / "config" / "resolved.yaml", lambda c: c["inference"]["settings"].update(thin=50))
+    with pytest.raises(ConfigError, match=r"leave 40 steps, fewer than the thin \(50\) of .*source"):
+        _quiet(resume_run, source, discard=80, output_root=tmp_path / "results")
+
+    def unreadable(config):
+        raise InputError(f"{config.path.parent.parent / 'inputs' / 'design.csv'}: no longer accepted")
+
+    monkeypatch.setattr(runner, "load_dataset", unreadable)
+    with pytest.raises(InputError) as error:
+        _quiet(resume_run, source, nsteps=200, output_root=tmp_path / "results")
+    assert str(error.value) == f"{source / 'inputs' / 'design.csv'}: no longer accepted"
+    assert not list((tmp_path / "results").glob("*/*"))
 
 
 # --------------------------------------------------------------------------- refusals
@@ -535,6 +719,66 @@ def test_sensitivity_refuses_a_run_interrupted_before_its_posterior(setup, tmp_p
         run_sensitivity(run_dir=interrupted)
 
 
+def test_a_run_is_found_from_inside_its_own_directory(setup, tmp_path, monkeypatch):
+    """`bpk resume ..` wrote the new run into the source run, or copied a folder into itself without end."""
+    source = _copy_run(setup.reference.run_dir, tmp_path / "synthetic_example" / "run")
+    snapshot = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    for folder in ("figures", "emulator"):
+        monkeypatch.chdir(source / folder)
+        record = _quiet(resume_run, "..", discard=80)
+        assert record.run_dir.parent == tmp_path / "synthetic_example"
+    assert snapshot == {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    record = _quiet(resume_run, source, discard=80, output_root="~/results")
+    assert record.run_dir.parent == tmp_path / "home" / "results" / "synthetic_example"
+    assert not (tmp_path / "~").exists()
+
+
+def test_warnings_about_the_inputs_are_not_repeated(setup, tmp_path):
+    """Those that name the file name the archived copy after a resume."""
+    example = tmp_path / "example"
+    shutil.copytree(setup.config.parent, example)
+    lines = (example / "design.csv").read_text().splitlines()
+    first = lines[1].split(",")
+    lines[1] = ",".join([first[0], "1.7", *first[2:]])  # beyond the prior
+    (example / "design.csv").write_text("\n".join(lines) + "\n")
+    edit_yaml(example / "config.yaml", lambda c: c["run"].update(output_root=str(tmp_path / "results")))
+    record = _quiet(run_analysis, example / "config.yaml")
+    outside = [w["message"] for w in record.warnings if "prior" in w["message"] and "design.csv" in w["message"]]
+    assert outside, [w["message"] for w in record.warnings]
+    longer = _quiet(resume_run, record.run_dir, nsteps=140)
+    assert [w["message"] for w in longer.warnings if "design.csv" in w["message"]] == outside
+
+
+def test_warnings_of_the_stages_that_run_again_are_dropped(setup, tmp_path):
+    """The complete sensitivity section stood beside "sensitivity analysis failed ... Retry with"."""
+    stopped = _copy_run(setup.reference.run_dir, tmp_path / "stopped", status="failed", failed_stage="report",
+                        error="OSError: ...", error_type="OSError")
+    status = _status(stopped)
+    old = {"category": "PocketknifeWarning"}
+    status["warnings"] = [{"stage": "validation", "message": "kept", **old},
+                          {"stage": "sensitivity", "message": "sensitivity analysis failed: retry", **old}]
+    (stopped / "status.json").write_text(json.dumps(status))
+    messages = [w["message"] for w in _quiet(resume_run, stopped).warnings]
+    assert "kept" in messages and not any("analysis failed" in m for m in messages)
+
+
+@pytest.mark.parametrize("missing", ["validation", "coverage.json", "emulator_validation", "provenance.json"])
+def test_incomplete_copies_are_refused(setup, tmp_path, missing):
+    copy = _copy_run(setup.reference.run_dir, tmp_path / "runs" / "copy", **INTERRUPTED)
+    path = copy / missing
+    shutil.rmtree(path) if path.is_dir() else path.unlink()
+    for options in ({}, {"nsteps": 200}):
+        with pytest.raises(ConfigError, match="rerun it with `bpk run"):
+            _quiet(resume_run, copy, **options)
+    assert list((tmp_path / "runs").iterdir()) == [copy]
+    # Killed while its inputs were copied: not "written by an earlier version".
+    shutil.rmtree(copy / "emulator")
+    with pytest.raises(ConfigError, match="stopped before its emulator was saved"):
+        resume_run(copy)
+
+
 # --------------------------------------------------------------------------- run_emcee
 
 
@@ -677,7 +921,7 @@ def test_ignored_signals_stay_ignored(tmp_path):
     np.testing.assert_array_equal(result.chain, run_emcee(Gaussian(), **SAMPLING).chain)
     previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
-        with runner._sigterm_interrupts():
+        with _signals.raised():
             os.kill(os.getpid(), signal.SIGTERM)
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
     finally:
@@ -722,3 +966,21 @@ def test_the_tolerance_grows_with_the_size_of_the_log_posterior(tmp_path):
     changed.scale = 1.0 + 1.0e-6  # about 1e-2 nats
     with pytest.raises(PocketknifeError, match="differs from the stored values"):
         run_emcee(changed, **{**SAMPLING, "nsteps": 340}, backend_path=path, resume=True)
+
+
+def test_an_interrupted_chain_without_a_file_says_so():
+    with pytest.raises(RunInterrupted, match=r"after step \d+, and nothing is saved \(no backend_path\)"):
+        run_emcee(Gaussian(_sigint_at(141)), **SAMPLING, interruptible=True)
+
+
+def test_a_chain_whose_last_step_cannot_be_read_is_explained(tmp_path, monkeypatch):
+    """After a full disk the file opens, but reading its last steps fails."""
+    path = tmp_path / "chain.h5"
+    run_emcee(Gaussian(), **SAMPLING, backend_path=path)
+
+    def unreadable(self):
+        raise OSError("Can't synchronously read data")
+
+    monkeypatch.setattr(emcee.backends.HDFBackend, "get_last_sample", unreadable)
+    with pytest.raises(PocketknifeError, match="cannot read the chain file.*Deleting it"):
+        run_emcee(Gaussian(), **{**SAMPLING, "nsteps": 400}, backend_path=path, resume=True)

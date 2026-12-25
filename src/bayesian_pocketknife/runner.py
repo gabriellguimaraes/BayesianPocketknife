@@ -18,15 +18,13 @@ import logging
 import os
 import platform
 import shutil
-import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
 import traceback
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -36,10 +34,10 @@ from typing import Any
 
 import numpy as np
 
-from . import __version__
+from . import __version__, _signals
 from ._yaml import dump_yaml, load_yaml
-from .config import Config, load_config
-from .data import Dataset, load_dataset
+from .config import Config, PCAGPSettings, load_config
+from .data import Dataset, load_dataset, warn_posterior_scale_far_from_one
 from .backends import BACKEND_PACKAGES, check_backend
 from .emulator import PCAGPEmulator, output_scale_for
 from .multifidelity import load_emulator, make_emulator
@@ -53,7 +51,7 @@ from .inference import (
     run_emcee,
     truth_credible_level,
 )
-from .jsonio import json_text
+from .jsonio import write_json
 from .likelihood import Problem
 from .priors import Prior
 from .predictive import PosteriorPredictive, posterior_predictive
@@ -62,7 +60,7 @@ from .validation import (
     applied_emulator_inflation,
     check_cross_validation_feasible,
     check_holdout_feasible,
-    check_source_runs_left,
+    check_training_subsets,
     few_runs_for_inflation,
     few_runs_text,
     cross_validate,
@@ -92,6 +90,8 @@ RUN_FORMAT = 2
 LOCK_FILE = ".bpk.lock"
 #: Stages before inference (their outputs are reused when a run is resumed or extended).
 _PREPARATION_STAGES = ("inputs", "archive", "coverage", "validation", "emulator")
+#: Stages after inference: a run that stopped in one of them still has a valid posterior.
+_POST_INFERENCE_STAGES = ("predictive", "sensitivity", "report")
 PACKAGES = ["numpy", "scipy", "pandas", "scikit-learn", "emcee", "h5py", "PyYAML", "pydantic",
             "matplotlib", "corner", "joblib", "SALib"]
 #: Also recorded when the run uses them.
@@ -107,11 +107,24 @@ def derive_seeds(run_seed: int) -> dict[str, int]:
     }
 
 
-def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -> dict[str, Any]:
+def _check_folds(config: Config, dataset: Dataset, fitted: bool = True) -> None:
+    """Reject a cross-validation (validation.cross_validation_folds) that the design cannot support; ``fitted``: also
+    one with a fold that leaves runs no emulator can be fitted to."""
+    folds = config.validation.cross_validation_folds
+    check_cross_validation_feasible(dataset.n_design, dataset.n_observable, folds,
+                                    config.emulator.settings.min_components,
+                                    required=config.likelihood.emulator_inflation == "cross_validated")
+    if fitted and folds is not None:
+        check_training_subsets(dataset.training_data(), config.validation.fraction, folds, config.validation.seed)
+
+
+def preflight(config: Config, dataset: Dataset, cross_validation: bool = True,
+              fitted: tuple[str, ...] = ("holdout", "folds")) -> dict[str, Any]:
     """Cross-check configuration and data before any fitting.
 
     ``cross_validation=False`` skips the cross-validation feasibility check (for commands that do
-    not cross-validate, such as ``bpk sensitivity --run``).
+    not cross-validate, such as ``bpk sensitivity --run``).  ``fitted``: the training subsets of the
+    validation that the command fits emulators to; each must vary every parameter and observable.
     """
     settings = config.emulator.settings
     mf = settings.multifidelity
@@ -120,21 +133,19 @@ def preflight(config: Config, dataset: Dataset, cross_validation: bool = True) -
 
         _require_emukit()
     check_backend(settings, dataset.training_data())
-    check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
-                           settings.min_components)
-    split = (config.validation.fraction, None, config.validation.seed)
-    if mf is not None:
-        check_source_runs_left(dataset.training_data(), *split)
+    if "holdout" in fitted:
+        check_holdout_feasible(dataset.n_design, dataset.n_observable, config.validation.fraction,
+                               settings.min_components)
+        check_training_subsets(dataset.training_data(), config.validation.fraction, None, config.validation.seed)
     cv_folds = config.validation.cross_validation_folds if cross_validation else None
     cv_infeasible = False
     try:
-        check_cross_validation_feasible(dataset.n_design, dataset.n_observable, cv_folds, settings.min_components)
-        if mf is not None and cv_folds is not None:
-            check_source_runs_left(dataset.training_data(), split[0], cv_folds, split[2])
+        if cross_validation:
+            _check_folds(config, dataset, "folds" in fitted)
     except ConfigError as error:
         if "cross_validation_folds" in config.validation.model_fields_set:
             raise
-        if cross_validation and config.likelihood.emulator_inflation == "cross_validated":
+        if config.likelihood.emulator_inflation == "cross_validated":
             raise ConfigError(f"likelihood.emulator_inflation is 'cross_validated', but {error}") from None
         warnings.warn(f"cross-validation check skipped (default {cv_folds} folds are infeasible here): {error}",
                       PocketknifeWarning, stacklevel=2)
@@ -269,14 +280,24 @@ class RunRecord:
     sensitivity: Any = None  # sensitivity.SensitivityResult
     figures: list[str] = field(default_factory=list)
     failed_stage: str | None = None
+    last_stage: str | None = None
     error: str | None = None
     error_type: str | None = None
+    #: The command of a study (`bpk closure`, `bpk sensitivity`, `bpk compare-emulators`), which cannot be resumed.
+    study: str | None = None
     #: One entry per `bpk resume` of this run directory.
     resumed: list[dict[str, Any]] = field(default_factory=list)
     #: Set when this run extends the chain of another run (`bpk resume --nsteps/--discard`).
     extended_from: dict[str, Any] | None = None
     #: The run resumed was written by a version whose chi2/m ignored the inflation factor (_mark_uninflated).
     uninflated_metrics: bool = False
+
+    @property
+    def stopped_where(self) -> str:
+        """Where a stopped run was: in a stage, or between two."""
+        if self.failed_stage:
+            return f"in stage {self.failed_stage}"
+        return f"after stage {self.last_stage}" if self.last_stage else "before its first stage"
 
     def add_warnings(self, stage: str, caught) -> None:
         seen = {(w["stage"], w["message"]) for w in self.warnings}
@@ -291,6 +312,7 @@ class RunRecord:
     def write_status(self) -> None:
         status = {
             "status": self.status,
+            "study": self.study,
             "started": self.started,
             "finished": self.finished,
             "failed_stage": self.failed_stage,
@@ -309,10 +331,12 @@ class RunRecord:
 def _stage(record: RunRecord, name: str):
     logger.info("stage: %s", name)
     start = time.perf_counter()
+    record.last_stage = name
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         try:
             yield
+            _signals.check()
         except BaseException:
             record.failed_stage = name
             raise
@@ -324,7 +348,7 @@ def _stage(record: RunRecord, name: str):
             record.write_status()
 
 
-# --------------------------------------------------------------------------- lock and signals
+# --------------------------------------------------------------------------- lock
 
 
 def _lock_owner(handle) -> str:
@@ -411,26 +435,6 @@ def run_in_use(run_dir: str | Path) -> str | None:
         return None
 
 
-@contextmanager
-def _sigterm_interrupts() -> Iterator[None]:
-    """Turn SIGTERM (batch time limits, scancel) into RunInterrupted, so the run is marked and resumable.
-
-    During sampling, run_emcee defers it to the end of the current step instead.
-    """
-    if threading.current_thread() is not threading.main_thread() or signal.getsignal(signal.SIGTERM) == signal.SIG_IGN:
-        yield  # signal handlers can only be set in the main thread; an ignored SIGTERM stays ignored
-        return
-
-    def handler(signum, frame):
-        raise RunInterrupted("SIGTERM received")
-
-    previous = signal.signal(signal.SIGTERM, handler)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
-
-
 # --------------------------------------------------------------------------- provenance
 
 
@@ -447,10 +451,7 @@ def _sha256(path: Path) -> str:
 
 
 def _write_json(path: Path, data: Any) -> None:
-    """Write ``data`` as JSON; atomically, so a killed process never leaves a truncated file."""
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(json_text(data, default=str))
-    os.replace(partial, path)
+    write_json(path, data, default=str)
 
 
 def code_revision() -> dict[str, Any]:
@@ -461,8 +462,9 @@ def code_revision() -> dict[str, Any]:
 
     try:
         top = git("rev-parse", "--show-toplevel")
-        if top.returncode != 0:
-            return {"available": False, "reason": "package source is not inside a git repository"}
+        # Also in another project's repository, if installed in an environment inside it.
+        if top.returncode != 0 or git("ls-files", "--error-unmatch", "--", Path(__file__).name).returncode != 0:
+            return {"available": False, "reason": "package source is not in a git clone"}
         head = git("rev-parse", "HEAD")
         if head.returncode != 0:
             return {"available": False, "reason": "git repository has no commits", "repository": top.stdout.strip()}
@@ -477,12 +479,16 @@ def code_revision() -> dict[str, Any]:
         return {"available": False, "reason": f"git unavailable: {error}"}
 
 
-def package_versions(config: Config | None = None) -> dict[str, str | None]:
-    """Installed versions of the packages a run depends on (with the optional libraries ``config`` uses)."""
+def package_versions(config: Config | None = None, others: Sequence[PCAGPSettings] = ()) -> dict[str, str | None]:
+    """Installed versions of the packages a run depends on (with the optional libraries that ``config`` uses, and
+    ``others``: the settings of further emulators it fits)."""
     versions: dict[str, str | None] = {"bayesian-pocketknife": __version__}
-    mf = None if config is None else config.emulator.settings.multifidelity
-    used = [] if config is None else BACKEND_PACKAGES[config.emulator.backend]
-    for name in PACKAGES + used + (EMUKIT_PACKAGES if mf is not None and mf.implementation == "emukit" else []):
+    used = list(PACKAGES)
+    for settings in [*([] if config is None else [config.emulator.settings]), *others]:
+        used += BACKEND_PACKAGES[settings.backend]
+        if settings.multifidelity is not None and settings.multifidelity.implementation == "emukit":
+            used += EMUKIT_PACKAGES
+    for name in dict.fromkeys(used):
         try:
             versions[name] = metadata.version(name)
         except metadata.PackageNotFoundError:
@@ -492,19 +498,23 @@ def package_versions(config: Config | None = None) -> dict[str, str | None]:
 
 def create_run_directory(base: Path) -> Path:
     """Create a new, empty run directory under ``base`` (never reuses one)."""
-    base.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     candidate, counter = base / stamp, 1
-    while True:
-        try:
-            candidate.mkdir()
-            return candidate
-        except FileExistsError:
-            counter += 1
-            candidate = base / f"{stamp}-{counter}"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                candidate.mkdir()
+                return candidate
+            except FileExistsError:
+                counter += 1
+                candidate = base / f"{stamp}-{counter}"
+    except OSError as error:
+        raise ConfigError(f"cannot create a run directory in {base} ({error}); choose another place with "
+                          "--output-root (or run.output_root)") from error
 
 
-def _archive_inputs(record: RunRecord) -> None:
+def _archive_inputs(record: RunRecord, others: Sequence[PCAGPSettings] = ()) -> None:
     config, run_dir = record.config, record.run_dir
     (run_dir / "config").mkdir()
     (run_dir / "inputs").mkdir()
@@ -521,11 +531,13 @@ def _archive_inputs(record: RunRecord) -> None:
             "bytes": path.stat().st_size,
         }
     resolved["run"]["output_root"] = str(config.output_root)
-    if record.preflight and record.preflight.get("cross_validation_skipped_as_infeasible"):
-        # The default check was skipped as infeasible: archive null, so that rerunning resolved.yaml
-        # (where every value counts as set) skips it again instead of failing.  A caller that merely
-        # does not cross-validate (bpk sensitivity) keeps the configured value.
-        resolved["validation"]["cross_validation_folds"] = None
+    if "cross_validation_folds" not in config.validation.model_fields_set:
+        # Every value counts as set in resolved.yaml.  Default folds that this design cannot support are skipped, not
+        # refused: archived as null, `bpk run` on the archive skips them too, whichever command wrote it.
+        try:
+            _check_folds(config, record.dataset)
+        except ConfigError:
+            resolved["validation"]["cross_validation_folds"] = None
     if config.path is not None:
         shutil.copy2(config.path, run_dir / "config" / "original.yaml")
         config_info = {"original_path": str(config.path), "sha256": _sha256(config.path)}
@@ -547,7 +559,7 @@ def _archive_inputs(record: RunRecord) -> None:
             "derivation": "numpy.random.SeedSequence(run_seed, spawn_key=(index,)).generate_state(1)[0]",
             "stream_indices": SEED_STREAMS,
         },
-        "packages": package_versions(config),
+        "packages": package_versions(config, others),
         "python": sys.version,
         "platform": platform.platform(),
         "code_revision": code_revision(),
@@ -575,12 +587,14 @@ def _logging_to(run_dir: Path) -> Iterator[None]:
     handler = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+    level = logger.level
+    if level == logging.NOTSET or level > logging.INFO:
         logger.setLevel(logging.INFO)
     try:
         yield
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(level)
         handler.close()
 
 
@@ -589,7 +603,7 @@ def _finalized(record: RunRecord, what: str, hint: Callable[[], str]) -> Iterato
     """Around the work of a run or study: Ctrl-C and SIGTERM raise RunInterrupted, whose message ends with ``hint()``,
     and status.json gets its final state."""
     try:
-        with _sigterm_interrupts():
+        with _signals.raised():
             yield
         record.status = "completed"
     except BaseException as error:
@@ -598,20 +612,22 @@ def _finalized(record: RunRecord, what: str, hint: Callable[[], str]) -> Iterato
         record.error_type = type(error).__name__
         record.error = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
         if interrupted:
-            message = f"{what} interrupted in stage {record.failed_stage} ({record.error}); {hint()}"
+            message = f"{what} interrupted {record.stopped_where} ({record.error}); {hint()}"
             logger.error("%s", message)
             raise RunInterrupted(message) from error
-        logger.error("%s failed in stage %s:\n%s", what, record.failed_stage, traceback.format_exc())
+        logger.error("%s failed %s:\n%s", what, record.stopped_where, traceback.format_exc())
         raise
     finally:
-        record.finished = record.finished or _now()
-        record.write_status()
+        with _signals.deferred():  # a second signal must not keep the state from being written
+            record.finished = record.finished or _now()
+            record.write_status()
 
 
 @contextmanager
-def _study(record: RunRecord, what: str, input_warnings) -> Iterator[None]:
-    """Around the work of a closure study, sensitivity analysis or comparison of emulators (``what``), none of which can
-    be resumed: its log file, the warnings about its inputs and its state in status.json."""
+def _study(record: RunRecord, what: str, command: str, input_warnings) -> Iterator[None]:
+    """Around the work of a closure study, sensitivity analysis or comparison of emulators (``what``, by ``command``),
+    none of which can be resumed: its log file, the warnings about its inputs and its state in status.json."""
+    record.study = command
     with _logging_to(record.run_dir):
         record.add_warnings("inputs", input_warnings)
         record.write_status()
@@ -632,7 +648,8 @@ def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
             try:
                 from .report import write_summary
 
-                write_summary(record)
+                with _signals.deferred():  # nor the summary
+                    write_summary(record)
             except Exception:  # noqa: BLE001 - best effort on an already stopped run
                 logger.error("could not write the summary of the stopped run:\n%s", traceback.format_exc())
     logger.info("run completed: %s", record.run_dir)
@@ -811,6 +828,7 @@ def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
             )
         for flag in flags:
             warnings.warn(f"sampler diagnostic: {flag}", PocketknifeWarning, stacklevel=1)
+        warn_posterior_scale_far_from_one(dataset.parameters, record.inference.flat_samples())
         record.posterior_coverage = posterior_coverage(
             record.inference.flat_samples(), dataset, record.emulator.training_bounds
         )
@@ -843,9 +861,10 @@ def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
             except Exception as error:  # best effort: a failure here must not void a valid posterior
                 logger.exception("sensitivity analysis failed")
                 record.sensitivity = None
+                retry = f". Retry with `bpk sensitivity --run {run_dir}`"  # in vain, if the inputs do not allow it
                 warnings.warn(
                     f"sensitivity analysis failed ({type(error).__name__}: {error}); the posterior and the other "
-                    f"outputs are unaffected. Retry with `bpk sensitivity --run {run_dir}`",
+                    "outputs are unaffected" + ("" if isinstance(error, ConfigError) else retry),
                     PocketknifeWarning, stacklevel=1)
 
     with _stage(record, "report"):
@@ -855,7 +874,11 @@ def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
     # The summary is written after the report stage so it includes that stage's timing and warnings.
     record.status = "completed"
     record.finished = _now()
-    write_summary(record)
+    try:
+        write_summary(record)
+    except BaseException:
+        record.failed_stage = "report"
+        raise
 
 
 # --------------------------------------------------------------------------- resuming and extending
@@ -864,6 +887,22 @@ def _analyse(record: RunRecord, progress: bool, resume: bool) -> None:
 def _require_run_directory(run_dir: Path) -> None:
     if not (run_dir / "status.json").is_file() or not (run_dir / "config" / "resolved.yaml").is_file():
         raise ConfigError(f"{run_dir} is not a run directory (no status.json and config/resolved.yaml)")
+    refuse_study(run_dir)
+
+
+def refuse_study(run_dir: Path) -> None:
+    """Refuse the directory of a closure study, sensitivity analysis or comparison where one of `bpk run` is needed."""
+    path = run_dir / "status.json"
+    command = json.loads(path.read_text()).get("study") if path.is_file() else None
+    if command:
+        raise ConfigError(f"{run_dir} was written by `{command}`, not by `bpk run`: it holds no run to resume or to "
+                          f"read. `{command}` can only be started again")
+
+
+#: What resuming reads besides the configuration, the inputs and the two emulators.
+_NEEDED_TO_RESUME = ("coverage.json", "validation/predictions.npz", "validation/metrics.json",
+                     "validation/metrics_by_observable.csv", "validation/metrics_by_point.csv",
+                     "emulator_validation/metadata.json")
 
 
 def _read_run(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -872,13 +911,16 @@ def _read_run(run_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     provenance_path = run_dir / "provenance.json"
     provenance = json.loads(provenance_path.read_text()) if provenance_path.is_file() else {}
     rerun = f"rerun it with `bpk run {run_dir / 'config' / 'resolved.yaml'}`"
+    if not (run_dir / "emulator" / "metadata.json").is_file():
+        raise ConfigError(f"{run_dir} stopped before its emulator was saved (status {status.get('status')!r}, stage "
+                          f"{status.get('failed_stage')!r}); there is nothing to resume: {rerun}")
     if provenance.get("run_format") != RUN_FORMAT:
         version = provenance.get("bayesian_pocketknife_version", "an earlier version")
         raise ConfigError(f"{run_dir} was written by bayesian-pocketknife {version}, which does not record what "
                           f"resuming needs; {rerun}")
-    if not (run_dir / "emulator" / "metadata.json").is_file():
-        raise ConfigError(f"{run_dir} stopped before its emulator was saved (status {status.get('status')!r}, stage "
-                          f"{status.get('failed_stage')!r}); there is nothing to resume: {rerun}")
+    for name in _NEEDED_TO_RESUME:
+        if not (run_dir / name).is_file():
+            raise ConfigError(f"{run_dir / name} is missing, and resuming needs it; {rerun}")
     return status, provenance
 
 
@@ -960,7 +1002,15 @@ def _carried_warnings(record: RunRecord, stored: list[dict[str, str]]) -> list[d
 def _add_new_warnings(record: RunRecord, stage: str, caught) -> None:
     """Record warnings under ``stage``, except those already recorded in an earlier attempt."""
     known = {w["message"] for w in record.warnings}
-    record.add_warnings(stage, [w for w in caught if str(w.message) not in known])
+    places = [(str((record.run_dir / info["stored_as"]).resolve()), info["original_path"])
+              for info in record.provenance.get("inputs", {}).values()]
+
+    def as_first_given(message: str) -> str:  # with the path of the file that was archived
+        for stored, original in places:
+            message = message.replace(stored, original)
+        return message
+
+    record.add_warnings(stage, [w for w in caught if as_first_given(str(w.message)) not in known])
 
 
 def _resume_note(command: list[str], config: Config) -> dict[str, Any]:
@@ -990,7 +1040,7 @@ def resume_run(
     (see :func:`~bayesian_pocketknife.inference.run_emcee`).  The emulators are loaded with joblib
     (pickle): resume only runs you trust.
     """
-    source = Path(run_dir).absolute()
+    source = Path(run_dir).expanduser().resolve()
     _require_run_directory(source)
     if nsteps is not None or discard is not None:
         return _extend(source, nsteps, discard, progress, output_root)
@@ -1013,7 +1063,9 @@ def resume_run(
             record = _restore(source, provenance, started=status["started"])
         stack.enter_context(_logging_to(source))
         record.timings = dict(status.get("timings_seconds") or {})
-        record.warnings = _carried_warnings(record, list(status.get("warnings") or []))
+        # The stages after the inference run again and raise their own.
+        record.warnings = [w for w in _carried_warnings(record, list(status.get("warnings") or []))
+                           if w["stage"] not in _POST_INFERENCE_STAGES]
         record.resumed = list(status.get("resumed") or [])
         record.extended_from = status.get("extended_from")
         note = _resume_note(sys.argv, record.config)
@@ -1059,8 +1111,12 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                     raise ConfigError(f"discard ({new['discard']}) must satisfy 0 <= discard < nsteps "
                                       f"({new['nsteps']})")
                 sampling.update(new)
+                if (left := new["nsteps"] - new["discard"]) < sampling["thin"]:
+                    raise ConfigError(f"nsteps {new['nsteps']} and discard {new['discard']} leave {left} steps, fewer than "
+                                      f"the thin ({sampling['thin']}) of {source}")
                 closure = resolved.get("closure", {}).get("inference", {})  # what a closure study changes in them
-                if {**new, **closure}["discard"] >= {**new, **closure}["nsteps"]:
+                mocks = {**sampling, **closure}
+                if mocks["nsteps"] - mocks["discard"] < mocks["thin"]:
                     closure.update({**old, **closure})  # its chains keep the lengths they had
                 for name in ("emulator_validation", "emulator"):  # refuse now, naming this run and not its copy
                     try:
@@ -1068,13 +1124,10 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                     except PocketknifeError as error:
                         raise ConfigError(f"{error}. To sample longer, set nsteps and discard in a copy of "
                                           f"{source / 'config' / 'resolved.yaml'} and run it with `bpk run`") from None
-                base = source.parent if output_root is None else Path(output_root).absolute() / resolved["run"]["name"]
+                base = (source.parent if output_root is None
+                        else Path(output_root).expanduser().resolve() / resolved["run"]["name"])
                 resolved["run"]["output_root"] = str(base.parent)
-                try:
-                    run_dir = create_run_directory(base)
-                except OSError as error:
-                    raise ConfigError(f"cannot create a run directory in {base} ({error}); choose another place "
-                                      "with --output-root") from error
+                run_dir = create_run_directory(base)
                 stack.enter_context(_run_lock(run_dir))
                 try:
                     for name in _EXTENSION_COPIES:
@@ -1090,9 +1143,12 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                         path.chmod(path.stat().st_mode | stat.S_IWUSR)
                     dump_yaml(resolved, run_dir / "config" / "resolved.yaml")
                     record = _restore(run_dir, provenance, started=_now())
-                except BaseException:
-                    stack.close()
-                    shutil.rmtree(run_dir, ignore_errors=True)  # the incomplete directory created above
+                except BaseException as error:
+                    with _signals.deferred():
+                        stack.close()
+                        shutil.rmtree(run_dir, ignore_errors=True)  # the incomplete directory created above
+                    if isinstance(error, PocketknifeError):  # about a file of the run given, not of its deleted copy
+                        raise type(error)(str(error).replace(str(run_dir), str(source))) from None
                     raise
         stack.enter_context(_logging_to(run_dir))
         record.timings = {k: v for k, v in (status.get("timings_seconds") or {}).items() if k in _PREPARATION_STAGES}

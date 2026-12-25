@@ -177,7 +177,7 @@
   },
   "outputs": {
     "run": {
-      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
+      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds", "study"],
       "summary.md": [],
       "run.log": [],
       "figures/": [],
@@ -211,7 +211,7 @@
       "sensitivity/sobol_bounds.csv": ["parameter", "lower", "upper", "clipped_fraction"]
     },
     "closure": {
-      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
+      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds", "study"],
       "summary.md": [],
       "run.log": [],
       "figures/": [],
@@ -231,7 +231,7 @@
       "closure/ignored_shared_noise_error.json": []
     },
     "sensitivity": {
-      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
+      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds", "study"],
       "summary.md": [],
       "run.log": [],
       "figures/": [],
@@ -249,7 +249,7 @@
       "sensitivity/sobol_bounds.csv": ["parameter", "lower", "upper", "clipped_fraction"]
     },
     "compare-emulators": {
-      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
+      "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds", "study"],
       "summary.md": [],
       "run.log": [],
       "figures/": [],
@@ -259,7 +259,7 @@
       "data/ordering.json": ["parameters", "observables", "design_ids"],
       "data/observables.csv": [],
       "provenance.json": ["inputs", "packages", "seeds", "command", "python", "platform"],
-      "emulators.csv": ["emulator", "error", "stated_error", "factor_needed", "factor_joint", "factor_joint_low", "factor_joint_high", "components", "fit_seconds", "predict_milliseconds", "failed"],
+      "emulators.csv": ["emulator", "error", "noise", "stated_error", "factor_needed", "factor_joint", "factor_joint_low", "factor_joint_high", "components", "fit_seconds", "predict_milliseconds", "failed"],
       "comparison.json": [],
       "figures/emulators.png": []
     }

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
@@ -30,6 +31,7 @@ from bayesian_pocketknife.closure import (
     shared_error_tests,
 )
 import bayesian_pocketknife.closure as closure_module
+import bayesian_pocketknife.validation as validation_module
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator, output_scale_for
@@ -37,8 +39,10 @@ from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeWarn
 from bayesian_pocketknife.runner import derive_seeds
 from bayesian_pocketknife.validation import (
     DirectionTerms,
+    _excess_z,
     direction_chi2,
     factor_interval,
+    joint_factor,
     solve_inflation,
     validation_point_check,
     validation_point_terms,
@@ -353,8 +357,6 @@ def test_check_flags_a_factor_outside_its_interval(val_dir):
 
 def test_the_summary_says_when_the_check_has_no_covariance_between_points(val_dir):
     """As with surmise: the errors at different points are then independent in the joint numbers too."""
-    from types import SimpleNamespace
-
     dataset = _dataset(val_dir)
     emulator = _emulator(dataset)
 
@@ -417,7 +419,7 @@ def test_shared_error_tests_are_calibrated_and_independent_mocks_are_not(val_dir
     mean = emulator.predict(points.design).mean
     rng = np.random.default_rng(3)
     for a in (1.0, 3.0):
-        correlation = shared_error_correlation(dataset, emulator, a, True, [(i, seeds[i]) for i in range(n)])
+        correlation, sds = shared_error_correlation(dataset, emulator, a, True, [(i, seeds[i]) for i in range(n)])
         np.testing.assert_allclose(correlation.reshape(n * D, n * D).diagonal(), 1.0)
         cov = a * emulator.joint_covariance(points.design)
         cov[np.arange(n), :, np.arange(n), :] += points.noise_cov
@@ -431,7 +433,7 @@ def test_shared_error_tests_are_calibrated_and_independent_mocks_are_not(val_dir
                                               (simulated[i], points.noise_cov[i]), a, points.design[i])
                 row = linear_check(problem, dataset, truth, simulated[i], np.random.default_rng(0))
                 z[i] = [row[f"linear_z_{name}"] for name in names]
-            tests = shared_error_tests(z, correlation, None, names, 0.01)
+            tests = shared_error_tests(z, correlation, None, names, 0.01, (sds, sds))
             bias_z.append([tests["parameters"][name]["bias"]["z"] for name in names])
             spread_p.append([tests["parameters"][name]["spread"]["p_value"] for name in names])
             independent_z.append(z.mean(axis=0) / (z.std(axis=0, ddof=1) / np.sqrt(n)))
@@ -522,19 +524,17 @@ def test_closure_at_validation_points_end_to_end(val_dir, tmp_path, capsys):
     assert "effective mocks" in summary and "shared-error tests" in summary
 
 
-def test_an_interval_open_below_admits_factor_zero(val_dir, monkeypatch):
-    """A lower end at the bracket's edge means any factor down to 0: with the emulator uncertainty left
-    out (factor 0) and errors that need no more than that, there is no flag; a lower end above it flags."""
-    import bayesian_pocketknife.validation as validation_module
-
+def test_the_applied_factor_is_judged_by_the_errors_at_it(val_dir):
+    """Factor 0 (the emulator uncertainty left out) included, which the interval's search does not reach."""
     dataset = _dataset(val_dir)
     emulator = _emulator(dataset)
-    for lower, at_edge, flagged in ((validation_module.INFLATION_BRACKET[0], True, False), (0.5, False, True)):
-        monkeypatch.setattr(validation_module, "factor_interval", lambda *args, **kwargs: {
-            "lower": lower, "upper": 3.0, "lower_at_bracket_edge": at_edge, "upper_at_bracket_edge": False, "z": 2})
-        check = validation_point_check(emulator, dataset, 0.0)
-        assert (len(check["flags"]) == 1 and "overconfident" in check["flags"][0]) == flagged
-        assert validation_point_check(emulator, dataset, 1.0)["flags"] == []
+    flagged = {}
+    for applied in (0.0, 0.3, 1.0, 5.0, 50.0):
+        check = validation_point_check(emulator, dataset, applied)
+        z, flags = check["joint"]["at_applied_factor"]["excess_z"], check["flags"]
+        flagged[applied] = None if not flags else "overconfident" if "overconfident" in flags[0] else "wider"
+        assert flagged[applied] == (None if abs(z) < 1.96 else "overconfident" if z > 0 else "wider")
+    assert flagged[0.0] == "overconfident" and flagged[1.0] is None and flagged[50.0] == "wider"
 
 
 def test_without_emulator_uncertainty_the_check_is_judged_at_factor_zero(val_dir):
@@ -580,7 +580,7 @@ def test_a_direction_left_to_the_prior_is_no_bias(val_dir):
     points, names = dataset.validation_points, dataset.parameter_names
     n, m, D = points.n_point, dataset.n_observable, dataset.n_parameter
     seeds = _mock_seeds(11, n)
-    correlation = shared_error_correlation(dataset, emulator, 1.0, True, [(i, seeds[i]) for i in range(n)])
+    correlation, sds = shared_error_correlation(dataset, emulator, 1.0, True, [(i, seeds[i]) for i in range(n)])
     np.testing.assert_allclose(correlation.reshape(n * D, n * D).diagonal(), 1.0)
     precision = np.diag([1 / p.prior.sd**2 for p in dataset.parameters])
     lins = []
@@ -606,7 +606,7 @@ def test_a_direction_left_to_the_prior_is_no_bias(val_dir):
         offset = rng.standard_normal((n, D)) / np.sqrt(np.diag(precision))
         z = np.array([(P @ (lin.weighted @ e_i + precision @ o)) / np.sqrt(np.diag(P))
                       for lin, P, e_i, o in zip(lins, covariances, e, offset)])
-        tests = shared_error_tests(z, correlation, None, names, 0.01)
+        tests = shared_error_tests(z, correlation, None, names, 0.01, (sds, sds))
         flagged += tests["joint"]["verdict"].startswith("biased")
         spread_p.append([tests["parameters"][name]["spread"]["p_value"] for name in names])
     # Measured with four draw seeds: joint test at 1 %: 0.5-1.5 %; spread p < 0.1 in 8.5-12.5 % of draws.
@@ -625,8 +625,56 @@ def test_a_factor_beyond_the_search_is_flagged_however_much_is_applied(val_dir):
         assert check["joint"]["factor_interval"]["lower"] == 100.0 and check["joint"]["factor_at_limit"] == "upper"
         assert check["joint"]["at_applied_factor"]["excess_z"] > 1.96
         assert len(check["flags"]) == 1 and "overconfident" in check["flags"][0]
-        assert "a factor of at least 100 (95 % interval >100 to >100)" in check["flags"][0]
-    assert validation_point_check(emulator, wrong, 1e9)["flags"] == []
+        assert "no factor on its covariance up to 100 explains them" in check["flags"][0]
+    [flag] = validation_point_check(emulator, wrong, 1e9)["flags"]  # more than any error needs
+    assert "need a factor of at least 100 (95 % interval >100 to >100)" in flag and "wider than needed" in flag
+
+
+def _calibrated_terms(rng):
+    """The errors of a correct emulator at a few points, with a scale parameter among the directions: the emulator
+    covariance is small along it, and hardly any factor on it changes what is expected there."""
+    m, n = 5, int(rng.integers(3, 8))
+    A = rng.normal(size=(n * m, 4)) * rng.choice([0.05, 0.2, 0.5])
+    S, noise = A @ A.T, np.eye(n * m) * rng.choice([0.01, 0.3])
+    mean = rng.uniform(5, 20, size=(n, m))
+    J = block_diag(*[np.column_stack([rng.normal(size=(m, 2)), row]) for row in mean])
+    residual = np.linalg.cholesky(S + noise) @ rng.normal(size=n * m)
+    return DirectionTerms(residual, S, noise, J), np.eye(n * m) * rng.choice([0.05, 1.0])
+
+
+def test_the_joint_factor_lies_in_its_interval_or_is_none():
+    """It was "at least 100 (95 % interval 0.07 to 16.67)" for a fifth of correct emulators with a scale parameter."""
+    rng = np.random.default_rng(0)
+    undetermined = outside = 0
+    for _ in range(300):
+        terms, C = _calibrated_terms(rng)
+        factor, interval, reason = joint_factor(terms, C)
+        assert (factor is None) == (reason is not None)
+        low, high = interval["lower"], interval["upper"]
+        if factor is not None:
+            assert low * 0.999 <= factor <= high * 1.001
+        elif low < high:
+            assert low < 100 and "no factor up to 100" in reason
+            undetermined += 1
+        outside += not low <= 1 <= high
+        excess = {a: _excess_z(direction_chi2(terms, C, a)) for a in {1.0, low, high}}
+        assert (abs(excess[1.0]) < 1.96) == (low <= 1 <= high)
+        for end, edge in ((low, interval["lower_at_bracket_edge"]), (high, interval["upper_at_bracket_edge"])):
+            assert edge or abs(excess[end]) == pytest.approx(1.96, abs=0.02)
+    assert undetermined > 40 and outside < 0.08 * 300
+
+
+def test_a_check_without_an_estimate_says_so(val_dir, monkeypatch):
+    dataset = _dataset(val_dir)
+    emulator = _emulator(dataset)
+    interval = {"lower": 0.07, "upper": 16.7, "lower_at_bracket_edge": False, "upper_at_bracket_edge": False, "z": 1.96}
+    monkeypatch.setattr(validation_module, "joint_factor", lambda terms, C: (None, interval, "the data do not fix it"))
+    check = validation_point_check(emulator, dataset, 1.0)
+    assert check["joint"]["factor"] is None and check["joint"]["no_estimate"] == "the data do not fix it"
+    text = "\n".join(closure_module._validation_check_lines(SimpleNamespace(point_check=check)))
+    assert "**no estimate** (95 % interval 0.07 to 16.70): the data do not fix it" in text
+    [flag] = validation_point_check(emulator, dataset, 1e4)["flags"]
+    assert "need a factor of 0.07 to 16.70 (95 % interval) on its covariance" in flag and "wider than needed" in flag
 
 
 def test_mocks_without_a_defined_error_are_left_out_and_said_so():
@@ -676,3 +724,88 @@ def test_uneven_validation_points_are_named_as_such(val_dir):
     assert "This assumes the validation points are spread evenly" in (record.run_dir / "summary.md").read_text()
     archived = load_config(record.run_dir / "config" / "resolved.yaml")
     assert len(record.mocks) == 3 and archived.closure.mocks == 3  # --mocks is part of the archived study
+
+
+@pytest.mark.parametrize("shift, count", [(0.0, 10), (0.003, 10), (0.02, 0)])
+def test_validation_points_at_design_points_warn(val_dir, shift, count):
+    """The same seed for both designs: the emulator is fitted to the runs there and cannot fail at them."""
+    design = pd.read_csv(val_dir / "design.csv")
+    path = val_dir / "validation_design.csv"
+    points = pd.read_csv(path)
+    names = [c for c in design.columns if c != "design_id"]
+    span = design[names].max() - design[names].min()
+    points[names] = (design[names].sort_values(names[0]).iloc[5:5 + len(points)] + shift * span * 0.9).to_numpy()
+    points.to_csv(path, index=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        load_dataset(load_config(val_dir / "config.yaml"))
+    texts = [str(w.message) for w in caught if "validation points lie at design points" in str(w.message)]
+    assert len(texts) == (count > 0) and all(f"{count} of {len(points)} " in t for t in texts)
+
+
+def _posterior_of_one_combination(y, u, s, grid=300):
+    """Mean and sd of three parameters, uniform between 0 and 1, given the one datum y = u theta + N(0, s^2): the
+    last parameter integrated exactly (a truncated normal), the others on a grid."""
+    a, b = np.meshgrid(*[(np.arange(grid) + 0.5) / grid] * 2, indexing="ij")
+    width = s / u[2]
+    centre = (y - u[0] * a - u[1] * b) / u[2]
+    low, high = -centre / width, (1 - centre) / width
+    mass = np.where(low > 0, stats.norm.sf(low) - stats.norm.sf(high), stats.norm.cdf(high) - stats.norm.cdf(low))
+    weight = mass / mass.sum()
+    safe = np.where(mass > 1e-200, mass, 1.0)
+    first = (stats.norm.pdf(low) - stats.norm.pdf(high)) / safe
+    second = (low * stats.norm.pdf(low) - high * stats.norm.pdf(high)) / safe
+    c = np.where(mass > 1e-200, centre + width * first, 0.0)
+    c2 = np.where(mass > 1e-200, width**2 * (1 + second - first**2) + c**2, 0.0)
+    mean = np.array([(weight * x).sum() for x in (a, b, c)])
+    return mean, np.sqrt(np.array([(weight * x).sum() for x in (a**2, b**2, c2)]) - mean**2)
+
+
+def test_the_joint_test_measures_every_mock_in_one_unit():
+    """One datum fixes a + 0.5 b + 0.25 c far better than each of the three parameters, whose priors are uniform.  In
+    that combination the mean errors nearly cancel, but only in one unit for all mocks: a mock's own posterior sd, which
+    a prior bound near the truth shortens to about half the linearized one, spoils it, and exact posteriors were called
+    biased."""
+    u, s, n, prior_sd = np.array([1.0, 0.5, 0.25]), 0.005, 30, 12**-0.5
+    names = ("a", "b", "c")
+    linear = np.linalg.inv(np.outer(u, u) / s**2 + np.eye(3) / prior_sd**2)
+    linear_sd = np.sqrt(np.diag(linear))
+    correlation = np.zeros((n, 3, n, 3))
+    correlation[np.arange(n), :, np.arange(n), :] = linear / np.outer(linear_sd, linear_sd)
+    rng = np.random.default_rng(8)
+    old, new = [], []
+    for _ in range(12):
+        truths = np.column_stack([(rng.permutation(n) + rng.random(n)) / n for _ in names])
+        fits = [_posterior_of_one_combination(y, u, s) for y in truths @ u + s * rng.standard_normal(n)]
+        mean, sd = (np.array([fit[k] for fit in fits]) for k in (0, 1))
+        z = (mean - truths) / sd
+        old.append(shared_error_tests(z, correlation, None, names, 0.01)["joint"]["p_value"])
+        new.append(shared_error_tests(z, correlation, None, names, 0.01, (
+            sd / prior_sd, np.tile(linear_sd / prior_sd, (n, 1))))["joint"]["p_value"])
+        shifted = shared_error_tests((mean + 4 * s * u / (u @ u) - truths) / sd, correlation, None, names, 0.01, (
+            sd / prior_sd, np.tile(linear_sd / prior_sd, (n, 1))))["joint"]
+        assert shifted["verdict"].startswith("biased")  # an error of 4 sd in the combination, 0.1 sd in the parameters
+    # Of 200 studies 40 % are called biased without the common unit, none with it.
+    assert sum(p < 0.01 / 7 for p in old) >= 2 and min(new) > 0.01
+
+
+def test_the_linearization_does_not_depend_on_the_units_of_the_observables(val_dir):
+    """Cross sections in cm^2 beside yields: the matrices span 40 orders of magnitude."""
+    from types import SimpleNamespace
+
+    dataset = _dataset(val_dir)
+    rng = np.random.default_rng(1)
+    m, truth = dataset.n_observable, np.array([p.prior.mean for p in dataset.parameters])
+    slopes, noise = rng.normal(size=(m, len(truth))), rng.normal(size=(m, m))
+    results = []
+    for units in (np.ones(m), np.where(np.arange(m) < m // 2, 1e-26, 1.0)):
+        cov = np.outer(units, units) * (np.eye(m) + noise @ noise.T / m)
+        problem = SimpleNamespace(
+            predict=lambda x: SimpleNamespace(mean=np.atleast_2d(x) @ slopes.T * units, cov=np.zeros((len(x), m, m))),
+            scale_factors=lambda x: np.ones((1, m)), scale_index=np.array([], dtype=int), measurement_cov=cov)
+        results.append(_linearized(problem, dataset, truth))
+    plain, mixed = results
+    assert plain.rank == mixed.rank == len(truth)
+    np.testing.assert_allclose(mixed.covariance, plain.covariance, rtol=1e-6)
+    np.testing.assert_allclose(mixed.fisher, plain.fisher, rtol=1e-6)
+    np.testing.assert_allclose(mixed.estimator * units, plain.estimator, rtol=1e-6)

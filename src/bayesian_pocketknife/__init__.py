@@ -13,7 +13,7 @@ Typical Python use::
     emulator = bpk.make_emulator(settings, seed=1).fit(  # multifidelity too
         data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
     problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
-                          data.measurement, data.measurement_cov)
+                          data.measurement, data.measurement_cov, observable_ids=data.observable_ids)
     result = bpk.run_emcee(problem, nwalkers=32, nsteps=2000, discard=500, init_seed=1, sampler_seed=2)
 """
 

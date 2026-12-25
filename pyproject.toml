@@ -37,7 +37,7 @@ dependencies = [
     "pydantic>=2.5",
     "matplotlib>=3.8.4",
     "corner>=2.2.1",
-    "joblib>=1.3",
+    "joblib>=1.4",
     "SALib>=1.5.1",
 ]
 

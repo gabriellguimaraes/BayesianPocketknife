@@ -250,13 +250,23 @@ def test_exact_constraints_need_a_posterior(dataset, fitted):
     assert set(result.constraints["method"]) == {"linearized"}
 
 
+def _direct_ratios(dataset, J, C, subset):
+    """Posterior over prior variance, in the parameters' own units, point by point."""
+    prior_variance = np.array([p.prior.sd**2 for p in dataset.parameters])
+    ratios = []
+    for Jp, Cp in zip(J[:, subset], C[:, subset][:, :, subset]):
+        information = Jp.T @ np.linalg.solve(Cp, Jp) + np.diag(1 / prior_variance)
+        ratios.append(np.diag(np.linalg.inv(information)) / prior_variance)
+    return np.mean(ratios, axis=0)
+
+
 def test_leave_out_information_matches_direct_solves(dataset, fitted):
     """Schur-complement leave-outs (chunked over points) equal solving each remaining subset."""
     from bayesian_pocketknife.sensitivity import (
         POINT_CHUNK,
-        _information_terms,
         _jacobian,
         _likelihood_covariances,
+        _variance_ratios,
         constraint_units,
     )
 
@@ -264,26 +274,20 @@ def test_leave_out_information_matches_direct_solves(dataset, fitted):
     points = np.random.default_rng(3).uniform([0, 0], [1, 2], size=(2 * POINT_CHUNK + 3, 2))
     J = _jacobian(dataset, emulator, points)
     units = constraint_units(dataset, by_observable=True)
-    total, only, without = _information_terms(dataset, emulator, points, J, True, units)
+    total, only, without = _variance_ratios(dataset, emulator, points, J, True, units)
     C = _likelihood_covariances(dataset, emulator, points, True)
-
-    def direct(subset):
-        Js = J[:, subset, :]
-        return np.mean(np.swapaxes(Js, 1, 2) @ np.linalg.solve(C[:, subset][:, :, subset], Js), axis=0)
-
     everything = np.arange(dataset.n_observable)
-    np.testing.assert_allclose(total, direct(everything), rtol=1e-8)
+    np.testing.assert_allclose(total, _direct_ratios(dataset, J, C, everything), rtol=1e-8)
     for u, (_, _, idx) in enumerate(units):
-        scale = np.abs(total).max()
-        np.testing.assert_allclose(only[u], direct(idx), rtol=1e-8, atol=1e-10 * scale)
-        np.testing.assert_allclose(without[u], direct(np.setdiff1d(everything, idx)), rtol=1e-6, atol=1e-9 * scale)
+        np.testing.assert_allclose(only[u], _direct_ratios(dataset, J, C, idx), rtol=1e-8)
+        np.testing.assert_allclose(without[u], _direct_ratios(dataset, J, C, np.setdiff1d(everything, idx)), rtol=1e-6)
 
 
 def test_leave_out_of_a_dominant_observable_stays_accurate(dataset):
     """One observable 1e8 times more precise (1e16 in information): the Schur subtraction would cancel."""
     import dataclasses
 
-    from bayesian_pocketknife.sensitivity import _information_terms, _jacobian, constraint_units
+    from bayesian_pocketknife.sensitivity import _jacobian, _variance_ratios, constraint_units
 
     cov = np.array(dataset.measurement_cov, copy=True)
     cov[0, :] *= 1e-8
@@ -294,11 +298,77 @@ def test_leave_out_of_a_dominant_observable_stays_accurate(dataset):
     J = _jacobian(precise, emulator, points)
     units = [u for u in constraint_units(precise, by_observable=True) if u[0] == "observable"][:1]
     assert list(units[0][2]) == [0]
-    _, _, without = _information_terms(precise, emulator, points, J, False, units)
-    rest = np.arange(1, precise.n_observable)
-    Jr = J[:, rest, :]
-    direct = np.mean(np.swapaxes(Jr, 1, 2) @ np.linalg.solve(cov[np.ix_(rest, rest)], Jr), axis=0)
-    np.testing.assert_allclose(without[0], direct, rtol=1e-8)
+    total, _, without = _variance_ratios(precise, emulator, points, J, False, units)
+    expected = _direct_ratios(precise, J, np.broadcast_to(cov, (5, *cov.shape)), np.arange(1, precise.n_observable))
+    np.testing.assert_allclose(without[0], expected, rtol=1e-8)
+    # With all of them: one direction fixed exactly, along the other the constraint of the remaining observables.
+    prior = np.array([p.prior.sd for p in precise.parameters])
+    fixed, information = J[0, 0], J[0, 1:].T @ np.linalg.solve(cov[1:, 1:], J[0, 1:]) + np.diag(prior**-2.0)
+    free = np.array([-fixed[1], fixed[0]])
+    np.testing.assert_allclose(total, free**2 / (free @ information @ free) / prior**2, rtol=1e-5)
+
+
+class ProductEmulator(LinearEmulator):
+    """The last observable is theta_1 theta_2; the others do not respond."""
+
+    def predict_marginal(self, x):
+        x = np.atleast_2d(x)
+        mean = np.ones((len(x), self.B.shape[0]))
+        mean[:, -1] = x[:, 0] * x[:, 1]
+        return mean, np.full_like(mean, self.var)
+
+
+def _with_error(dataset, sd):
+    import dataclasses
+
+    cov = np.diag(np.full(dataset.n_observable, sd**2))
+    return dataclasses.replace(dataset, measurement_cov=cov)
+
+
+def test_one_observable_does_not_constrain_two_parameters(dataset):
+    """A product fixes one direction at every point, and another one at the next.  Averaged over the points, the
+    information fixed both: 0.18 of the prior sd for each, where the average posterior has 0.74."""
+    precise = _with_error(dataset, 0.02)
+    emulator = ProductEmulator(np.zeros((9, 2)), [0.0, 0.0], [1.0, 2.0])
+    rng = np.random.default_rng(0)
+    points = rng.uniform([0, 0], [1, 2], size=(200, 2))
+    table = linearized_constraints(precise, emulator, points, True, True)
+    alone = table[(table["unit"] == "scalar") & (table["subset"] == "only")].set_index("parameter")["sd_over_prior_sd"]
+
+    a, b = np.linspace(0, 1, 201), np.linspace(0, 2, 201)
+    y = np.outer(a, b)
+    variances = []
+    for truth in points:
+        weight = np.exp(-0.5 * ((y - truth[0] * truth[1]) / 0.02) ** 2)
+        weight /= weight.sum()
+        for axis, x in enumerate((a, b)):
+            marginal = weight.sum(axis=1 - axis)
+            variances.append(marginal @ x**2 - (marginal @ x) ** 2)
+    exact = np.sqrt(np.mean(np.reshape(variances, (-1, 2)), axis=0) / np.array([1 / 12, 4 / 12]))
+    np.testing.assert_allclose(alone, exact, atol=0.06)
+    assert (exact > 0.65).all()
+    for (_, _), part in table[table["subset"] == "only"].groupby(["kind", "unit"]):
+        members = 8 if part["unit"].iloc[0] == "curve" else 1
+        assert (1 - part["sd_over_prior_sd"] ** 2).sum() <= members + 1e-9
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-9, 1e9])
+def test_constraints_do_not_depend_on_the_units(dataset, scale):
+    """Observables of 1e-9 or 1e9 in their units, beside one of order 1."""
+    import dataclasses
+
+    factors = np.where(np.arange(9) < 4, scale, 1.0)
+    cov = np.asarray(dataset.measurement_cov)
+    other = dataclasses.replace(dataset, measurement_cov=cov * np.outer(factors, factors))
+    B = np.random.default_rng(1).normal(size=(9, 2))
+    points = np.random.default_rng(2).uniform([0, 0], [1, 2], size=(20, 2))
+    tables = []
+    for d, f in ((dataset, np.ones(9)), (other, factors)):
+        emulator = LinearEmulator(B * f[:, None], [0, 0], [1, 2], var=0.0)
+        emulator.c = emulator.c * f
+        tables.append(linearized_constraints(d, emulator, points, False, True))
+    for column in ("sd_over_prior_sd", "sd_over_sd_all"):
+        np.testing.assert_allclose(tables[1][column], tables[0][column], rtol=1e-6)
 
 
 def test_sobol_indices_do_not_depend_on_the_output_units(dataset):
@@ -358,7 +428,9 @@ def test_prior_based_command(example_dir, tmp_path, capsys):
     constraints = pd.read_csv(out / "sensitivity" / "constraints.csv")
     assert set(constraints["kind"]) == {"all", "group", "observable"}  # by_observable is on by default
     info = json.loads((out / "sensitivity" / "info.json").read_text())
-    assert info["mode"] == "prior" and info["constraint_methods"] == ["linearized"]
+    assert info["mode"] == "prior" and info["constraint_methods"] == ["linearized"] and info["source_run"] is None
+    summary = (out / "summary.md").read_text()
+    assert "After ±: the half-width of the 95% bootstrap interval" in summary and "in brackets" not in summary
     assert json.loads((out / "status.json").read_text())["status"] == "completed"
     before = set(out.parent.iterdir())
     assert main(["sensitivity", str(path), "--exact"]) == 2
@@ -380,7 +452,7 @@ def test_the_validation_metrics_are_read_only_for_the_cross_validated_factor(exa
         _sensitivity_inflation(load_config(example_dir / "config.yaml"), tmp_path)
 
 
-def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
+def test_run_stage_and_run_based_command(example_dir, tmp_path, monkeypatch):
     from bayesian_pocketknife.runner import run_analysis
 
     path = example_dir / "config.yaml"
@@ -392,8 +464,10 @@ def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
     summary = (record.run_dir / "summary.md").read_text()
     assert "## Sensitivity" in summary and "Total Sobol indices by observable group" in summary
     stage = pd.read_csv(record.run_dir / "sensitivity" / "constraints.csv")
-    assert main(["sensitivity", "--run", str(record.run_dir)]) == 0
+    monkeypatch.chdir(record.run_dir.parent)
+    assert main(["sensitivity", "--run", record.run_dir.name]) == 0
     out = next((tmp_path / "results").glob("synthetic_example-sensitivity/*/"))
+    assert json.loads((out / "sensitivity" / "info.json").read_text())["source_run"] == str(record.run_dir)
     again = pd.read_csv(out / "sensitivity" / "constraints.csv")
     # Same emulator, posterior and seed: the standalone analysis reproduces the run stage.
     pd.testing.assert_frame_equal(stage, again)
@@ -417,7 +491,12 @@ def test_run_stage_and_run_based_command(example_dir, tmp_path, capsys):
     # killed after its inference (e.g. out of memory in the sensitivity stage): usable, with a warning
     (broken / "status.json").write_text(json.dumps({**status, "status": "running", "failed_stage": None}))
     retried = run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
-    assert retried.status == "completed"
+    assert retried.status == "completed" and retried.emulator is not None
+    # Not with inputs that changed since: the posterior would be combined with other errors.
+    with open(broken / "inputs" / "measurements.csv", "a") as handle:
+        handle.write("\n")
+    with pytest.raises(ConfigError, match="measurements.csv is missing or differs"):
+        run_sensitivity(run_dir=broken, output_root=tmp_path / "results")
     assert any("interrupted after its inference" in w["message"] for w in retried.warnings)
     (broken / "inference" / "extrapolation.json").unlink()
     with pytest.raises(ConfigError, match="inference stage did not finish"):
@@ -476,3 +555,94 @@ def test_exact_reruns_always_start_optimized(dataset, fitted, monkeypatch):
     with pytest.raises(RuntimeError, match="stop"):
         exact_constraints(config, dataset, emulator, np.zeros((10, 2)), seed=1)
     assert calls[0]["initialization"] == "optimized" and calls[0]["optimization"] is not None
+
+
+# --------------------------------------------------------------------------- derivatives, bands, priors, flags
+
+
+def _priors(dataset, *distributions):
+    import dataclasses
+
+    parameters = tuple(dataclasses.replace(p, lower=d.lower, upper=d.upper, prior=d)
+                       for p, d in zip(dataset.parameters, distributions))
+    return dataclasses.replace(dataset, parameters=parameters)
+
+
+@pytest.mark.parametrize("limit", [2.0, 1e4, 1e6, 1e8])
+def test_derivatives_do_not_depend_on_how_far_out_the_limits_are(dataset, limit):
+    """The step was a fraction of maximum - minimum: with limits of 1e6 every derivative came out as 0."""
+    from bayesian_pocketknife.priors import Distribution
+    from bayesian_pocketknife.sensitivity import _jacobian
+
+    class Curved(LinearEmulator):
+        def predict_marginal(self, x):
+            mean = np.sin(3 * np.atleast_2d(x)) @ self.B.T
+            return mean, np.zeros_like(mean)
+
+    wide = _priors(dataset, Distribution("normal", {"mean": 0.5, "sd": 0.1}, -limit, limit),
+                   Distribution("normal", {"mean": 0.5, "sd": 0.1}, -limit, limit))
+    B = np.random.default_rng(1).normal(size=(9, 2))
+    points = np.random.default_rng(2).normal(0.5, 0.1, size=(10, 2))
+    J = _jacobian(wide, Curved(B, [0, 0], [1, 1]), points)
+    np.testing.assert_allclose(J, B[None] * 3 * np.cos(3 * points)[:, None, :], rtol=1e-5)
+
+
+def test_derivatives_of_a_scale_parameter_with_wide_limits(example_dir):
+    """lambda^-1 near lambda = 1, with limits up to 1e4: the step may not pass the value itself."""
+    from bayesian_pocketknife.sensitivity import _jacobian
+
+    _add_scale(example_dir, [{"group": "scalar", "power": -1}], minimum=0.001, maximum=1e4)
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][-1]["prior"].update(
+        distribution="lognormal", median=1.0, sigma=0.1))
+    scaled = load_dataset(load_config(example_dir / "config.yaml"))
+    emulator = LinearEmulator(np.zeros((9, 2)), [0, 0], [1, 2])
+    values = np.array([0.8, 1.0, 1.3])
+    J = _jacobian(scaled, emulator, np.column_stack([np.full(3, 0.5), np.full(3, 1.0), values]))
+    np.testing.assert_allclose(J[:, -1, 2], -emulator.c[-1] / values**2, rtol=1e-6)
+
+
+def test_the_bands_of_the_draws_contain_the_index_beside_them(dataset, fitted):
+    """They came from another, smaller sample, whose own sampling error looked like that of the emulator."""
+    _, emulator = fitted
+    table = sobol_analysis(dataset, emulator, _settings(samples=4096, emulator_draws=30, draw_samples=64), seed=3).indices
+    for key in ("S1", "ST"):
+        inside = (table[f"{key}_draws_low"] - 1e-6 <= table[key]) & (table[key] <= table[f"{key}_draws_high"] + 1e-6)
+        assert inside.mean() > 0.9, (key, inside.mean())
+        assert (table[f"{key}_draws_high"] - table[f"{key}_draws_low"]).max() < 0.1  # as narrow as this emulator is good
+
+
+def test_a_prior_outside_the_design_is_named(dataset, example_dir, tmp_path, capsys):
+    """Mostly a mistake in the units; SALib said only "Bounds are not legal", after the emulator fit."""
+    path = example_dir / "config.yaml"
+    _small(path, tmp_path)
+    edit_yaml(example_dir / "parameters.yaml", lambda c: c["parameters"][0]["prior"].update(minimum=1.2, maximum=2.0))
+    (example_dir / "truth.yaml").unlink()
+    edit_yaml(path, lambda c: c["inputs"].pop("truth"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert main(["sensitivity", str(path)]) == 2
+    error = capsys.readouterr().err
+    assert "the prior of theta_1, uniform [1.2, 2]" in error and "the range of the design's runs, [0." in error
+
+
+def test_exact_constraints_of_a_failed_chain_are_marked(dataset, fitted, tmp_path):
+    """The flags stood in constraints.csv only: the summary showed the ratios like the others."""
+    from bayesian_pocketknife.sensitivity import make_figures, summary_lines
+
+    config, emulator = fitted
+    small = config.model_copy(update={
+        "sensitivity": config.sensitivity.model_copy(update={"samples": 256, "bootstrap": 20, "constraint_points": 20}),
+        "inference": config.inference.model_copy(update={"settings": config.inference.settings.model_copy(
+            update={"nwalkers": 8, "nsteps": 60, "discard": 10})})})  # far too short
+    samples = np.random.default_rng(1).normal([0.35, 1.2], [0.02, 0.05], size=(500, 2))
+    for constraints in ("exact", "both"):
+        chosen = small.model_copy(update={"sensitivity": small.sensitivity.model_copy(update={"constraints": constraints})})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = analyse(chosen, dataset, emulator, seed=1, samples=samples)
+        said = [str(w.message) for w in caught if "exact constraints: the MCMC without the group" in str(w.message)]
+        assert len(said) == 2 and "'curve'" in said[0] and "autocorrelation times" in said[0]
+        text = "\n".join(summary_lines(result))
+        assert "| curve (!) |" in text and "| scalar (!) |" in text and text.count("(!) The MCMC without this group") == 1
+        assert ("each group alone" in text) == (constraints == "both")
+        assert "sensitivity_constraints.png" in make_figures(result, tmp_path / constraints)

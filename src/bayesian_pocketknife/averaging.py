@@ -28,24 +28,27 @@ With source runs (multifidelity) a score follows the autoregressive model of
 sampled together: k is then the linked kernel, with a mean and a prior as above for each of the two GPs, and
 ln rho ~ N(0, 1): positive as in the best fit, and mostly between 0.4 and 2.7.
 
-One emcee chain per component.  A walker can start next to a false optimum that no move leaves; its share of
-the draws would be far too large (one of 32, for a mode with e^-100 of the probability).  Twice in the burn-in,
-walkers whose log posterior is below any the posterior reaches (STRANDED_MARGIN under the best) are therefore
-moved to the position of another walker, if the others span every direction; one still stranded afterwards is
-reported.  The draws averaged are taken at random from its last two thirds and saved with
-the emulator, so every later prediction uses the same ones.
+One emcee chain per component.  A walker can start next to a false optimum that no move leaves, or in a broad
+region of low probability that the moves leave only slowly; its share of the draws would be far too large (one of
+32, for a mode with e^-100 of the probability).  Twice in the burn-in, walkers whose log posterior is below any the
+posterior reaches (STRANDED_MARGIN under the best), or that never came near the other walkers'
+(STRANDED_BELOW_MEDIAN), are therefore moved to the position of another walker, if the others span every
+direction; one still stranded afterwards is reported.  The draws averaged are taken at random from its last two
+thirds and saved with the emulator, so every later prediction uses the same ones.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import emcee
 import numpy as np
 
+from . import _signals
 from .config import AVERAGING_WALKERS as MIN_WALKERS
 from .config import AveragingSettings
-from .errors import PocketknifeError
+from .errors import PocketknifeError, RunInterrupted
 
 #: Prior variance of the normalized score's mean, integrated out.
 MEAN_VARIANCE = 1.0
@@ -67,6 +70,11 @@ STRANDED_MARGIN = 25.0
 #: Walkers below that after the burn-in are reported if they hold more than this share of the samples: about 1 in 15
 #: sets of 32 draws then has one of theirs.
 MAX_STRANDED_SHARE = 0.002
+#: A walker is also stranded if over a whole stretch of the chain it never comes within this many nats of the median
+#: log posterior of the walkers, which one that samples the posterior exceeds every few steps.
+STRANDED_BELOW_MEDIAN = 3.0
+#: Length scale, in unit inputs, of a parameter that a GP ignores.
+INSENSITIVE_LENGTH_SCALE = 1e6
 #: Largest array (numbers) a prediction builds at once.
 CHUNK_ELEMENTS = 1 << 22
 
@@ -161,10 +169,12 @@ class _Single:
 class _Linked:
     """Source and target linked by target = rho source + delta, two GPs as :class:`_Single` describes: inputs
     (x, fidelity), fidelity 0 (source) or 1 (target), hyperparameter rows (the source's, delta's, ln rho).  The kernel is
-    that of :class:`~.multifidelity.AutoregressiveKernel`."""
+    that of :class:`~.multifidelity.AutoregressiveKernel`.  The source's GP ignores the parameters ``absent`` (columns),
+    whose length scales the chain then samples from the prior."""
 
-    def __init__(self, prior: str, p: int) -> None:
+    def __init__(self, prior: str, p: int, absent: Sequence[int] = ()) -> None:
         self._source, self._delta = _Single(prior, p - 1), _Single(prior, p - 1)  # p counts the fidelity
+        self._absent = 1 + np.asarray(absent, dtype=int)
         self.dimension = self._source.dimension + self._delta.dimension + 1
 
     def prior(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -172,6 +182,9 @@ class _Linked:
         source, source_prior = self._source.prior(q[:, :d])
         delta, delta_prior = self._delta.prior(q[:, d:-1])
         log_prior = source_prior + delta_prior - 0.5 * q[:, -1] ** 2
+        if self._absent.size:
+            source = source.copy()  # the weak prior's is q itself
+            source[:, self._absent] = np.log(INSENSITIVE_LENGTH_SCALE)
         return np.column_stack([source, delta, q[:, -1]]), np.where(np.abs(q[:, -1]) < LOG_RHO_BOUND, log_prior, -np.inf)
 
     def start(self, rng: np.random.Generator, walkers: int) -> np.ndarray:
@@ -237,12 +250,14 @@ def _powers(rho: np.ndarray) -> np.ndarray:
 
 
 def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray, settings: AveragingSettings,
-                           seed: int, linked: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
+                           seed: int, linked: bool = False,
+                           absent_from_source: Sequence[int] = ()) -> tuple[np.ndarray, dict[str, Any]]:
     """Posterior draws (settings.draws, ...) of the hyperparameter rows, (ln s2, ln l), for normalized scores ``y``
     with noise variances ``noise``, and a record of the chain.  ``linked``: source and target runs together, with
-    the fidelity as the inputs' last column (rows as :class:`_Linked` describes)."""
-    n = len(unit_X)
-    model = (_Linked if linked else _Single)(settings.prior, unit_X.shape[1])
+    the fidelity as the inputs' last column (rows as :class:`_Linked` describes); the source's GP then ignores the
+    columns ``absent_from_source``."""
+    n, p = unit_X.shape
+    model = _Linked(settings.prior, p, absent_from_source) if linked else _Single(settings.prior, p)
     prior, pairs = model.prior, model.pairs(unit_X)
     diagonal = np.arange(n)
     # The Cholesky factor of [[K, y], [y^T, big]] has (L^-1 y)^T as its last row: one batched call gives the
@@ -272,23 +287,25 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
     margin = STRANDED_MARGIN + start.shape[1]
     discard, best, moved, position = settings.steps // 3, -np.inf, 0, start
     for steps in (discard // 2, discard - discard // 2):
-        state = sampler.run_mcmc(position, steps, skip_initial_state_check=True)
-        best = max(best, float(sampler.get_log_prob().max()))
+        state = _advance(sampler, position, steps)
+        log_prob = sampler.get_log_prob()
+        best = max(best, float(log_prob.max()))
         position = state.coords.copy()
-        stranded = ~(state.log_prob >= best - margin)
+        stranded = ~(state.log_prob >= best - margin) | _never_near(log_prob, state.log_prob)
         # The moves never leave the subspace the walkers span: unless the others span every direction (early in a
         # short burn-in they may still be a few that have arrived), the stranded ones stay where they are.
         if stranded.any() and _span_every_direction(position[~stranded]):
             position[stranded] = position[rng.choice(np.flatnonzero(~stranded), stranded.sum())]
             moved += int(stranded.sum())
         sampler.reset()
-    sampler.run_mcmc(position, settings.steps - discard, skip_initial_state_check=True)
+    _advance(sampler, position, settings.steps - discard)
     chain = sampler.get_chain()  # (steps, walkers, dimensions)
     log_prob = sampler.get_log_prob()
     best = float(log_prob.max())
     # Also walkers that arrived late: the draws from before would be far too many.
     far = log_prob < best - margin
     stranded = int(far.any(axis=0).sum()) if far.mean() > MAX_STRANDED_SHARE else 0
+    stranded = max(stranded, int(_never_near(log_prob, log_prob).sum()))
     if not np.isfinite(log_prob).all():
         raise PocketknifeError("the hyperparameter chain has walkers without a valid GP fit: the kernel matrix is "
                                "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)")
@@ -311,6 +328,23 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         "stranded_walkers": stranded,
     }
     return draws, info
+
+
+def _advance(sampler: emcee.EnsembleSampler, start, steps: int) -> emcee.State:
+    """``steps`` steps from ``start``; Ctrl-C stops the chain between two of them (within one, emcee would print a
+    traceback of its own)."""
+    _signals.check()
+    with _signals.deferred(default_action=False) as stop:
+        for state in sampler.sample(start, iterations=steps, skip_initial_state_check=True):
+            if stop.signal_name is not None:
+                raise RunInterrupted(f"{stop.signal_name} received")
+    return state
+
+
+def _never_near(log_prob: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Per walker of ``log_prob`` (steps, walkers): whether it stayed STRANDED_BELOW_MEDIAN below the median of
+    ``reference`` all along."""
+    return ~(log_prob.max(axis=0) >= np.median(reference) - STRANDED_BELOW_MEDIAN)
 
 
 def _autocorrelation_time(monitored: np.ndarray) -> float:
@@ -450,9 +484,8 @@ def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, p
     if chain["stranded_walkers"]:
         messages.append(
             f"PCA component {component + 1}: {chain['stranded_walkers']} of the {chain['walkers']} walkers that average "
-            "the GP hyperparameters were still far below the best fit after the burn-in, which distorts the emulator's "
-            "error bars; "
-            "increase emulator.settings.averaging.steps, or change run.seed")
+            "the GP hyperparameters were still in a region of low probability after the burn-in, which distorts the "
+            "emulator's error bars; increase emulator.settings.averaging.steps, or change run.seed")
     return {
         "component": component + 1,
         "kernel": f"{kernel} averaged over {draws} hyperparameter draws ({chain['prior']} prior)",

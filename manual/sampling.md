@@ -56,10 +56,12 @@ The flags are in the summary and in `inference/diagnostics.json`:
 | Fewer than 50 autocorrelation times after the burn-in | Too few independent samples | More steps: [`bpk resume RUN --nsteps N`](running.md#interrupting-resuming-and-extending-runs) |
 | Burn-in shorter than 3 autocorrelation times | The start may still show | A longer one: `bpk resume RUN --discard N` |
 | [The walkers missed a mode](#missed-modes) | A part of the posterior has too few samples or none | Sample each mode with its own prior range |
-| [Stranded walkers](#stranded-walkers) | Some walkers sat in a region of negligible probability | `initialization: optimized`, or a longer burn-in |
+| The check for missed modes could not be computed | The log posterior is not finite around the other optima | Look at the corner plot, or narrow the priors |
+| [Stranded walkers](#stranded-walkers) | Some walkers sat in a region of negligible probability | `initialization: optimized`; if it was used, a longer burn-in, or more `candidates` and `starts` |
 | Stuck walkers: acceptance below a quarter of the median | Some walkers hardly moved | More steps, or mix in `stretch` as above |
 | Mean acceptance outside 0.02 to 0.9 | The moves do not suit the posterior | Look at the trace and corner plots |
 | The autocorrelation time cannot be estimated | A walker never moved | As for stuck walkers |
+| `thin` keeps few draws | Fewer than 400, of a chain that is worth more | A smaller `thin` |
 
 With `inference.settings.on_diagnostic_flags: warn` (default) the flags are warnings, and the run completes.
 With `fail` the run stops, and `bpk` exits with code 3; use it for unattended runs. The chain, the
@@ -72,11 +74,12 @@ An optimum within the window can lie behind a dip of the log posterior (more tha
 line to the best one), and no walker starts there. After the sampling, BPK compares the share of the samples
 near each such optimum with the posterior probability there, which it computes from the log posterior itself. It
 raises the flag if at least 1 % of the probability lies near an optimum, but less than a third of that share of
-the samples. The samples are then not valid, because emcee does not weight separated modes reliably.
+the samples. The samples are then not valid, because emcee does not weight separated modes reliably. There is one
+flag per mode, also if the optimizer ended at several places of it.
 
 - **Tested** on 224 artificial posteriors with two modes of known weight (1 to 8 parameters): it reported 122
-  of the 128 chains that had missed a mode, and none of the other 96. In 24 mock analyses of heavy-ion closure
-  studies, 18 of them with optima behind a dip, the walkers had reached every one that mattered, and no flag
+  of the 128 chains that had missed a mode, and none of the other 96. In 36 mock analyses of heavy-ion closure
+  studies, 30 of them with optima behind a dip, the walkers had reached every one that mattered, and no flag
   was raised.
 - **Its limit:** a mode that no optimizer run finds cannot be reported. The 6 chains above missed a mode with
   1/256 of the other's volume, in 8 dimensions.
@@ -89,7 +92,8 @@ the samples. The samples are then not valid, because emcee does not weight separ
 
 ### Stranded walkers
 
-A walker is flagged if it is ever too far below the ensemble's median log posterior at the same step, even if it
-escapes later. The limit is the drop that a Gaussian posterior exceeds with a probability of 10⁻¹², which grows
-with the number of parameters: 27.6 nats for 2, 35.4 for 7, 50 for 20. In closure studies, healthy chains stayed
-within 18 nats, while stranded walkers sat 51 nats or more below.
+A walker is flagged if its log posterior is ever too far below that of the other walkers at the same step, even if it
+escapes later. The others are represented by their median or, if the median itself lies far below the best walker, by
+the best one, so the check also works if most of the walkers are stranded. The limit is the drop that a Gaussian
+posterior exceeds with a probability of 10⁻¹², which grows with the number of parameters: 27.6 nats for 2, 35.4 for 7,
+50 for 20. In closure studies, healthy chains stayed within 18 nats, while stranded walkers sat 51 nats or more below.

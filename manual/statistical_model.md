@@ -65,7 +65,8 @@ with R_i the noise correlation between observables (the identity in the independ
 - **GPs.** The noise of score j at point i, (W N_i Wᵀ)_jj, is fixed observation noise of that GP. The noise
   correlation between scores is neglected. The GPs predict the noise-free output.
 - **Truncation.** The residuals contain noise too. Its expected part, P N̄ P with P = I − WᵀW and N̄ the mean of
-  the N_i, is subtracted from S_trunc, and negative eigenvalues are set to zero.
+  the N_i, is subtracted from S_trunc, and negative eigenvalues are set to zero. The noise of the mean ȳ outside
+  the kept components, P N̄ P / n, is left out.
 
 ### Noise shared between design points
 
@@ -129,8 +130,8 @@ prior variance of that function's mean. u_j and v_j are the prediction for the t
   those of the target runs.
 - **Averaged:** k_S, k_δ and ρ are sampled together, with ln ρ ~ N(0, 1) and the priors above for each of the two
   GPs.
-- **`nonlinear`** (Emukit): t_target(x) = g(x, t_source(x)) with g a GP. Mean and variance come from Monte Carlo
-  samples of t_source.
+- **`nonlinear`** (Emukit): t_target(x) = g(x, t_source(x)) with g a GP. Mean and variance are averages over
+  `samples` quantiles of the normal distribution of t_source(x).
 
 ## Scale parameters
 
@@ -152,7 +153,7 @@ a is the inflation factor, 1 by default. Without scale parameters F = 1. The mea
 - `likelihood.emulator_uncertainty: false` sets C_model = 0, and the run warns.
 - The computation uses a Cholesky factorization and adds no regularization. If it fails, the error names θ.
 - A measurement covariance must list every pair, be symmetric to 10⁻⁸ in correlation units, and be positive
-  definite. Missing entries are refused, never taken as zero.
+  definite beyond rounding errors. Missing entries are refused, never taken as zero.
 
 ### The cross-validation check
 
@@ -182,6 +183,11 @@ and a is the factor at which the errors in these directions are as large as expe
 - **What is reported:** a, its value per fold, a leave-one-fold-out (jackknife) standard error, and the excess at a = 1
   in standard deviations, for independent Gaussian errors with variance Σ_i 2 tr((Π_i (S_i + N_i))²).
 - **What is applied:** max(1, a).
+- **No estimate.** If no a up to 10² solves the equation, and the excess at a = 1 is below 3 standard deviations, a is
+  left out and 1 is applied. The excess then comes from directions in which the emulator's covariance is small, such
+  as a scale parameter's. If there are several solutions, a is the first one from 1 on the side of the excess.
+- **All directions count alike,** also those of parameters about which the data say little. The emulator's errors along
+  them hardly matter for the posterior, but they pull a towards their own value, mostly to 1 or below.
 - **With noise shared between design points,** the run also reports what a becomes if only the GP and truncation parts
   are multiplied. That a_exact corresponds to the factor 1 + (a_exact − 1)(1 − q) on the likelihood's covariance, with
   q the noise term's share of it along the parameter directions.
@@ -217,15 +223,18 @@ for uniform priors, and (θ − mean) / sd or (ln θ − ln median) / σ for nor
 
 A `truth`, if given, is never used.
 
-**Missed modes.** For every optimum within the window that is not connected, BPK takes the ellipsoid that the
-curvature of the log posterior gives there, up to a Mahalanobis distance of √D. The posterior probability in it comes
-from the mean density at random points, and the expected share of the samples from the same calculation around the best
-sample. The flag is raised if at least 1 % of the samples (and 10 independent ones) should lie there, but fewer
-than a third of them do.
+**Missed modes.** The optima within the window that are not connected to the best one are grouped into modes: two are of
+one mode if the log posterior does not fall by more than 3 nats on the straight line between them. Around an optimum, BPK
+takes the ellipsoid that the curvature of the log posterior gives, up to a Mahalanobis distance of √D. (Where the
+curvature is small, a standard deviation of the ellipsoid is that of the prior.) The posterior probability in it comes
+from the mean density at random points. The same calculation around samples drawn at random from the chain gives the
+number of samples per probability, and with it the share of the samples that should lie near the optimum. The flag is
+raised if that is at least 1 % of the samples (and 10 independent ones), but fewer than a third of them do.
 
-**Stranded walkers.** A walker is stranded if at any step kept it lies more than ½ q nats below the median log
-posterior of all walkers at that step, with q the 1 − 10⁻¹² quantile of χ² with D degrees of freedom. For a Gaussian
-posterior, the log posterior falls χ²_D / 2 below its maximum.
+**Stranded walkers.** A walker is stranded if at any step kept it lies more than ½ q nats below the others, with q the
+1 − 10⁻¹² quantile of χ² with D degrees of freedom. The others are represented by the median log posterior of all
+walkers at that step or, if that lies more than ¼ q below the best walker, by the best one. For a Gaussian posterior,
+the log posterior falls χ²_D / 2 below its maximum.
 
 Walkers of one ensemble are not independent chains, so BPK computes no Gelman–Rubin statistic. The other
 [checks](sampling.md#checks) use the autocorrelation time and the acceptance.
@@ -286,7 +295,7 @@ linear approximation with the prior included, a known correlation matrix R betwe
 - *bias:* the mean of z over the mocks, against its standard deviation √(wᵀ R w), with w the mocks' weights;
 - *spread:* the mean of z², against its expectation 1 and variance 2 tr((diag(w) R)²), as a scaled χ².
 
-Jointly, the vector of the mean z is tested against its covariance.
+Jointly, the vector of the mean errors, in units of the prior standard deviations, is tested against its covariance.
 
 ## Sensitivity
 
@@ -299,12 +308,13 @@ share that includes its interactions. For a group of observables,
 with σ_l the measurement standard error.
 
 **Constraints.** For a set 𝒮 of observables, J_𝒮 and C_𝒮𝒮 are the rows and the block of the model's derivative and of
-the likelihood's covariance that belong to it. The posterior covariance is approximately
+the likelihood's covariance that belong to it. If the truth were θ, the posterior covariance would be about
 
-    ( I_𝒮 + P )⁻¹,   I_𝒮 = mean over points of J_𝒮ᵀ C_𝒮𝒮⁻¹ J_𝒮,   P = diag(1 / prior variances),
+    ( J_𝒮(θ)ᵀ C_𝒮𝒮(θ)⁻¹ J_𝒮(θ) + P )⁻¹,   P = diag(1 / prior variances).
 
-with the points drawn from the posterior, or from the prior before there is one. It neglects how C depends on θ, and
-is accurate if the posterior is nearly Gaussian.
+Its diagonal, the parameters' variances, is averaged over points θ drawn from the posterior, or from the prior before
+there is one. This neglects how C depends on θ. It is accurate if these posteriors are nearly Gaussian and not cut off by
+the limits of the priors.
 
 ## Approximations
 

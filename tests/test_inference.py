@@ -6,6 +6,7 @@ import warnings
 
 import emcee
 import numpy as np
+import pandas as pd
 import pytest
 from scipy import integrate, stats
 from scipy.special import logsumexp
@@ -20,6 +21,7 @@ from bayesian_pocketknife.inference import (
     emcee_diagnostics,
     optimized_start,
     run_emcee,
+    separate_optima,
     stranded_walker_limit,
     truth_credible_level,
 )
@@ -97,6 +99,19 @@ def test_samples_table_and_summary(linear_reference):
     np.testing.assert_allclose(sub["log_likelihood"], problem.log_likelihood(sub[["a", "b"]].to_numpy()), rtol=1e-10)
     summary = result.summary_table(truth={"a": reference[0].mean(), "b": reference[1].mean()})
     assert summary["truth_in_68"].all()
+    with pytest.raises(PocketknifeError, match=r"truth has no value for \['b'\]"):
+        result.summary_table(truth={"a": 0.3, "B": 0.9})
+
+
+def test_changing_a_result_does_not_change_the_checks(linear_reference):
+    from bayesian_pocketknife.inference import DIAGNOSTIC_THRESHOLDS
+
+    result = linear_reference[1]
+    before = repr(DIAGNOSTIC_THRESHOLDS)
+    diagnostics = emcee_diagnostics(result.chain, result.log_prob, result.acceptance_fraction, 500)
+    diagnostics["thresholds"]["acceptance_range"] = None
+    diagnostics["thresholds"].clear()
+    assert repr(DIAGNOSTIC_THRESHOLDS) == before
 
 
 class _Draws(SamplerResult):
@@ -246,7 +261,12 @@ def test_prior_start_can_strand_walkers_and_is_flagged(move, stranded):
                        initialization="prior", moves=[(move, 1.0)])
     # One walker spends part or all of the retained chain in the corner basin.
     assert result.diagnostics["walker_log_posterior_gap"]["stranded_walkers"] == [stranded]
-    assert any("stranded" in flag for flag in result.diagnostics["flags"])
+    [flag] = [flag for flag in result.diagnostics["flags"] if "stranded" in flag]
+    assert "consider initialization: optimized, or a longer burn-in" in flag
+    # Not the advice to use the start that was used.
+    optimized = emcee_diagnostics(result.chain, result.log_prob, result.acceptance_fraction, 0, {"method": "optimized"})
+    [flag] = [flag for flag in optimized["flags"] if "stranded" in flag]
+    assert "consider a longer burn-in, or more optimization.candidates and starts" in flag
     assert result.flat_samples().std(axis=0).max() > 2 * TrapProblem.SIGMA  # contaminated posterior
 
 
@@ -536,3 +556,118 @@ def test_invalid_moves_rejected(linear_reference, moves, nwalkers, message):
     problem, _, _ = linear_reference
     with pytest.raises(PocketknifeError, match=message):
         run_emcee(problem, nwalkers=nwalkers, nsteps=10, discard=1, moves=moves)
+
+
+class FreeDirections:
+    """Two modes in the first parameter, the second of weight ``weight``; ``free`` more parameters change nothing."""
+
+    def __init__(self, free, weight=0.5, sigma=0.03):
+        self.ndim, self.weight, self.sigma = 1 + free, weight, sigma
+        self.parameter_names = tuple(f"p{j}" for j in range(self.ndim))
+        self.prior = UniformPrior(list(self.parameter_names), [0.0] * self.ndim, [1.0] * self.ndim)
+
+    def log_posterior(self, theta):
+        theta = np.atleast_2d(theta)
+        z = (theta[:, :1] - [[0.25, 0.75]]) / self.sigma
+        value = logsumexp(np.log([1 - self.weight, self.weight]) - 0.5 * z**2, axis=1)
+        return np.where(self.prior.in_support(theta), value, -np.inf)
+
+
+@pytest.mark.parametrize("free", [0, 1, 3])
+def test_a_missed_mode_is_one_mode_however_many_optimizer_runs_reach_it(free):
+    """Along a parameter that the data leave free every optimizer run ends at another place of the same mode."""
+    result = run_emcee(FreeDirections(free), nwalkers=16, nsteps=3000, discard=500, init_seed=1, sampler_seed=2)
+    assert result.diagnostics["initialization"]["optima_separated_within_window"] >= (1 if free == 0 else 4)
+    (flag,) = _missed(result)
+    (optimum,) = result.diagnostics["initialization"]["separate_optima"]
+    assert optimum["share_of_samples"] == 0 and optimum["expected_share_of_samples"] > 0.15
+    assert f"{optimum['expected_share_of_samples']:.1%}" in flag
+
+
+class ModeAtTheBound:
+    """Half of the probability within ``width`` of a lower bound, half in a Gaussian mode at 0.7."""
+
+    ndim, parameter_names = 2, ("a", "b")
+    prior = UniformPrior(["a", "b"], [0.0, 0.0], [1.0, 1.0])
+
+    def __init__(self, width):
+        self.width = width
+
+    def log_posterior(self, theta):
+        a, b = np.atleast_2d(theta).T
+        parts = [-a / self.width - np.log(self.width), -0.5 * ((a - 0.7) / 0.03) ** 2 - np.log(0.03 * np.sqrt(2 * np.pi))]
+        value = logsumexp(parts, axis=0) - 0.5 * ((b - 0.5) / 0.03) ** 2
+        return np.where(self.prior.in_support(np.column_stack([a, b])), value, -np.inf)
+
+
+@pytest.mark.parametrize("width", [1e-2, 3e-4, 1e-5])
+def test_a_mode_is_missed_beside_one_squeezed_against_a_prior_bound(width):
+    """The curvature's step must follow a posterior that is thousands of times narrower than the prior."""
+    result = run_emcee(ModeAtTheBound(width), nwalkers=16, nsteps=3000, discard=600, init_seed=1, sampler_seed=2)
+    in_second = np.mean(result.flat_samples()[:, 0] > 0.4)
+    assert in_second in (0.0, 1.0)
+    (optimum,) = result.diagnostics["initialization"]["separate_optima"]
+    assert optimum["expected_share_of_samples"] == pytest.approx(0.36, abs=0.07) and len(_missed(result)) == 1
+
+
+@pytest.mark.parametrize("best_in_second", [False, True])
+def test_a_partly_missed_mode_is_reported_wherever_the_best_sample_lies(best_in_second):
+    problem = FreeDirections(0)
+    _, info = optimized_start(problem, 16, np.random.default_rng(3))
+    first, second = (0.25, 0.75) if info["optima"][0]["position"]["p0"] < 0.5 else (0.75, 0.25)
+    rng = np.random.default_rng(4)
+    x = np.where(rng.uniform(size=32000) < 0.1, second, first) + 0.03 * rng.normal(size=32000)
+    x[0] = second if best_in_second else first  # exactly at an optimum
+    (optimum,) = separate_optima(problem, info, x.reshape(-1, 16, 1), problem.log_posterior(x[:, None]).reshape(-1, 16))
+    assert optimum["share_of_samples"] < optimum["expected_share_of_samples"] / 3
+
+
+def test_modes_that_cannot_be_weighed_are_flagged():
+    chain, log_prob, acceptance = _random_chain(np.random.default_rng(0))
+    diag = emcee_diagnostics(chain, log_prob, acceptance, discard=100, initialization={"separate_optima": None})
+    assert any("whether the walkers missed one could not be computed" in flag for flag in diag["flags"])
+
+
+@pytest.mark.parametrize("stranded", [3, 5, 7])
+def test_stranded_walkers_are_found_when_they_are_the_majority(stranded):
+    chain, log_prob, acceptance = _random_chain(np.random.default_rng(0))
+    log_prob[:, :stranded] -= 200.0
+    diag = emcee_diagnostics(chain, log_prob, acceptance, discard=100)
+    assert diag["walker_log_posterior_gap"]["stranded_walkers"] == list(range(stranded))
+    assert any("were stranded" in flag for flag in diag["flags"])
+
+
+def test_thinning_cannot_leave_more_independent_draws_than_draws():
+    chain, log_prob, acceptance = _random_chain(np.random.default_rng(0), nsteps=4000)
+    whole = emcee_diagnostics(chain, log_prob, acceptance, discard=100)
+    assert min(whole["effective_sample_size"]) > 20000 and whole["flags"] == []
+    some = emcee_diagnostics(chain, log_prob, acceptance, discard=100, thin=20)
+    assert some["effective_sample_size"] == [8 * 195] * 2 and some["flags"] == []
+    few = emcee_diagnostics(chain, log_prob, acceptance, discard=100, thin=3900)
+    assert few["effective_sample_size"] == [8, 8]
+    assert any("thin = 3900 keeps only 8 draws" in flag for flag in few["flags"])
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"thin": 0}, "between 1 and the 9 steps"), ({"thin": -1}, "between 1 and the 9 steps"), ({"thin": 10}, "between 1 and the 9 steps"),
+    ({"thin": 1.5}, "thin = 1.5 must be a whole number"), ({"discard": 2.0}, "discard = 2.0 must be a whole number"),
+    ({"nsteps": 10.0}, "nsteps = 10.0 must be a whole number"), ({"nwalkers": True}, "nwalkers = True must be a whole number"),
+])
+def test_chain_lengths_are_checked_before_the_sampling(linear_reference, tmp_path, changes, message):
+    problem, _, _ = linear_reference
+    path = tmp_path / "chain.h5"
+    with pytest.raises(PocketknifeError, match=message):
+        run_emcee(problem, **{"nwalkers": 8, "nsteps": 10, "discard": 1, "backend_path": path, **changes})
+    assert not path.exists()
+
+
+def test_changing_the_samples_does_not_change_the_result(linear_reference):
+    problem, _, _ = linear_reference
+    result = run_emcee(problem, nwalkers=8, nsteps=200, discard=20, init_seed=1, sampler_seed=2)
+    before = result.summary_table()
+    samples, values = result.flat_samples(), result.flat_log_prob()
+    kept = values.copy()
+    samples *= 1000
+    values -= 5
+    pd.testing.assert_frame_equal(result.summary_table(), before)
+    np.testing.assert_array_equal(result.flat_log_prob(), kept)

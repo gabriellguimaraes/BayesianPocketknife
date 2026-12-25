@@ -8,8 +8,8 @@ import warnings
 from types import SimpleNamespace
 
 import numpy as np
-import pandas as pd
 import pytest
+from scipy.linalg import block_diag
 
 from bayesian_pocketknife.closure import LEVELS, linear_check, run_closure
 from bayesian_pocketknife.config import PCAGPSettings, load_config
@@ -26,6 +26,7 @@ from bayesian_pocketknife.validation import (
     applied_emulator_inflation,
     cross_validate,
     direction_chi2,
+    factor_interval,
     inflation_limit,
     inflation_text,
     interval_text,
@@ -400,7 +401,7 @@ def test_a_factor_beyond_the_search_is_reported_as_a_limit():
     folds = np.arange(10) % 5
     assert inflation_limit(solve_inflation(big, C)) == "upper" and inflation_limit(solve_inflation(small, C)) == "lower"
     assert inflation_text(100.0) == "at least 100" and inflation_text(0.01, ".2f") == "at most 0.01"
-    assert inflation_text(1.234, ".2f") == "1.23" and inflation_text(None) == "none"
+    assert inflation_text(1.234, ".2f") == "1.23" and inflation_text(None) == inflation_text(np.nan) == "no estimate"
     assert interval_text(0.01, 3.456) == "<0.01 to 3.46" and interval_text(2.0, 100.0) == "2.00 to >100"
     for setting in ("none", "cross_validated"):
         result = _inflation_metrics(big, folds, C, 5, True, setting, 100, 2)
@@ -472,3 +473,69 @@ def test_the_linear_check_does_not_depend_on_units_and_keeps_similar_names_apart
     for key in columns:
         assert results[1][key] == pytest.approx(results[0][key], rel=1e-6)
     assert results[0]["linear_model_z_x"] != pytest.approx(results[0]["linear_z_model_x"], rel=1e-3)
+
+
+def _few_noisy_terms(seed, n):
+    """``n`` points with the emulator covariance along one direction and noise in all: what lies outside it (as a scale
+    parameter's direction can) does not shrink with the factor, and can bend the excess up again."""
+    rng = np.random.default_rng(seed)
+    C, terms = np.diag(rng.uniform(0.05, 0.2, 4)), []
+    for _ in range(n):
+        B = rng.standard_normal((4, 1))
+        S, N = B @ B.T, np.diag(rng.uniform(0.1, 0.5, 4))
+        terms.append(DirectionTerms(np.linalg.cholesky(S + N) @ rng.standard_normal(4), S, N, rng.standard_normal((4, 2))))
+    return terms, C
+
+
+def _excess_curve(terms, C, factors):
+    parts = [[direction_chi2(t, C, a) for t in terms] for a in factors]
+    excess = np.array([sum(p["observed"] - p["expected"] for p in row) for row in parts])
+    return excess, excess / np.sqrt([sum(p["variance"] for p in row) for row in parts])
+
+
+@pytest.mark.parametrize("seed, factor", [(0, 0.185), (41, 0.357), (132, 0.045)])
+def test_the_factor_is_the_solution_on_the_side_that_the_excess_at_1_points_to(seed, factor):
+    """The excess is positive at both ends of the range here: a search between them ends at 100."""
+    terms, C = _few_noisy_terms(seed, 3)
+    excess, _ = _excess_curve(terms, C, [0.01, 1.0, 100.0])
+    assert excess[0] > 0 > excess[1] and excess[2] > 0
+    assert solve_inflation(terms, C) == pytest.approx(factor, abs=0.001)
+    near, _ = _excess_curve(terms, C, [0.98 * factor, 1.02 * factor])
+    assert near[0] > 0 > near[1]
+
+
+def test_an_excess_that_no_factor_removes_is_no_estimate_unless_significant():
+    terms, C = _few_noisy_terms(56, 3)
+    assert solve_inflation(terms, C) == 100.0
+    result = _inflation_metrics(terms, np.arange(3), C, 3, True, "cross_validated", 100, 2)
+    assert 0 < result["excess_z"] < 1
+    assert result["factor"] is None and result["factor_se"] is None and result["applied"] == 1.0
+    assert "factor_at_limit" not in result and "warning" not in result
+    assert "no factor up to 100 makes the errors as large as expected" in result["note"]
+    larger = [dataclasses.replace(t, residual=20 * t.residual) for t in terms]
+    result = _inflation_metrics(larger, np.arange(3), C, 3, True, "cross_validated", 100, 2)
+    assert result["factor"] == result["applied"] == 100.0 and "at least 100" in result["warning"]
+
+
+@pytest.mark.parametrize("n", [1, 3, 10])
+def test_the_factor_interval_holds_the_factors_consistent_with_the_errors(n):
+    factors = np.geomspace(0.01, 100, 41)
+    for seed in range(12):
+        terms, C = _few_noisy_terms(seed, n)
+        joint = DirectionTerms(np.concatenate([t.residual for t in terms]), block_diag(*[t.emulator_cov for t in terms]),
+                               block_diag(*[t.other_cov for t in terms]), block_diag(*[t.jacobian for t in terms]))
+        interval = factor_interval(joint, np.kron(np.eye(n), C))
+        _, z = _excess_curve(terms, C, factors)
+        inside = (factors >= interval["lower"]) & (factors <= interval["upper"])
+        if np.any(np.abs(z) < 1.96):
+            assert np.all(np.abs(z[inside]) < 1.97), seed
+            for name, step in (("lower", 1 / 1.05), ("upper", 1.05)):
+                if not interval[f"{name}_at_bracket_edge"]:
+                    assert abs(_excess_curve(terms, C, [step * interval[name]])[1][0]) > 1.95, (seed, name)
+        else:
+            assert interval["lower"] == interval["upper"]
+
+
+def test_the_factor_s_error_is_null_without_the_emulator_covariance():
+    result = _inflation_metrics([], np.array([]), np.eye(2), 5, False, "none", 100, 2)
+    assert result["factor"] is None and result["factor_se"] is None and result["applied"] == 1.0

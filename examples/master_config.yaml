@@ -43,7 +43,8 @@ run:
   # held-out points (validation.seed). The same seed, inputs and library versions give the same results.
   seed: 12345
 
-  # Folder of the results. Like all paths in this file, it is relative to the folder this file is in.
+  # Folder of the results. Like all paths in this file, it is relative to the folder this file is in (if this is a
+  # symbolic link: the folder of the file it points to).
   output_root: results
 
 
@@ -184,7 +185,8 @@ emulator:
     #  #               optimized hyperparameters. Install it with: pip install 'emukit[gpy]'
     #  implementation: builtin
     #
-    #  # Random samples per prediction of the nonlinear model, at least 10. The linear model does not use them.
+    #  # Values of the source over which a prediction of the nonlinear model is averaged, at least 10. The linear
+    #  # model does not use them.
     #  samples: 100
 
     # What each observable is divided by before the PCA. It decides which observables the components favour.
@@ -332,7 +334,8 @@ inference:
     # chain that is too short.
     discard: 1000
 
-    # Keep every n-th of the remaining steps (1: all). It makes the files smaller, not the result better.
+    # Keep every n-th of the remaining steps (1: all; at most nsteps - discard). It makes the files smaller, not the
+    # result better. The run warns if it keeps too few.
     thin: 1
 
     # Where the walkers start.
@@ -419,7 +422,8 @@ sensitivity:
   #   both     Both.
   constraints: fast
 
-  # Points of the posterior over which the linear approximation is averaged, at least 10.
+  # Points of the posterior at which the linear approximation is made, at least 10. The variances it gives are
+  # averaged.
   constraint_points: 200
 
   # Whether the linear approximation is also made for every single observable.
@@ -446,7 +450,8 @@ closure:
   # mock is fitted without its group.
   folds: 5
 
-  # Changes to inference.settings for the mock analyses, for example shorter chains. {}: none.
+  # Changes to inference.settings for the mock analyses, for example shorter chains. {}: none. Of optimization, only
+  # the keys that are given change. on_diagnostic_flags is set below instead.
   inference: {}
   #inference: {nsteps: 3000, discard: 1000}
 
@@ -476,6 +481,7 @@ comparison:
   #    #   gpy        The same model fitted by GPy.
   #    #   surmise    surmise's emulator.
   #    backend: null
-  #    # Changes to emulator.settings. {}: none. With another library, only training_noise is taken over from there
-  #    # (between sklearn and gpy also pca_components, output_scaling, optimizer_restarts and jitter).
+  #    # Changes to emulator.settings. {}: none. Of averaging, only the keys that are given change; multifidelity is
+  #    # replaced as a whole. With another library, only training_noise is taken over from there (between sklearn and
+  #    # gpy also pca_components, output_scaling, optimizer_restarts and jitter).
   #    settings: {hyperparameters: averaged}

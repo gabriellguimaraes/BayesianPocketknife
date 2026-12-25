@@ -18,6 +18,7 @@ from collections.abc import Iterable
 from importlib.util import find_spec
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -33,9 +34,14 @@ from .test_master_config import choices, configuration_options, constraints, opt
 
 STORED = Path(__file__).resolve().parent / "compatibility"
 VERSIONS = sorted((folder.name for folder in STORED.glob("v*")), key=lambda v: [int(n) for n in v[1:].split(".")])
-#: How far a posterior may be from the stored one: its mean in stored sds, and the ratio of the sds. The chains are
-#: short: another random seed changes them by up to half of this.
-MEAN, SD = 0.25, 1.25
+#: How far a result may be from the stored one. The chains are short: another random seed changes most results by less
+#: than half of this, and none by all of it. An option that is no longer obeyed changes some result by more.
+MEAN, SD = 0.25, 1.25  # a posterior: its mean, in stored sds, and the ratio of the sds
+LOG_PROB = 0.2         # its largest log density
+HELD_OUT = 0.25        # the predictions at the held-out design points: the rms shift, in stored sds
+FACTOR = 2.0           # an estimated inflation factor: the ratio
+ERROR = 1.25           # the errors in a comparison of emulators: the ratio
+SOBOL = 0.3            # a total Sobol index
 LIBRARIES = {"gpy": "GPy", "surmise": "surmise", "emukit": "emukit"}  # needed by the configurations of these names
 
 
@@ -150,6 +156,47 @@ def test_new_promises_are_stored():
 # --------------------------------------------------------------------------- what the stored configurations give
 
 
+def numbers(directory: Path) -> dict[str, dict | float]:
+    """The results in an output directory that are compared: those that show whether the options were obeyed."""
+    def table(file: str) -> pd.DataFrame:
+        return pd.read_csv(directory / file) if (directory / file).exists() else pd.DataFrame()
+
+    def read_json(file: str) -> dict:
+        return json.loads((directory / file).read_text()) if (directory / file).exists() else {}
+
+    def digits(*values) -> list[float | None]:
+        return [None if pd.isna(value) else float(f"{value:.5g}") for value in values]
+
+    out = {}
+    if json.loads((directory / "status.json").read_text())["status"] == "completed":
+        if len(summary := table("inference/posterior_summary.csv")):
+            samples = table("inference/posterior_samples.csv")
+            out["posterior"] = {r["parameter"]: digits(r["mean"], r["sd"]) for _, r in summary.iterrows()}
+            out["largest log_prob"], out["draws"] = *digits(samples["log_prob"].max()), len(samples)
+        if len(mocks := table("closure/mocks.csv")):
+            folds = table("closure/folds.csv")  # none with validation points
+            out["mocks"], out["folds"] = len(mocks), folds["fold"].nunique() if len(folds) else 0
+            factors = mocks["emulator_inflation"]
+            out["mocks' factor"] = float(factors[0]) if factors.nunique() == 1 else "one per fold"
+        if check := read_json("closure/validation_check.json"):
+            out["factor of the validation points"] = digits(check["joint"]["factor"], check["applied_factor"])
+        if len(emulators := table("emulators.csv")):
+            out["emulators"] = {r["emulator"]: digits(r["error"], r["stated_error"], r["factor_needed"])
+                                for _, r in emulators.iterrows()}
+        if len(sobol := table("sensitivity/sobol_indices.csv")):
+            groups = sobol[sobol["kind"] == "group"]
+            out["sobol"] = {name: dict(zip(rows["parameter"], digits(*rows["ST"])))
+                            for name, rows in groups.groupby("output", sort=False)}
+    if len(predictions := table("validation/predictions.csv")):
+        out["held out"] = {design_id: {r["observable_id"]: digits(r["predicted_mean"], r["predicted_sd"])
+                                       for _, r in rows.iterrows()}
+                           for design_id, rows in predictions.groupby("design_id", sort=False)}
+    cross_validation = read_json("validation/metrics.json").get("cross_validation") or {}
+    if inflation := cross_validation.get("emulator_inflation"):
+        out["factor of the cross-validation"] = digits(inflation["factor"], inflation["applied"])
+    return out
+
+
 def run_commands(version: str, configuration: str, folder: Path) -> dict[str, dict]:
     """The exit status and the results of a configuration's commands, run in a copy of the version's folder."""
     shutil.copytree(STORED / version, folder / version)
@@ -165,29 +212,75 @@ def run_commands(version: str, configuration: str, folder: Path) -> dict[str, di
                 kind = {"resume": "run"}.get(words[0], words[0])
                 result["absent"] = missing(directory, OUTPUTS[kind])
                 assert "(section " not in (directory / "summary.md").read_text(encoding="utf-8"), "a report part failed"
-                summary = directory / "inference" / "posterior_summary.csv"
-                if summary.exists() and result["exit"] == 0:
-                    result["posterior"] = {row["parameter"]: [float(f"{row[n]:.5g}") for n in ("mean", "sd")]
-                                           for _, row in pd.read_csv(summary).iterrows()}
+                result.update(numbers(directory))
         return out
     finally:
         os.chdir(here)
 
 
+def distance(name: str, new, old) -> float:
+    """How far a result is from the stored one: 1 is as far as it may be."""
+    def ratio(a, b, largest):
+        if a is None or b is None or min(a, b) <= 0:
+            return 0.0 if a == b else np.inf
+        return abs(np.log(a / b)) / np.log(largest)
+
+    if name == "posterior":
+        return max(max(abs(new[p][0] - mean) / sd / MEAN, ratio(new[p][1], sd, SD)) for p, (mean, sd) in old.items())
+    if name == "largest log_prob":
+        return abs(new - old) / LOG_PROB
+    if name == "held out":
+        shifts = [(new[d][o][0] - mean) / sd for d, row in old.items() for o, (mean, sd) in row.items()]
+        return float(np.sqrt(np.mean(np.square(shifts)))) / HELD_OUT
+    if name == "sobol":
+        return max(abs(new[o][p] - index) for o, row in old.items() for p, index in row.items()) / SOBOL
+    if name == "emulators":  # named like their library
+        return max(ratio(a, b, largest) for e, row in old.items() if e not in LIBRARIES.values() or find_spec(e)
+                   for a, b, largest in zip(new[e], row, (ERROR, ERROR, FACTOR), strict=True))
+    if name.startswith("factor"):
+        return max(ratio(a, b, FACTOR) for a, b in zip(new, old, strict=True))
+    return 0.0 if new == old else np.inf  # exit status, numbers of draws, mocks and folds, a factor that was given
+
+
+def distances(found: dict[str, dict], stored: dict[str, dict]) -> dict[tuple[str, str], float]:
+    """The distance of every stored result of a configuration's commands, by command and name."""
+    out = {}
+    for command, old in stored.items():
+        for name, value in old.items():
+            if name == "absent":
+                continue
+            try:
+                out[command, name] = distance(name, found[command][name], value)
+            except KeyError:  # not there, or for other parameters or design points
+                out[command, name] = np.inf
+    return out
+
+
 def disagreements(found: dict[str, dict], stored: dict[str, dict]) -> list[str]:
     """Where the results differ by more than the sampling error, or lack something that was written."""
-    problems = []
-    for command, old in stored.items():
-        new = found[command]
-        if new["exit"] != old["exit"]:
-            problems.append(f"{command}: exit status {new['exit']}, not {old['exit']}")
-        if lost := [name for name in new.get("absent", []) if name not in old.get("absent", [])]:
-            problems.append(f"{command}: no longer writes {lost}")
-        for parameter, (mean, sd) in old.get("posterior", {}).items():
-            new_mean, new_sd = new.get("posterior", {}).get(parameter, (float("nan"), float("nan")))
-            if not (abs(new_mean - mean) < MEAN * sd and 1 / SD < new_sd / sd < SD):
-                problems.append(f"{command}: {parameter} = {new_mean:.4g} +- {new_sd:.4g}, not {mean:.4g} +- {sd:.4g}")
-    return problems
+    problems = [f"{command}: no longer writes {lost}" for command, old in stored.items()
+                if (lost := [n for n in found[command].get("absent", []) if n not in old.get("absent", [])])]
+    return problems + [f"{command}: {name} is {far:.2g} times as far as it may be from the stored one: "
+                       f"{found[command].get(name)}, not {stored[command][name]}"
+                       for (command, name), far in distances(found, stored).items() if not far < 1]
+
+
+def test_every_changed_result_is_a_disagreement():
+    def changed(value):
+        if isinstance(value, dict):
+            return {key: changed(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [changed(item) for item in value]
+        return "changed" if isinstance(value, str) else 1.0 if value is None else 3 * value + 1
+
+    for stored in read(VERSIONS[0], "results.json").values():
+        assert disagreements(stored, stored) == []
+        for command, results in stored.items():
+            for name in results.keys() - {"absent"}:
+                found = {**stored, command: {**results, name: changed(results[name])}}
+                assert len(disagreements(found, stored)) == 1, (command, name)
+                del found[command][name]
+                assert name == "exit" or len(disagreements(found, stored)) == 1, (command, name)
 
 
 @pytest.mark.slow

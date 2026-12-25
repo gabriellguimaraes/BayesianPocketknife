@@ -17,14 +17,13 @@ walker-start summary (root attributes ``bpk_*``), which a continuation checks an
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
+import math
 import os
-import signal
-import threading
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +37,7 @@ from scipy.optimize import minimize
 from scipy.spatial import cKDTree
 from scipy.special import logsumexp
 
+from . import _signals
 from .errors import PocketknifeError, RunInterrupted
 from .jsonio import json_text
 from .likelihood import Problem
@@ -51,8 +51,9 @@ DIAGNOSTIC_THRESHOLDS = {
     # values are flagged.  Whether the chain is long enough is judged by its autocorrelation time.
     "acceptance_range": [0.02, 0.9],
     "stuck_walker_relative_acceptance": 0.25,
-    # A walker this many nats below the ensemble median at the same step sits in another region
-    # (e.g. a local optimum the moves cannot leave); flagged if it happens at any retained step.
+    # A walker this many nats below the others at the same step (their median, or the best of them if the median lies
+    # more than half as far below it) sits in another region (e.g. a local optimum the moves cannot leave); flagged
+    # if it happens at any retained step.
     # The limit is the (1 - tail probability) quantile of chi2(n_parameter) / 2, the log-posterior drop
     # of a Gaussian posterior: 27.6 nats for 2 parameters, 35.4 for 7, 50 for 20.  Healthy chains in
     # paired closure studies (2-7 parameters, 280 mock analyses) reached at most 18 nats; the
@@ -64,6 +65,8 @@ DIAGNOSTIC_THRESHOLDS = {
     "missed_optimum_min_expected_share": 0.01,
     "missed_optimum_min_expected_independent_samples": 10,
     "missed_optimum_max_share_over_expected": 1 / 3,
+    # Fewer draws than this after thinning are reported, if the chain is worth more: 10 beyond each 95% limit.
+    "min_draws_after_thinning": 400,
 }
 
 #: Optimized initialization: an optimizer run starts from a candidate that is better than its nearest neighbours, this
@@ -79,14 +82,20 @@ MAX_INITIAL_SCALE_HALVINGS = 30
 #: best optimum and another optimum marks them as separate.  The walkers may still reach it another way:
 #: separate_optima checks that after the sampling.
 MODE_SEPARATION_BARRIER = 3.0
-#: separate_optima: finite-difference step for the curvature (prior widths), points drawn around an optimum, and how
-#: many of them are evaluated.  Points more than REGION_LEVEL_MARGIN nats above the optimum belong to another, higher
-#: mode.  Optimizer runs that end closer than SAME_OPTIMUM (prior widths, in every parameter) reached the same optimum.
+#: separate_optima: finite-difference step for the curvature (prior widths; halved until the log posterior changes by
+#: less than 1 nat over it), points drawn around an optimum, how many of them are evaluated at a time, and the
+#: effective number of them that ends it (the mean density is then good to about 10 %).  Points more than
+#: REGION_LEVEL_MARGIN nats above the optimum belong to another, higher mode.  Optimizer runs that end closer than
+#: SAME_OPTIMUM (prior widths, in every parameter), or without a dip between them, reached the same mode.  How many
+#: samples a probability should have is measured around REFERENCE_SAMPLES samples, drawn at random.
 CURVATURE_STEP = 1.0e-3
+CURVATURE_HALVINGS = 40
 REGION_TRIALS = 2**15
 REGION_DRAWS = 512
+REGION_EFFECTIVE_DRAWS = 100
 REGION_LEVEL_MARGIN = 1.0
 SAME_OPTIMUM = 1.0e-2
+REFERENCE_SAMPLES = 16
 #: Optimized initialization: the length unit of L-BFGS-B, in prior widths.  Its first step is the gradient itself, which
 #: in units of a prior width leaps over other modes, to the other end of the prior.
 OPTIMIZER_UNIT = 0.1
@@ -114,6 +123,14 @@ class OptimizedStart:
     starts: int = 16
     window: float = 20.0
     initial_scale: float = 0.02
+
+
+def significant_digits(value: float, sd: float, least: int = 4) -> int:
+    """How many significant digits of ``value`` to print: at least ``least``, and as many as show two digits of its
+    ``sd``."""
+    if not (np.isfinite(value) and np.isfinite(sd) and value != 0 and sd > 0):
+        return least
+    return min(15, max(least, math.floor(math.log10(abs(value))) - math.floor(math.log10(sd)) + 2))
 
 
 class SamplerResult(ABC):
@@ -151,6 +168,9 @@ class SamplerResult(ABC):
 
     def summary_table(self, truth: dict[str, float] | None = None) -> pd.DataFrame:
         """Mean, sd and quantiles of each parameter; with a ``truth``, where it lies among the draws."""
+        if truth is not None and (missing := [name for name in self.parameter_names if name not in truth]):
+            raise PocketknifeError(f"truth has no value for {missing}; it needs one for each of "
+                                   f"{list(self.parameter_names)}")
         samples = self.flat_samples()
         quantiles = [0.025, 0.05, 0.16, 0.5, 0.84, 0.95, 0.975]
         rows = []
@@ -199,12 +219,12 @@ class EmceeResult(SamplerResult):
         return self.settings["thin"]
 
     def flat_samples(self) -> np.ndarray:
-        """The draws ``(n_sample, ndim)``, ordered step-major then walker."""
-        return self.chain[self.discard :: self.thin].reshape(-1, self.chain.shape[-1])
+        """The draws ``(n_sample, ndim)``, ordered step-major then walker (a copy)."""
+        return self.chain[self.discard :: self.thin].reshape(-1, self.chain.shape[-1]).copy()
 
     def flat_log_prob(self) -> np.ndarray:
-        """The log posterior density of each draw, in the order of :meth:`flat_samples`."""
-        return self.log_prob[self.discard :: self.thin].reshape(-1)
+        """The log posterior density of each draw, in the order of :meth:`flat_samples` (a copy)."""
+        return self.log_prob[self.discard :: self.thin].reshape(-1).copy()
 
     def samples_table(self) -> pd.DataFrame:
         """The table every sampler gives, after the ``step`` and ``walker`` of each draw."""
@@ -286,7 +306,7 @@ def optimized_start(
     ranked = finite[np.argsort(scores[finite])[::-1]]
     best_candidates = ranked[_peaks(candidates[ranked] / spread, settings.starts)]
 
-    eye = np.eye(ndim) * FINITE_DIFFERENCE_STEP
+    eye = np.diag(FINITE_DIFFERENCE_STEP * np.minimum(spread, 1.0))  # shorter if the limits are close together
     unit = OPTIMIZER_UNIT * spread
 
     def objective(scaled: np.ndarray) -> tuple[float, np.ndarray]:
@@ -410,46 +430,79 @@ def _surroundings(problem: Problem, centre: np.ndarray, level: float,
         log_post = _evaluate(problem.log_posterior, theta)
         return log_post, log_post + prior.search_log_jacobian(theta)  # the second: the density in these coordinates
 
-    step = np.eye(ndim) * CURVATURE_STEP
-    middle = np.clip(centre, low + 1.01 * CURVATURE_STEP, high - 1.01 * CURVATURE_STEP)
+    step = np.full(ndim, CURVATURE_STEP)
+    for _ in range(CURVATURE_HALVINGS):
+        middle = np.clip(centre, low + 1.01 * step, high - 1.01 * step)
+        top, *beside = evaluate(np.vstack([middle[None], middle + np.diag(step), middle - np.diag(step)]))[0]
+        up, down = np.reshape(beside, (2, ndim))
+        wide = ~(np.maximum(np.abs(up - top), np.abs(down - top)) < 1.0)
+        if not wide.any():
+            break
+        step = np.where(wide, step / 2, step)
     pairs = list(itertools.combinations(range(ndim), 2))
-    crossed = [middle + a * step[i] + b * step[j] for i, j in pairs for a in (1, -1) for b in (1, -1)]
-    values = evaluate(np.vstack([middle[None], middle + step, middle - step, *crossed]))[0]
-    up, down = values[1 : ndim + 1], values[ndim + 1 : 2 * ndim + 1]
+    crossed = [middle + a * np.diag(step)[i] + b * np.diag(step)[j] for i, j in pairs for a in (1, -1) for b in (1, -1)]
     # At a prior bound the density falls off as exp(-|gradient| x): the squared gradient stands in for the curvature.
-    precision = np.diag(((up - down) / (2 * CURVATURE_STEP)) ** 2 - (up - 2 * values[0] + down) / CURVATURE_STEP**2)
-    for (i, j), (pp, pm, mp, mm) in zip(pairs, values[2 * ndim + 1 :].reshape(-1, 4)):
-        precision[i, j] = precision[j, i] = -(pp - pm - mp + mm) / (4 * CURVATURE_STEP**2)
+    precision = np.diag(((up - down) / (2 * step)) ** 2 - (up - 2 * top + down) / step**2)
+    if pairs:
+        for (i, j), (pp, pm, mp, mm) in zip(pairs, evaluate(np.array(crossed))[0].reshape(-1, 4)):
+            precision[i, j] = precision[j, i] = -(pp - pm - mp + mm) / (4 * step[i] * step[j])
     eigenvalues, axes = np.linalg.eigh(np.nan_to_num(precision, nan=0.0, posinf=0.0, neginf=0.0))
     scale = np.sqrt(np.maximum(eigenvalues, 12.0))  # a standard deviation is at most the prior's
 
     ball = rng.standard_normal((REGION_TRIALS, ndim))
     radius = np.sqrt(ndim) * rng.uniform(size=(REGION_TRIALS, 1)) ** (1 / ndim)
     ball *= radius / np.linalg.norm(ball, axis=1, keepdims=True)
-    trials = middle + (ball / scale) @ axes.T
+    trials = centre + (ball / scale) @ axes.T
     inside = np.all((trials > low) & (trials < high), axis=1)
-    log_mass = -np.inf
-    if inside.any():
-        log_post, density = evaluate(trials[inside][:REGION_DRAWS])
-        density = np.where(log_post <= level + REGION_LEVEL_MARGIN, density, -np.inf)
-        log_mass = float(logsumexp(density) - np.log(len(density)) + np.log(np.mean(inside)) - np.log(scale).sum())
+    log_mass, log_density = -np.inf, np.empty(0)
+    for start in range(0, int(inside.sum()), REGION_DRAWS):
+        log_post, density = evaluate(trials[inside][start : start + REGION_DRAWS])
+        log_density = np.append(log_density, np.where(log_post <= level + REGION_LEVEL_MARGIN, density, -np.inf))
+        total = logsumexp(log_density)
+        log_mass = float(total - np.log(len(log_density)) + np.log(np.mean(inside)) - np.log(scale).sum())
+        if np.isfinite(total) and 2 * total - logsumexp(2 * log_density) > np.log(REGION_EFFECTIVE_DRAWS):
+            break
 
     def contain(points: np.ndarray, log_post: np.ndarray) -> np.ndarray:
-        distance = np.sum(((points - middle) @ axes * scale) ** 2, axis=1)
+        distance = np.sum(((points - centre) @ axes * scale) ** 2, axis=1)
         return (distance <= ndim) & (log_post <= level + REGION_LEVEL_MARGIN)
 
     return contain, log_mass
 
 
+def _modes(problem: Problem, optima: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """``optima`` (the best first) grouped by mode: those that no dip of the log posterior separates, as along a
+    parameter that the data leave free, where every optimizer run ends at another place."""
+    prior, spread = problem.prior, problem.prior.search_spread()
+    along = np.linspace(0.0, 1.0, 11)[1:-1, None]
+
+    def joined(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        segment = _evaluate(problem.log_posterior, prior.from_search((a["x"] + along * (b["x"] - a["x"])) * spread))
+        return min(a["log_posterior"], b["log_posterior"]) - float(np.min(segment)) <= MODE_SEPARATION_BARRIER
+
+    modes: list[list[dict[str, Any]]] = []
+    for optimum in optima:
+        position = [optimum["position"][name] for name in problem.parameter_names]
+        optimum = {**optimum, "x": prior.to_search(position)[0] / spread}
+        if any(np.max(np.abs(optimum["x"] - other["x"])) < SAME_OPTIMUM for mode in modes for other in mode):
+            continue  # several optimizer runs reached it
+        same = [mode for mode in modes if any(joined(optimum, other) for other in mode)]
+        rest = [mode for mode in modes if not any(mode is other for other in same)]
+        modes = [*rest, sum(same, []) + [optimum]]
+    return modes
+
+
 def separate_optima(problem: Problem, info: dict[str, Any], chain: np.ndarray,
-                    log_prob: np.ndarray) -> list[dict[str, Any]]:
-    """The optima that a dip separates from the best one in ``info`` (of :func:`optimized_start`), each with the share
-    of the samples that lie near it (``share_of_samples``) and the share that should (``expected_share_of_samples``).
+                    log_prob: np.ndarray) -> list[dict[str, Any]] | None:
+    """The modes that a dip separates from the best optimum in ``info`` (of :func:`optimized_start`), each with the
+    share of the samples that lie near its optimum (``share_of_samples``) and the share that should
+    (``expected_share_of_samples``).  None if that cannot be computed.
 
     A dip on the straight line between two optima need not stop the walkers, and an optimum that is narrow or far
     down need not matter.  So the samples near each optimum are counted and compared with the posterior probability
-    there (:func:`_surroundings`); the samples per probability are those near the chain's best sample.  Nothing is
-    assumed about the shape of the modes: both numbers are of the same region."""
+    there (:func:`_surroundings`); the samples per probability are those around samples drawn at random, so from where
+    most of the samples lie.  Nothing is assumed about the shape of the modes: both numbers are of the same region.
+    Of a mode that several optimizer runs reached at different places, the place with the most probability counts."""
     separate = [optimum for optimum in info["optima"] if optimum["separated_from_best"]]
     if not separate:
         return []
@@ -462,19 +515,15 @@ def separate_optima(problem: Problem, info: dict[str, Any], chain: np.ndarray,
         contain, log_mass = _surroundings(problem, centre, level, rng)
         return float(np.mean(contain(points, log_prob))), log_mass
 
-    best = int(np.argmax(log_prob))
-    share, log_mass = near(points[best], float(log_prob[best]))
-    if not (share > 0 and np.isfinite(log_mass)):
-        return []
-    log_rate = np.log(share) - log_mass
-    found, centres = [], []
-    for optimum in separate:
-        position = [optimum["position"][name] for name in problem.parameter_names]
-        centre = problem.prior.to_search(position)[0] / spread
-        if any(np.max(np.abs(centre - other)) < SAME_OPTIMUM for other in centres):
-            continue  # several optimizer runs reached it
-        centres.append(centre)
-        share, log_mass = near(centre, optimum["log_posterior"])
+    shares, log_masses = np.transpose([near(points[i], float(log_prob[i]))
+                                       for i in rng.integers(len(points), size=REFERENCE_SAMPLES)])
+    if not np.isfinite(logsumexp(log_masses)):
+        return None
+    log_rate = np.log(np.sum(shares)) - logsumexp(log_masses)
+    found = []
+    for mode in _modes(problem, separate):
+        regions = [near(optimum["x"], optimum["log_posterior"]) for optimum in mode]
+        optimum, (share, log_mass) = max(zip(mode, regions), key=lambda pair: pair[1][1])
         found.append({"position": optimum["position"], "relative_to_best": optimum["relative_to_best"],
                       "share_of_samples": share,
                       "expected_share_of_samples": float(np.exp(min(log_rate + log_mass, 700.0)))})
@@ -484,7 +533,7 @@ def separate_optima(problem: Problem, info: dict[str, Any], chain: np.ndarray,
 
 
 def stranded_walker_limit(ndim: int) -> float:
-    """Log-posterior gap (nats) below the per-step ensemble median that marks a stranded walker."""
+    """Log-posterior gap (nats) below the other walkers at the same step that marks a stranded walker."""
     tail = DIAGNOSTIC_THRESHOLDS["stranded_walker_chi2_tail_probability"]
     return float(0.5 * stats.chi2.isf(tail, ndim))
 
@@ -495,6 +544,7 @@ def emcee_diagnostics(
     acceptance: np.ndarray,
     discard: int,
     initialization: dict[str, Any] | None = None,
+    thin: int = 1,
 ) -> dict[str, Any]:
     post = chain[discard:]
     n_post, nwalkers, ndim = post.shape
@@ -529,38 +579,53 @@ def emcee_diagnostics(
     if stuck.size:
         flags.append(f"walker(s) {stuck.tolist()} have acceptance below "
                      f"{thresholds['stuck_walker_relative_acceptance']} x the median (stuck walkers)")
-    # Gap of each walker below the ensemble median at the same step: a walker that is ever this far
+    # Gap of each walker below the ensemble at the same step: a walker that is ever this far
     # below sits in a region of negligible posterior mass (another local optimum, or unfinished
-    # burn-in), even if it escapes later and its median looks normal.
+    # burn-in), even if it escapes later and its median looks normal.  The ensemble's level is its
+    # median, or its best walker if so many walkers are stranded that the median is too.
     post_log_prob = log_prob[discard:]
-    gap = np.median(post_log_prob, axis=1, keepdims=True) - post_log_prob
     limit = stranded_walker_limit(ndim)
+    middle, top = np.median(post_log_prob, axis=1, keepdims=True), post_log_prob.max(axis=1, keepdims=True)
+    gap = np.where(top - middle > limit / 2, top, middle) - post_log_prob
     fraction_below = np.mean(gap > limit, axis=0)
     stranded = np.flatnonzero(fraction_below > 0)
     if stranded.size:
         flags.append(
-            f"walker(s) {stranded.tolist()} were stranded: more than {limit:g} nats below the ensemble median at the "
+            f"walker(s) {stranded.tolist()} were stranded: more than {limit:g} nats below the other walkers at the "
             f"same step for up to {fraction_below.max():.1%} of the post-burn-in steps (largest gap "
             f"{gap.max():.1f}); they sat in another region, typically a local optimum, so the posterior samples "
-            "are not valid (consider initialization: optimized, or a longer burn-in)"
+            "are not valid (consider " + ("a longer burn-in, or more optimization.candidates and starts"
+                                          if (initialization or {}).get("method") == "optimized" else
+                                          "initialization: optimized, or a longer burn-in") + ")"
         )
-    for optimum in (initialization or {}).get("separate_optima", []):
+    separate = (initialization or {}).get("separate_optima", [])
+    if separate is None:
+        flags.append("the optimizer found separate modes, but whether the walkers missed one could not be computed: the "
+                     "log posterior is not finite around them")
+    for optimum in separate or []:
         share, expected = optimum["share_of_samples"], optimum["expected_share_of_samples"]
         if (expected >= thresholds["missed_optimum_min_expected_share"]
                 and expected * nwalkers * n_post
                 >= thresholds["missed_optimum_min_expected_independent_samples"] * tau_max
                 and share < thresholds["missed_optimum_max_share_over_expected"] * expected):
-            place = ", ".join(f"{name} = {value:.4g}" for name, value in optimum["position"].items())
+            place = ", ".join(f"{name} = {value:.{significant_digits(value, sd)}g}" for (name, value), sd in
+                              zip(optimum["position"].items(), post.reshape(-1, ndim).std(axis=0)))
             flags.append(
                 f"the walkers missed a mode of the posterior: about {expected:.1%} of the probability lies near the "
                 f"optimum at {place}, but only {share:.1%} of the samples do; the posterior samples are not valid "
                 "(emcee does not weight separated modes reliably: sample each mode with its own prior range)"
             )
+    # Thinning keeps fewer independent draws than the chain holds if ``thin`` is longer than the autocorrelation time.
+    kept = nwalkers * len(post[::thin])
+    effective = nwalkers * n_post / tau
+    if kept < thresholds["min_draws_after_thinning"] and kept < 0.5 * np.min(effective):
+        flags.append(f"thin = {thin} keeps only {kept} draws of a chain worth about {np.min(effective):.0f} independent "
+                     "ones: the tables and figures are made from these; use a smaller thin")
     return {
         "n_steps_after_discard": int(n_post),
         "autocorrelation_time": tau.tolist(),
         "autocorrelation_time_max": tau_max,
-        "effective_sample_size": (nwalkers * n_post / tau).tolist(),
+        "effective_sample_size": np.minimum(effective, kept).tolist(),
         "acceptance_fraction": {
             "mean": mean_acceptance,
             "min": float(acceptance.min()),
@@ -574,7 +639,7 @@ def emcee_diagnostics(
             "fraction_of_steps_stranded": {int(w): float(fraction_below[w]) for w in stranded},
         },
         "initialization": initialization or {"method": "prior"},
-        "thresholds": thresholds,
+        "thresholds": copy.deepcopy(thresholds),
         "flags": flags,
         "note": "walkers of one ensemble are not independent chains; no Gelman-Rubin statistic is computed",
     }
@@ -593,6 +658,7 @@ def minimum_walkers(ndim: int, move_types: Sequence[str]) -> int:
     """Smallest ensemble for the moves: 2 ndim for the stretch move; 2 (ndim + 1) with DE, whose
     difference vectors of the other half-ensemble must span all ndim directions."""
     return 2 * (ndim + 1) if "de" in move_types else 2 * ndim
+
 
 def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[dict[str, Any]]]:
     """emcee move mixture and its description; the default is differential evolution alone."""
@@ -615,32 +681,10 @@ def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[d
     return built, info
 
 
-class _StopRequest:
-    """Signal handler that asks the sampling loop to stop at the end of the current step.
-
-    A second signal stops at once, except while a step is being written to the chain file: then
-    it takes effect when the write is complete, so the file is never left half-updated.
-    """
-
-    def __init__(self) -> None:
-        self.signal_name: str | None = None
-        self.saving = False
-        self.pending: str | None = None
-
-    def __call__(self, signum, frame) -> None:
-        name = signal.Signals(signum).name
-        if self.signal_name is None:
-            self.signal_name = name
-        elif self.saving:
-            self.pending = name
-        else:
-            raise RunInterrupted(f"{name} received twice: sampling stopped mid-step")
-
-
 class _ChainFile(emcee.backends.HDFBackend):
     """emcee's HDF5 backend; a stop request never interrupts the writing of a step."""
 
-    stop: _StopRequest | None = None
+    stop: _signals.StopRequest | None = None
 
     def save_step(self, state, accepted):
         stop = self.stop
@@ -656,34 +700,14 @@ class _ChainFile(emcee.backends.HDFBackend):
                                  "which is saved in the chain file")
 
 
-@contextmanager
-def _deferred_interrupts(enabled: bool) -> Iterator[_StopRequest]:
-    """While active, SIGINT and SIGTERM only set a stop request (main thread only; else a no-op).
-
-    A signal the process ignores (e.g. SIGINT of a background job started from a script) stays ignored.
-    """
-    stop = _StopRequest()
-    if not enabled or threading.current_thread() is not threading.main_thread():
-        yield stop
-        return
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    for sig, handler in previous.items():
-        if handler != signal.SIG_IGN:
-            signal.signal(sig, stop)
-    try:
-        yield stop
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
-
-
 def _advance(sampler: emcee.EnsembleSampler, state: emcee.State, steps: int, progress: bool,
              interruptible: bool, resumed: bool) -> None:
     """Run ``steps`` emcee steps; with ``interruptible``, SIGINT/SIGTERM stop after the current step."""
     if steps <= 0:
         return
     chain_file = sampler.backend if isinstance(sampler.backend, _ChainFile) else None
-    with _deferred_interrupts(interruptible) as stop:
+    _signals.check()
+    with _signals.deferred(interruptible) as stop:
         # A continued chain skips emcee's initial-state check, as an uninterrupted chain never repeats it.
         steps_iter = sampler.sample(state, iterations=steps, progress=progress, skip_initial_state_check=resumed)
         if chain_file is not None:
@@ -697,8 +721,8 @@ def _advance(sampler: emcee.EnsembleSampler, state: emcee.State, steps: int, pro
             if chain_file is not None:
                 chain_file.stop = None
     if stop.signal_name is not None:
-        raise RunInterrupted(f"{stop.signal_name} received: sampling stopped after step {sampler.iteration}, "
-                             "which is saved in the chain file")
+        raise RunInterrupted(f"{stop.signal_name} received: sampling stopped after step {sampler.iteration}, " + (
+            "which is saved in the chain file" if chain_file is not None else "and nothing is saved (no backend_path)"))
 
 
 def _json_default(value: Any) -> Any:
@@ -745,6 +769,8 @@ def read_chain_file(path: str | Path) -> dict[str, Any]:
         initialized = backend.initialized
         steps = int(backend.iteration) if initialized else 0
         shape = tuple(int(n) for n in backend.shape) if initialized else None
+        if steps:
+            backend.get_last_sample()  # after a full disk the file opens, but its last steps cannot be read
     except (OSError, KeyError) as error:
         raise PocketknifeError(f"cannot read the chain file {path} ({error}); it may have been damaged when the "
                                "run was stopped. Deleting it makes `bpk resume` sample the chain again from its "
@@ -868,6 +894,9 @@ def run_emcee(
     :class:`~bayesian_pocketknife.errors.RunInterrupted`; a second signal stops at once.
     """
     ndim = problem.ndim
+    for name, value in (("nwalkers", nwalkers), ("nsteps", nsteps), ("discard", discard), ("thin", thin)):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise PocketknifeError(f"{name} = {value!r} must be a whole number (an int)")
     emcee_moves, move_info = build_moves(moves)
     needed = minimum_walkers(ndim, [m["type"] for m in move_info])
     if nwalkers < needed:
@@ -875,6 +904,8 @@ def run_emcee(
         raise PocketknifeError(f"nwalkers = {nwalkers} must be at least {rule} = {needed}")
     if not 0 <= discard < nsteps:
         raise PocketknifeError("discard must satisfy 0 <= discard < nsteps")
+    if not 1 <= thin <= nsteps - discard:
+        raise PocketknifeError(f"thin = {thin} must be between 1 and the {nsteps - discard} steps after discard")
     if initialization not in ("prior", "optimized"):
         raise PocketknifeError(f"initialization must be 'prior' or 'optimized', not {initialization!r}")
     if initialization == "prior" and optimization is not None:
@@ -943,7 +974,7 @@ def run_emcee(
     if init_info:
         separate = separate_optima(problem, init_info, chain[discard:], log_prob[discard:])
         init_info = {**init_info, "separate_optima": separate}
-    diagnostics = emcee_diagnostics(chain, log_prob, acceptance, discard, init_info)
+    diagnostics = emcee_diagnostics(chain, log_prob, acceptance, discard, init_info, thin)
     diagnostics["resumes"] = resumes
     return EmceeResult(
         parameter_names=problem.parameter_names,

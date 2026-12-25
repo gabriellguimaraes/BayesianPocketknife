@@ -33,7 +33,9 @@ emulator:
   so it needs noisy runs. It uses the errors' sizes only: BPK warns if the runs also have
   noise correlations between observables, which its fit leaves out.
 - **`PCGP`** (Higdon et al. 2008) has no input for noise. BPK refuses noisy runs unless
-  `ignore_training_noise: true` says to fit them as if they were exact.
+  `ignore_training_noise: true` says to leave their standard errors out. PCGP then fits one noise level per
+  component, the same for all runs. That is the scatter of new runs, not an error of the emulator, so BPK
+  leaves it out of the stated error.
 - **`truncation_error`.** PCSK leaves the components it drops out of its error bars. BPK adds
   their covariance, estimated from the training residuals as for its own emulator.
   `library` gives surmise's own covariance unchanged (for PCGP, a variance per observable).
@@ -52,18 +54,25 @@ bpk compare-emulators config.yaml
 This fits several emulators to the same runs and judges them at the same points, without any
 inference. The points are the validation points if the configuration gives them
 (`closure.truths: validation_points`), and otherwise the design points, predicted with the
-same cross-validation folds for every emulator. The result goes to
+same cross-validation folds for every emulator. (With `cross_validation_folds: null` the comparison takes 5 folds
+of its own, or as many as there are points.) The result goes to
 `<output_root>/<run.name>-emulators/<timestamp>/`: `summary.md`, `emulators.csv`,
 `comparison.json` (with every emulator's full settings) and `figures/emulators.png`. Per
 emulator it gives:
-- **error**: the actual rms error, in units of each observable's spread over the design;
+- **error**: the rms error, in units of each observable's spread over the design. The simulations' own noise is
+  subtracted. If nothing is left the table says `below the noise`, with the size of the noise: these points
+  cannot tell how good the emulator is. Errors well below the noise are uncertain too;
 - **stated error**: the rms of the emulator's own error bars;
 - **factor needed**: on its covariance, so that the errors along the parameter directions are as
-  large as stated; above 1, posteriors come out overconfident;
+  large as stated; above 1, posteriors come out overconfident. It is the factor of
+  [the cross-validation](emulator.md#along-the-parameter-directions), also with `no estimate`;
 - the time to fit, and to predict for one MCMC step.
 
-Prefer a factor near 1, then the smaller error. A factor well below 1 is safe but wastes
-information.
+Prefer a factor near 1, then the smaller error. A factor well below 1 means that the error bars are mostly wider than
+needed. It does not show that they are wide enough for every parameter, because all directions count alike.
+
+With source runs, the summary says how many of the points also have a source run on which the emulators
+were trained. The errors there tend to be smaller than at new points.
 
 By default it compares the configured emulator, scikit-learn's best fit, averaging with both
 priors (and the configured `draws` and `steps`), GPy, and surmise's methods. With source runs, the
@@ -80,7 +89,9 @@ comparison:
     - {name: PCGP, backend: surmise, settings: {method: PCGP}}   # noisy runs: method: PCSK
 ```
 
-Without `backend`, an entry uses the configured one. With another `backend`, only
+`settings` changes the configured `emulator.settings`: the keys that are given replace theirs, also inside
+`averaging`, while `multifidelity` is replaced as a whole. Without `backend`, an entry uses the configured one. With
+another `backend`, only
 `training_noise` carries over (between `sklearn` and `gpy` also `pca_components`,
 `output_scaling`, `jitter` and `optimizer_restarts`), so an entry for `sklearn` or `gpy` needs its
 own `pca_components` when surmise is configured. In the default list those entries take the

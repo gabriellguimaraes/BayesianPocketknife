@@ -98,7 +98,7 @@ parameters:
 | `truth.yaml` | Optional, for synthetic data: `schema_version: 1`, `parameters: {name: value}` for every parameter, scale parameters included |
 | `validation_design.csv` | `closure.truths: validation_points` only: the columns of `design.csv`, for points simulated apart from the design with random numbers of their own. Every point must lie inside the prior |
 | `validation_simulations.csv` | Same: long form `design_id,observable_id,value` (no `standard_error`), every point × observable |
-| `source_design.csv` | `emulator.settings.multifidelity` only: the cheaper source model's runs, in the format of `design.csv` (the same parameter columns), at their own points. They may include design points (nested) or not. A parameter the source never varies stays as a constant column, at the value the runs used, even outside the prior (warned) |
+| `source_design.csv` | `emulator.settings.multifidelity` only: the cheaper source model's runs, in the format of `design.csv` (the same parameter columns), at their own points. They may include design points (nested) or not. A parameter the source never varies stays as a constant column (warned): the value the source was run at or, for a source model without the parameter, a placeholder further from the design than the design is wide, such as -999, which is then not used |
 | `source_simulations.csv` | Same: the source runs' values in the format of `simulations.csv`, `standard_error` with the noisy modes (not with source replicates); an observable may be constant over the source runs (warned) |
 | `source_simulation_correlation` / `source_simulation_replicates.h5` | Same, with noisy runs: the source runs' noise in the format of `simulation_correlation` (CSV for `correlated_standard_errors`, HDF5 factor for `design_correlated_standard_errors`) or of `simulation_replicates.h5` (`design_correlated_standard_errors` only) |
 | `validation_replicates.h5` | Same: replicates of every value in the `simulation_replicates.h5` format (`kind` `banks` or `bootstrap`); each point's noise covariance is the covariance of its replicates (over R for banks). Use R − 1 ≥ m replicates. The points need random numbers of their own: replicates correlated between points warn (`correlated between points`) |
@@ -153,7 +153,7 @@ inputs:                        # relative to this file
   # validation_simulations: ...             #   only then: points simulated apart from the design
   # validation_replicates: ...
 emulator:
-  backend: sklearn             # only value
+  backend: sklearn             # or gpy, surmise (recipe 5.10)
   method: pca_gp               # only value
   settings:
     pca_components: 3          # required; choose it with recipe 5.3
@@ -260,6 +260,8 @@ truncation ratio 2.07 (10 held-out points). If criteria disagree, check with `bp
 Append it to `parameters.yaml` with a positive prior and a `scales` list (section 3); add it
 to `truth.yaml` if there is one, never to `design.csv`. `bpk validate` then prints
 `scale parameter norm (not emulated): multiplies group 'curve' ^ 1; ...`. Check `nwalkers`.
+Give the simulated values at the most likely normalization, so that the parameter is near 1: the
+checks of the emulator take it as 1. BPK warns if the prior or the posterior is far from it.
 
 ### 5.5 Declare CRN (design-correlated) training noise
 
@@ -323,7 +325,8 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 bpk closure config.ya
 
 It prints the 68% and 95% coverage and a verdict for each parameter and `joint` (about 1.5
 minutes on the synthetic example). Results go to `<output_root>/<run.name>-closure/<timestamp>/`
-and do not depend on `--jobs`.
+and, with one BLAS thread as here, do not depend on `--jobs`. `closure/mocks.csv` is written as the
+mocks finish.
 
 ```python
 import json
@@ -359,7 +362,8 @@ A measurement-averaged RMS z near 1 with a sampled one above means luck. A model
 above 1 where the model share is large means the emulator understates its error along that
 parameter's direction: compare `validation/metrics.json`
 `cross_validation.emulator_inflation.factor` and consider `likelihood.emulator_inflation`.
-The linear model ignores the prior bounds; trust its 50 and 68 % coverage more than 95 %.
+The linear model ignores the prior bounds; trust its 50 and 68 % coverage more than 95 %. Every mock
+counts equally in it, except in `rms_z_sampled`, which is weighted with the prior.
 
 **With CRN banks** (`simulation_replicates` of kind `banks`, or `simulation_banks`), each mock
 instead holds out a group of banks: its emulator is fitted without them, and its data are
@@ -394,17 +398,18 @@ points = pd.read_csv(study / "closure/validation_points.csv")  # per point: chi2
 ```
 
 The factor is the one the emulator covariance needs along the parameter directions at these
-points; compare it with the cross-validated one (`closure/emulator_inflation.json`). An applied
-factor outside the 95 % interval is a calibration flag. One draw of the factor is noisy and
-skewed: read the interval. The search spans 0.01–100: with `factor_at_limit` set (`"lower"` or
-`"upper"`), read the factor as at most 0.01 or at least 100.
+points; compare it with the cross-validated one (`closure/emulator_inflation.json`). It is a
+calibration flag if the errors are not as expected at the applied factor (excess z beyond ±1.96).
+One draw of the factor is noisy and skewed: read the interval. The search spans 0.01–100: with
+`factor_at_limit` set (`"lower"` or `"upper"`), read the factor as at most 0.01 or at least 100.
+`factor` is null if the points do not fix it; `no_estimate` says why.
 
 The mocks' verdicts come from shared-error tests, not from coverage or uniformity:
 
 ```python
 cal = json.loads((study / "closure/calibration.json").read_text())
 for name, q in cal["quantities"].items():
-    shared = q["shared_error"]       # joint: chi2, dof, p_value of the mean z vector
+    shared = q["shared_error"]       # joint: chi2, dof, p_value of the mean errors in prior sds
     if name != "joint":
         print(name, q["verdict"], shared["bias"]["z"], shared["bias"]["effective_mocks"],
               shared["spread"]["mean"], q["uniformity_verdict"])
@@ -441,7 +446,8 @@ emulator = bpk.make_emulator(settings, seed=1).fit(   # PCAGPEmulator, or multif
     data.training_data(), bpk.output_scale_for(settings, data.measurement_cov))
 prediction = emulator.predict([[0.3, 1.0]])   # emulated parameters only; .mean (n, m), .cov (n, m, m)
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator, data.measurement,
-                      data.measurement_cov, scale_powers=data.scale_powers)
+                      data.measurement_cov, scale_powers=data.scale_powers,
+                      observable_ids=data.observable_ids)   # compared with the emulator's
 result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_seed=2, sampler_seed=3)
 print(result.diagnostics["flags"], result.summary_table(data.truth))
 ```
@@ -556,11 +562,11 @@ emulator:
 | `inference/posterior_summary.csv` | Per parameter: `mean, sd, q025, q050, q160, q500, q840, q950, q975`; with a truth also `truth, truth_percentile, truth_in_68, truth_in_95` |
 | `inference/diagnostics.json` | `flags` (list of strings), `effective_sample_size`; from emcee also `autocorrelation_time`, `acceptance_fraction`, `walker_log_posterior_gap`, `initialization` (optima found) |
 | `inference/closure.json`, `extrapolation.json` | With a truth: `hpd_level_of_truth`, `inside_95_hpd`. Posterior `fraction_outside_training_bounds` (multifidelity: of the target runs) |
-| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor`, `factor_se`, `factor_at_limit`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
+| `validation/metrics.json` | Holdout metrics (recipe 5.3) and `cross_validation` (χ²/m with the inflation the likelihood applies; at 1 in `without_inflation`, if another is applied), with `emulator_inflation` (`factor` and `factor_se`, null without an estimate, `factor_at_limit`, `per_fold`, `excess_z`, `applied`; with CRN noise `shared_noise`: the factor if the noise model were exact and its effect on the latent covariance) |
 | `validation/metrics_by_observable.csv`, `predictions.csv`, `cross_validation.csv` | Per observable (`rms_z`, `rmse_over_measurement_sd`, ...), per held-out value (`z`), per design point (`likelihood_chi2_per_observable`) |
 | `coverage.json` | Prior support against design coverage (`prior_fraction_far_from_design`) |
 | `predictions/posterior_predictive.csv` | Per observable and `level` (`emulator_mean`, `latent`, `replicate`): mean, sd, quantiles, `measured`, `measurement_sd` |
-| `sensitivity/` | `sobol_indices.csv`, `constraints.csv` (`sd_over_prior_sd`, `sd_over_sd_all` per group), `derivatives.csv` |
+| `sensitivity/` | `sobol_indices.csv`, `constraints.csv` (`sd_over_prior_sd`, `sd_over_sd_all` per group; `method`: `linearized`, or `mcmc` for the exact ones, whose `sampler_flags` must be empty), `derivatives.csv` |
 | `config/resolved.yaml`, `data/ordering.json` | Every setting with its default, pointing at `inputs/` (rerunnable). Parameter, observable and design orders |
 | `provenance.json`, `run.log` | Input sha256, package versions, git commit and dirty flag, seeds, command. Log with tracebacks |
 | `inference/chain.h5`, `emulator/` | emcee chain (HDF5). Fitted emulator (`model.joblib` is a pickle: load only your own) |
@@ -580,7 +586,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 | 1 | Unexpected Python exception (traceback) |
 | 2 | Invalid configuration or inputs, or another BPK error such as a failed GP fit; the message says what |
 | 3 | Sampler flags with `inference.settings.on_diagnostic_flags: fail` (`bpk run`, `bpk resume`), or calibration flags with `closure.on_diagnostic_flags: fail` |
-| 4 | Interrupted by Ctrl-C or SIGTERM. For `bpk run` and `bpk resume` the message gives the command that continues it (`bpk resume`, or `bpk run` if no emulator was saved); the other commands have to be started again. Never `kill -9` a `bpk closure --jobs N`: it leaves worker processes behind |
+| 4 | Interrupted by Ctrl-C or SIGTERM. For `bpk run` and `bpk resume` the message gives the command that continues it (`bpk resume`, or `bpk run` if no emulator was saved); the other commands, and any command stopped while it read its inputs, have to be started again. Never `kill -9` a `bpk closure --jobs N`: it leaves worker processes behind |
 
 ## 7. Pitfalls
 
@@ -606,6 +612,13 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
   sampler flags and emulator warnings appear only in `status.json`, `summary.md` and the log.
   A run stopped by `fail` keeps `posterior_samples.csv` for diagnosis. Check
   `status.json["status"] == "completed"`, its `warnings`, and `diagnostics.json["flags"]`.
+- **Scale parameters are relative to 1.** The checks of the emulator, its cross-validated inflation
+  factor and `output_scaling: measurement_sd` take them as 1. If BPK warns that a prior is centred
+  elsewhere, multiply the simulated values and their errors by that number and let the parameter vary
+  around 1.
+- **The inflation factor averages over all parameter directions.** Parameters that the data hardly
+  constrain pull it to 1 or below, so a factor near 1 does not clear an emulator whose posterior
+  leaves some parameters at the prior. Closure does.
 - **CRN noise must be declared.** If design points share random numbers, their noise is
   correlated, yet `independent_standard_errors` or `correlated_standard_errors` loads without
   complaint, and the holdout check cannot see it: on the CRN toy it gives holdout RMS z 0.62
