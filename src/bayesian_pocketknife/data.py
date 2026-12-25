@@ -49,6 +49,9 @@ from .priors import Distribution
 if TYPE_CHECKING:
     from .config import Config
 
+#: What the sensitivity analysis calls all the observables together, next to the names of their groups.
+ALL_OBSERVABLES = "all"
+
 NOISE_MODES = (
     "deterministic",
     "independent_standard_errors",
@@ -566,6 +569,27 @@ def _preview(items: Sequence[Any]) -> str:
     return shown + (f", ... ({len(items)} in total)" if len(items) > _PREVIEW else "")
 
 
+def _csv_header(path: Path) -> tuple[list[str], str | None]:
+    """The column names of a CSV file, and what is wrong with the first row that has more fields than them.
+
+    pandas reads a table with such rows shifted by one column, without a message, if all its rows have them."""
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            rows = csv.reader(handle)
+            header = next(rows, [])
+            for row in rows:
+                if len(row) > len(header):
+                    return header, (f"line {rows.line_num} has {len(row)} fields, and the header has {len(header)}: is "
+                                    "there a comma in a value (a text with a comma needs quotes, and numbers have a "
+                                    "decimal point) or at the end of the line?")
+    except UnicodeDecodeError as error:
+        raise InputError(f"{path}: the file is not UTF-8 text ({error}); save it as UTF-8") from None
+    except csv.Error as error:
+        raise InputError(f"{path}: cannot parse CSV: {error}, up to line {rows.line_num}; is a quote never "
+                         "closed?") from None
+    return header, None
+
+
 def _read_table(
     path: Path,
     what: str,
@@ -577,8 +601,7 @@ def _read_table(
     """Read a CSV file as strings after checking its header."""
     if not path.is_file():
         raise InputError(f"{what} file not found: {path}")
-    with open(path, newline="", encoding="utf-8-sig") as handle:
-        header = next(csv.reader(handle), None)
+    header, long_row = _csv_header(path)
     if not header:
         raise InputError(f"{path}: file is empty")
     duplicated = sorted(name for name, count in Counter(header).items() if count > 1)
@@ -591,6 +614,8 @@ def _read_table(
     if extra and not allow_extra:
         hint = extra_hint or "remove them; unsupported columns are never ignored"
         raise InputError(f"{path}: unsupported column(s) {_preview(extra)}: {hint}")
+    if long_row:
+        raise InputError(f"{path}: {long_row}")
     try:
         table = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
     except (pd.errors.ParserError, ValueError) as error:
@@ -607,8 +632,8 @@ _EXACT_NUMBERS = {} if int(pd.__version__.split(".")[0]) >= 3 else {"float_preci
 
 
 def read_saved_table(path: Path, **options: Any) -> pd.DataFrame:
-    """A CSV table that BPK wrote, with the very numbers that were saved."""
-    return pd.read_csv(path, **_EXACT_NUMBERS, **options)
+    """A CSV table that BPK wrote, with the very numbers and names that were saved: only an empty cell is missing."""
+    return pd.read_csv(path, keep_default_na=False, na_values=[""], **_EXACT_NUMBERS, **options)
 
 
 def _id_column(table: pd.DataFrame, column: str, path: Path) -> list[str]:
@@ -847,6 +872,14 @@ def load_observables(path: Path) -> pd.DataFrame:
     _require_unique(ids, path, "observable_id(s)")
     if "group" not in table.columns:
         table.insert(3, "group", "")
+    own_group = {o for o, group in zip(ids, table["group"]) if not group}
+    if shared := sorted(own_group & set(table["group"])):
+        raise InputError(f"{path}: group name(s) {_preview(shared)} are also observables without a group, and those "
+                         "count as a group of their own; rename one or the other")
+    in_all = sum((group or o) == ALL_OBSERVABLES for o, group in zip(ids, table["group"]))
+    if 0 < in_all < len(ids):
+        raise InputError(f"{path}: the group {ALL_OBSERVABLES!r} stands for all the observables together in the "
+                         "sensitivity analysis; give the group of these observables another name")
     columns = ["observable_id", "label", "unit", "group"]
     columns += [c for c in table.columns if c not in columns]
     return table[columns].reset_index(drop=True)
@@ -951,11 +984,7 @@ def load_measurements(
         hint = "only 'observable_id', 'value' and 'standard_error' are supported in diagonal mode"
     elif mode == "full":
         required = ["observable_id", "value"]
-        header: list[str] = []
-        if path.is_file():
-            with open(path, newline="", encoding="utf-8-sig") as handle:
-                header = next(csv.reader(handle), [])
-        if "standard_error" in header:
+        if path.is_file() and "standard_error" in _csv_header(path)[0]:
             raise InputError(
                 f"{path}: has a 'standard_error' column but the likelihood uses the full covariance "
                 "file, which is authoritative; remove the column to avoid two conflicting error models"

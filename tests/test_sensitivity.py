@@ -166,7 +166,7 @@ def test_responses_of_a_linear_model(dataset):
     assert table.set_index("observable_id").loc["scalar_a", "group"].iloc[0] == "scalar"
 
 
-@pytest.mark.parametrize("value", [1000, 3])
+@pytest.mark.parametrize("value", [1000, 48])
 def test_sample_sizes_must_be_powers_of_two(value):
     with pytest.raises(ValueError, match="power of 2"):
         SensitivityConfig(samples=value)
@@ -360,8 +360,10 @@ def test_prior_based_command(example_dir, tmp_path, capsys):
     info = json.loads((out / "sensitivity" / "info.json").read_text())
     assert info["mode"] == "prior" and info["constraint_methods"] == ["linearized"]
     assert json.loads((out / "status.json").read_text())["status"] == "completed"
+    before = set(out.parent.iterdir())
     assert main(["sensitivity", str(path), "--exact"]) == 2
     assert "need a posterior" in capsys.readouterr().err
+    assert set(out.parent.iterdir()) == before  # refused before fitting an emulator, and nothing left behind
     assert main(["sensitivity"]) == 2
 
 

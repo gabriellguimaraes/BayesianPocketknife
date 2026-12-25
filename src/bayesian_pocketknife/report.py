@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -427,10 +428,11 @@ def _fmt(value: Any, digits: int = 4) -> str:
 
 
 def markdown_table(frame: pd.DataFrame, digits: int = 4) -> str:
-    header = "| " + " | ".join(str(c) for c in frame.columns) + " |"
-    rule = "| " + " | ".join("---" for _ in frame.columns) + " |"
-    rows = ["| " + " | ".join(_fmt(v, digits) for v in row) + " |" for row in frame.itertuples(index=False)]
-    return "\n".join([header, rule, *rows])
+    def line(cells) -> str:  # a name such as dN/d|eta| or <pT> must not end the cell or start an HTML tag
+        return "| " + " | ".join(re.sub(r"\||<(?=[A-Za-z/!?])", r"\\\g<0>", cell) for cell in cells) + " |"
+
+    rows = [line(_fmt(v, digits) for v in row) for row in frame.itertuples(index=False)]
+    return "\n".join([line(str(c) for c in frame.columns), line("---" for _ in frame.columns), *rows])
 
 
 def _section_inputs(record: RunRecord) -> list[str]:

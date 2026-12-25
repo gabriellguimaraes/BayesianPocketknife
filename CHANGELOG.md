@@ -33,6 +33,24 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
   example with another version of scikit-learn. The message names the versions. A version that changes nothing no
   longer causes a warning.
 - `bpk.SamplerCheckError` and `bpk.CalibrationCheckError` can be imported from the package itself.
+- Refused, because they gave an error later or numbers without meaning:
+  - in `sensitivity`, fewer than 32 `samples` or `draw_samples`, and `emulator_draws: 1`;
+  - `predictions.posterior_draws: 1`;
+  - more `averaging.draws` than the chain has samples;
+  - an infinite `weight` of a move or `window` of the optimized start.
+- Input files: a CSV row with more fields than the header is refused, usually a comma without quotes. So is a group of
+  some observables called `all`, or called like an observable without a group. For a file that is not UTF-8 the message
+  says so.
+
+**Fixed**
+- `bpk compare-emulators` at validation points stopped if one of the emulators needs source runs that the
+  configuration does not have. Now that one is listed as not compared. A joint factor's interval that ends at a limit
+  of the search is shown as `<0.01` or `>100`.
+- `bpk closure` with `emulator_inflation: cross_validated`, for runs that share no noise but come in the format for
+  common random numbers: each mock's factor is now estimated as in `bpk run`.
+- `bpk resume --discard` could be refused because of the closure study's shorter chains.
+- `bpk sensitivity config.yaml --exact` is refused at once, not after fitting the emulator.
+- An observable called `NA` or `null` lost its name in a resumed run, and a `|` in a name broke the summary's tables.
 
 ## 0.13.0 (2026-12-24)
 

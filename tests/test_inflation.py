@@ -28,6 +28,7 @@ from bayesian_pocketknife.validation import (
     direction_chi2,
     inflation_limit,
     inflation_text,
+    interval_text,
     solve_inflation,
     whitened_svd,
 )
@@ -400,6 +401,7 @@ def test_a_factor_beyond_the_search_is_reported_as_a_limit():
     assert inflation_limit(solve_inflation(big, C)) == "upper" and inflation_limit(solve_inflation(small, C)) == "lower"
     assert inflation_text(100.0) == "at least 100" and inflation_text(0.01, ".2f") == "at most 0.01"
     assert inflation_text(1.234, ".2f") == "1.23" and inflation_text(None) == "none"
+    assert interval_text(0.01, 3.456) == "<0.01 to 3.46" and interval_text(2.0, 100.0) == "2.00 to >100"
     for setting in ("none", "cross_validated"):
         result = _inflation_metrics(big, folds, C, 5, True, setting, 100, 2)
         assert result["factor_at_limit"] == "upper" and result["factor_se"] is None

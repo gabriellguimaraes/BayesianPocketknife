@@ -148,6 +148,15 @@ def _set_design_row(row_index, values):
     return mutate
 
 
+def _encode(name, encoding):
+    """The file with an accent in it, in another encoding."""
+    def mutate(example_dir):
+        path = example_dir / name
+        path.write_bytes(path.read_text().replace("theta_2", "theta_2\u00e3", 1).encode(encoding))
+
+    return mutate
+
+
 def _constant_observable(example_dir):
     edit_text(example_dir / "simulations.csv",
               lambda lines: [ln if not ln.split(",")[1] == "scalar_a" else ln.rsplit(",", 1)[0] + ",1.0"
@@ -166,7 +175,14 @@ REJECTIONS = [
     ("design repeated point", lambda d: (_set_design_row(1, ["0.5", "1.0"])(d), _set_design_row(2, ["0.5", "1.0"])(d)), "repeated parameter points"),
     ("design constant column", lambda d: edit_text(d / "design.csv", lambda ls: [ls[0]] + [",".join([ln.split(",")[0], "0.5", ln.split(",")[2]]) for ln in ls[1:]]), "constant across the design"),
     ("duplicate header", _replace("design.csv", "design_id,theta_1,theta_2", "design_id,theta_1,theta_1"), "duplicate column name"),
+    # pandas alone reads these rows shifted by one column, as the first one would be the index
+    ("design unquoted decimal commas", _set_design_row(1, ["0,5", "1,0"]), "line 2 has 5 fields"),
+    ("design commas at the end", lambda d: edit_text(d / "design.csv", lambda ls: [ls[0]] + [ln + "," for ln in ls[1:]]), "line 2 has 4 fields, and the header has 3"),
+    ("design in latin-1", _encode("design.csv", "latin-1"), "not UTF-8 text"),
+    ("design in utf-16", _encode("design.csv", "utf-16"), "not UTF-8 text"),
     # simulations.csv
+    ("sim one long row", _append("simulations.csv", "d000,curve_00,1.0,2.0"), "has 4 fields, and the header has 3"),
+    ("sim unclosed quote", lambda d: edit_text(d / "simulations.csv", lambda ls: [ls[0], '"' + ls[1], *ls[2:], *["x" * 100] * 2000]), "is a quote never closed?"),
     ("sim unknown observable", _replace("simulations.csv", "d000,curve_00,", "d000,curve_99,"), "unknown observable_id"),
     ("sim unknown design", _replace("simulations.csv", "d000,curve_00,", "d999,curve_00,"), "unknown design_id"),
     ("sim duplicate pair", _replace("simulations.csv", "d000,curve_01,", "d000,curve_00,"), "duplicate (design_id, observable_id)"),
@@ -177,7 +193,11 @@ REJECTIONS = [
     # observables.csv
     ("obs duplicate", _append("observables.csv", "curve_00,again,dimensionless,curve,0"), "duplicate observable_id"),
     ("obs missing unit column", _replace("observables.csv", "observable_id,label,unit", "observable_id,label,units"), "missing required column"),
+    ("obs labels with commas", lambda d: edit_text(d / "observables.csv", lambda ls: [ls[0]] + [ln.replace("Curve at", "Curve, at").replace("Scalar", "Scalar, ") for ln in ls[1:]]), "a text with a comma needs quotes"),
+    ("obs a group called all", _replace("observables.csv", ",curve,", ",all,"), "the group 'all' stands for all the observables"),
+    ("obs a group called as an observable", lambda d: edit_text(d / "observables.csv", lambda ls: [ln.replace(",scalar,", ",,").replace(",curve,", ",scalar_a,") for ln in ls]), "group name(s) 'scalar_a' are also observables without a group"),
     # parameters.yaml
+    ("parameters in latin-1", _encode("parameters.yaml", "latin-1"), "not UTF-8 text"),
     ("prior bounds", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(minimum=2.0)), "must be below maximum"),
     ("prior infinite", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(maximum=float("inf"))), "finite"),
     ("prior unknown distribution", _yaml("parameters.yaml", lambda p: p["parameters"][0]["prior"].update(distribution="beta")), "beta"),
@@ -294,6 +314,22 @@ def test_saved_tables_are_read_back_exactly(tmp_path):
         table = read_saved_table(tmp_path / "table.csv", dtype={"design_id": str})
     np.testing.assert_array_equal(table["value"].to_numpy(), values)
     assert set(table["design_id"]) == {"007"}
+
+
+def test_saved_names_are_read_back_as_they_are(tmp_path):
+    """pandas takes some words as missing values: here only an empty cell is."""
+    names = ["NA", "null", "None", "nan", "N/A", "n1"]
+    pd.DataFrame({"observable_id": names, "value": [1.0, np.nan, 3.0, 4.0, 5.0, 6.0]}).to_csv(tmp_path / "table.csv",
+                                                                                              index=False)
+    table = read_saved_table(tmp_path / "table.csv", dtype={"observable_id": str})
+    assert list(table["observable_id"]) == names
+    np.testing.assert_array_equal(table["value"].to_numpy(), [1.0, np.nan, 3.0, 4.0, 5.0, 6.0])
+
+
+def test_one_group_called_all_may_hold_every_observable(example_dir):
+    edit_text(example_dir / "observables.csv",
+              lambda lines: [lines[0]] + [ln.replace(",curve,", ",all,").replace(",scalar,", ",all,") for ln in lines[1:]])
+    assert set(_load(example_dir).observables["group"]) == {"all"}
 
 
 def test_thousands_separators_are_rejected(example_dir):

@@ -76,6 +76,8 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
          "starts (10) cannot exceed candidates (5)"),
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"window": 0}),
          "inference.settings.optimization.window"),
+        (lambda c: c["inference"]["settings"].update(optimization={"window": float("inf")}),
+         "inference.settings.optimization.window: Input should be a finite number"),
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"initial_scale": 0.6}),
          "inference.settings.optimization.initial_scale"),
         (lambda c: c["inference"]["settings"].update(initialization="optimized", optimization={"restarts": 2}),
@@ -83,11 +85,20 @@ def test_paths_resolve_relative_to_config_file(example_dir, monkeypatch, tmp_pat
         (lambda c: c["inference"]["settings"].update(on_diagnostic_flags="ignore"), "inference.settings.on_diagnostic_flags"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "walk"}]), "inference.settings.moves.0.type"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "weight": 0}]), "inference.settings.moves.0.weight"),
+        (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "weight": float("inf")}]),
+         "inference.settings.moves.0.weight: Input should be a finite number"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de", "a": 2}]), "inference.settings.moves.0.a: unknown key"),
         (lambda c: c["inference"]["settings"].update(moves=[]), "inference.settings.moves"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de"}, {"type": "de", "weight": 2}]), "appear once"),
         (lambda c: c["inference"]["settings"].update(moves=[{"type": "de_snooker"}]), "inference.settings.moves.0.type"),
         (lambda c: c["validation"].update(fraction=1.0), "validation.fraction"),
+        # Too few of something for the number that the report makes of it.
+        (lambda c: c.update(predictions={"posterior_draws": 1}), "predictions.posterior_draws: Input should be greater than or equal to 2"),
+        (lambda c: c.update(sensitivity={"samples": 16}), "sensitivity.samples: Input should be greater than or equal to 32"),
+        (lambda c: c.update(sensitivity={"draw_samples": 16}), "sensitivity.draw_samples: Input should be greater than or equal to 32"),
+        (lambda c: c.update(sensitivity={"emulator_draws": 1}), "emulator_draws must be 0 (no uncertainty bands) or at least 2"),
+        (lambda c: c["emulator"]["settings"].update(hyperparameters="averaged", averaging={"draws": 6401, "steps": 300}),
+         "draws (6401) cannot exceed the 6400 samples that a chain of 300 steps keeps"),
         (lambda c: c["likelihood"].update(measurement_covariance="full"), "inputs.measurement_covariance is not given"),
         (lambda c: c["inputs"].update(measurement_covariance="cov.csv"), "set it to 'full'"),
         (lambda c: c["run"].update(name="../escape"), "run.name"),
@@ -106,6 +117,13 @@ def test_duplicate_yaml_keys_are_rejected(example_dir):
     path = example_dir / "config.yaml"
     edit_text(path, lambda lines: [*lines, "run:", "  name: again", "  seed: 1"])
     with pytest.raises(ConfigError, match="duplicate key 'run'"):
+        load_config(path)
+
+
+def test_a_configuration_in_another_encoding_is_named(example_dir):
+    path = example_dir / "config.yaml"
+    path.write_bytes(("# par\u00e2metros\n" + path.read_text()).encode("latin-1"))
+    with pytest.raises(ConfigError, match="config.yaml: .*not UTF-8 text"):
         load_config(path)
 
 

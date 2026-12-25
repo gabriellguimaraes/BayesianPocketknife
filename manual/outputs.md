@@ -120,6 +120,6 @@ The files of `sensitivity/`, as in a run, the emulator, and `summary.md` and the
 
 | File | Content |
 | --- | --- |
-| `emulators.csv` | One row per `emulator`: `error` and `stated_error` (in units of each observable's spread), `factor_needed`; at validation points also `factor_joint`, with its 95 % interval `factor_joint_low` to `factor_joint_high`; `components`, `fit_seconds`, `predict_milliseconds`; `failed`: the reason, if it did not run |
+| `emulators.csv` | One row per `emulator`: `error` and `stated_error` (in units of each observable's spread), `factor_needed`; at validation points also `factor_joint`, with its 95 % interval `factor_joint_low` to `factor_joint_high` (0.01 or 100 is a limit of the search: the end lies there or beyond); `components`, `fit_seconds`, `predict_milliseconds`; `failed`: the reason, if it did not run |
 | `comparison.json` | The same with every emulator's full settings, and how they were judged |
 | `figures/emulators.png` | The table as a figure |

@@ -33,7 +33,7 @@ PosInt = Annotated[int, Field(ge=1)]
 
 
 class _Section(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class RunConfig(_Section):
@@ -102,6 +102,10 @@ class MultiFidelitySettings(_Section):
         return self
 
 
+#: Walkers of the chain that samples a component's hyperparameters, at least (:mod:`.averaging`).
+AVERAGING_WALKERS = 32
+
+
 class AveragingSettings(_Section):
     """How ``hyperparameters: averaged`` averages each GP over its hyperparameters."""
 
@@ -109,11 +113,20 @@ class AveragingSettings(_Section):
     #: saas: sparse axis-aligned subspaces (Eriksson and Jankowiak 2021): each parameter is taken as irrelevant to a
     #: component unless the runs show otherwise.  weak: ln(length scale) ~ N(ln 2, 1), every parameter alike.
     prior: Literal["saas", "weak"] = "saas"
-    #: Posterior draws of the hyperparameters averaged in every prediction, whose cost grows with them.
+    #: Posterior draws of the hyperparameters averaged in every prediction, whose cost grows with them; at most the
+    #: samples that the chain keeps.
     draws: Annotated[int, Field(ge=8)] = 32
     #: emcee steps of each component's chain (32 walkers, more from 14 parameters, or 6 with source runs; the first
     #: third is discarded).
     steps: Annotated[int, Field(ge=300)] = 1000
+
+    @model_validator(mode="after")
+    def _check_draws(self) -> AveragingSettings:
+        kept = (self.steps - self.steps // 3) * AVERAGING_WALKERS
+        if self.draws > kept:
+            raise ValueError(f"draws ({self.draws}) cannot exceed the {kept} samples that a chain of {self.steps} "
+                             "steps keeps")
+        return self
 
 
 class PCAGPSettings(_Section):
@@ -423,7 +436,7 @@ class ClosureConfig(_Section):
 
 
 class PredictionsConfig(_Section):
-    posterior_draws: PosInt = 500
+    posterior_draws: Annotated[int, Field(ge=2)] = 500
 
 
 class SensitivityConfig(_Section):
@@ -432,15 +445,15 @@ class SensitivityConfig(_Section):
     #: Run the analysis as a stage of `bpk run` (posterior-based constraints).
     enabled: bool = True
     #: Sobol base sample size N (a power of 2); SALib evaluates N (D + 2) points, or
-    #: N (2 D + 2) with second-order indices.
-    samples: PosInt = 4096
+    #: N (2 D + 2) with second-order indices.  With fewer than 32 the bootstrap intervals are too narrow.
+    samples: Annotated[int, Field(ge=32)] = 4096
     second_order: bool = False
     #: Bootstrap resamples for the confidence intervals of the indices.
     bootstrap: Annotated[int, Field(ge=10)] = 200
-    #: Emulator function draws for emulator-uncertainty bands of the indices (0: off), each
+    #: Emulator function draws for emulator-uncertainty bands of the indices (0: off; at least 2), each
     #: analysed with base sample size draw_samples.
     emulator_draws: NonNegInt = 0
-    draw_samples: PosInt = 256
+    draw_samples: Annotated[int, Field(ge=32)] = 256
     #: fast: linearized (Fisher-information) constraints; exact: one MCMC per left-out
     #: observable group; both.
     constraints: Literal["fast", "exact", "both"] = "fast"
@@ -456,6 +469,12 @@ class SensitivityConfig(_Section):
             value = getattr(self, name)
             if value & (value - 1):
                 raise ValueError(f"{name} = {value} must be a power of 2 (Sobol' sequences)")
+        return self
+
+    @model_validator(mode="after")
+    def _check_draws(self) -> SensitivityConfig:
+        if self.emulator_draws == 1:
+            raise ValueError("emulator_draws must be 0 (no uncertainty bands) or at least 2: one draw gives no band")
         return self
 
 

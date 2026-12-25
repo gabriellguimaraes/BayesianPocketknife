@@ -1556,7 +1556,8 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
     joint, independent = check["joint"], check["as_independent_points"]
     interval = joint["factor_interval"]
     factor = ("none (no emulator covariance along the parameter directions)" if joint["factor"] is None else
-              f"**{inflation_text(joint['factor'], '.2f')}** (95 % interval {' to '.join(interval_text(interval))})")
+              f"**{inflation_text(joint['factor'], '.2f')}** "
+              f"(95 % interval {interval_text(interval['lower'], interval['upper'])})")
     at = joint["at_applied_factor"]
     with_covariance = check["covariance_between_points"]
     lines = [

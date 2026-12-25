@@ -624,37 +624,59 @@ def test_surmise_configured_compares_with_the_other_libraries(example_dir):
     assert table["components"].nunique() == 1
 
 
-def test_nonlinear_multifidelity_is_compared_at_validation_points(tmp_path):
-    """It gives no covariance between points: every column but the joint factor."""
-    pytest.importorskip("emukit")
+def _compared_at_points(example, emulators, n=5):
+    """The comparison of ``emulators`` for an example, at n points with values that another fit predicts there."""
     from dataclasses import replace
 
     from bayesian_pocketknife.comparison import compare
     from bayesian_pocketknife.data import ValidationPoints
     from bayesian_pocketknife.runner import derive_seeds
 
-    data = (EXAMPLE.parent / "synthetic_multifidelity").resolve()
-    config = bpk.load_config(data / "config.yaml")
+    config = bpk.load_config(example / "config.yaml")
     dataset = bpk.load_dataset(config)
-    mapping = config.resolved()
-    mapping["comparison"] = {"emulators": [
-        {"name": "linear"},
-        {"name": "nonlinear", "settings": {"multifidelity": {"model": "nonlinear", "implementation": "emukit"}}}]}
-    config = config_from_mapping(mapping)
+    config = config_from_mapping({**config.resolved(), "comparison": {"emulators": emulators}})
     training = dataset.training_data()
-    n, m = 5, training.outputs.shape[1]
     rng = np.random.default_rng(0)
     lower, upper = training.design.min(axis=0), training.design.max(axis=0)
     X = lower + (upper - lower) * rng.random((n, len(lower)))
     points = ValidationPoints(ids=tuple(f"v{i}" for i in range(n)), design=X,
                               simulations=bpk.make_emulator(config.emulator.settings, seed=5).fit(training).predict(X).mean,
-                              noise_cov=np.tile(1e-6 * np.eye(m), (n, 1, 1)), info={})
+                              noise_cov=np.tile(1e-6 * np.eye(training.outputs.shape[1]), (n, 1, 1)), info={})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        table = compare(config, replace(dataset, validation_points=points), derive_seeds(1)).table.set_index("emulator")
+        return compare(config, replace(dataset, validation_points=points), derive_seeds(1))
+
+
+def test_nonlinear_multifidelity_is_compared_at_validation_points():
+    """It gives no covariance between points: every column but the joint factor."""
+    pytest.importorskip("emukit")
+    table = _compared_at_points((EXAMPLE.parent / "synthetic_multifidelity").resolve(), [
+        {"name": "linear"},
+        {"name": "nonlinear", "settings": {"multifidelity": {"model": "nonlinear", "implementation": "emukit"}}},
+    ]).table.set_index("emulator")
     assert table["failed"].isna().all()
     assert np.isfinite(table[["error", "stated_error"]].astype(float)).all().all()
     assert table.loc["linear", "factor_joint_high"] > 0 and np.isnan(table.loc["nonlinear", "factor_joint_high"])
+
+
+def test_a_comparison_at_validation_points_without_source_runs(monkeypatch, tmp_path):
+    """An emulator that needs them is named as not compared, and a limit of the factor's search is not written as a
+    factor found, neither in the table nor in the figure."""
+    from bayesian_pocketknife import report
+    from bayesian_pocketknife.comparison import plot_comparison, summary_lines
+
+    result = _compared_at_points(EXAMPLE, [{"name": "as configured"},
+                                           {"name": "with source runs", "settings": {"multifidelity": {"model": "linear"}}}])
+    table = result.table.set_index("emulator")
+    assert np.isfinite(table.loc["as configured", "factor_joint_high"])
+    assert "needs source runs" in table.loc["with source runs", "failed"]
+
+    result.table = result.table.assign(factor_needed=100.0, factor_joint=0.5, factor_joint_low=0.01, factor_joint_high=100.0)
+    assert "| at least 100 | 0.50 (<0.01 to >100) |" in "\n".join(summary_lines(result))
+    figures = []
+    monkeypatch.setattr(report, "_save", lambda figure, path: figures.append(figure))
+    plot_comparison(result, tmp_path / "emulators.png")
+    assert [t.get_text() for t in figures[0].axes[1].texts] == [">100"]
 
 
 def test_an_output_root_needs_a_configuration_file(example_dir):

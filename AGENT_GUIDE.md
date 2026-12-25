@@ -55,7 +55,8 @@ Rules for every file:
   never matters. Parameters follow `parameters.yaml`, observables follow `observables.csv`,
   and design points are sorted by `design_id` as strings.
 - CSV identifiers are read as strings (`001` keeps its zeros). They must be non-empty, unique
-  and without surrounding spaces. Values must be finite plain decimals.
+  and without surrounding spaces. Values must be finite plain decimals. A value with a comma
+  needs quotes (a row with more fields than the header is refused). CSV and YAML must be UTF-8.
 - Unknown columns (except in `observables.csv`) and unknown or duplicate YAML keys are
   rejected. YAML types are strict: `32.0` or `'32'` for an integer fails; `1e-6` is a float.
 
@@ -86,7 +87,7 @@ parameters:
 | File | Columns and rules |
 | --- | --- |
 | `design.csv` | `design_id` plus exactly one column per emulated parameter. Rejected: scale-parameter columns, constant columns, repeated rows. Points outside the prior only warn |
-| `observables.csv` | `observable_id,label,unit`, optional `group`, any extra metadata columns. `group` selects scale-parameter targets and sensitivity groups; no group means its own group |
+| `observables.csv` | `observable_id,label,unit`, optional `group`, any extra metadata columns. `group` selects scale-parameter targets and sensitivity groups; no group means its own group. `all` is not a name for a group of some observables |
 | `simulations.csv` | Long form `design_id,observable_id,value`, plus `standard_error` if and only if `training_noise` is not `deterministic` and there is no `simulation_replicates` file. Every design × observable pair exactly once. Observables constant over the design are rejected |
 | `simulation_correlation.csv` | `training_noise: correlated_standard_errors` only. `observable_id_i,observable_id_j,correlation`, every ordered pair including the diagonal (1). Add a `design_id` column for one matrix per design point (then every point is required). Symmetric and positive semidefinite |
 | `simulation_correlation.h5` | `training_noise: design_correlated_standard_errors` only. Exactly three datasets: `design_id` (n,) strings, `observable_id` (m,) strings, `factor` (n, m, r) floats; any order, every id present. Noise of value (i, l) is `factor[i, l] · ξ`, ξ ~ N(0, I_r) shared by all values. Only the directions are used; sizes come from `standard_error`. If no two design points share a (nonzero) column, the runs are treated as independent, as with per-point `correlated_standard_errors` |
@@ -194,7 +195,7 @@ closure:                       # read only by `bpk closure`
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
 | `likelihood.emulator_inflation` (`none`) | Factor on the emulator covariance. `cross_validated` uses the cross-validated factor along the parameter directions, at least 1 (needs cross-validation; closure estimates each mock emulator's own). A number ≥ 1 fixes it. Use `cross_validated` when the run warns that the errors along the parameter directions are larger than the emulator covariance, and adding design points is not possible; report results with and without. Below 10 (target) runs per emulated parameter the factor is rough, more often too large than too small, and BPK warns |
 | `closure` | `truths` (`design_points`; `validation_points` uses the `validation_*` inputs, recipe 5.6), `mocks` (min(100, design points inside the prior, or validation points)), `folds` (5), `inference` (overrides of `inference.settings` for the mocks), `on_diagnostic_flags` (`warn`; `fail` exits 3 on calibration flags), `held_out_banks` (with per-bank values: automatic; 0 uses design-point mocks; recipe 5.6) |
-| `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096, a power of 2), `emulator_draws` (0; e.g. 20 for uncertainty bands), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
+| `sensitivity` | `enabled` (true; false skips the stage in `bpk run`), `samples` (4096; a power of 2, at least 32), `emulator_draws` (0; e.g. 20 for uncertainty bands, never 1), `constraints` (`fast`, `exact` or `both`), `by_observable` (true) |
 
 ## 5. Recipes
 

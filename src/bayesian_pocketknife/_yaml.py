@@ -43,11 +43,14 @@ StrictLoader.add_implicit_resolver(
 def load_yaml(path: Path) -> Any:
     """Load a YAML file with :class:`StrictLoader`.
 
-    Raises ``yaml.YAMLError`` (with file position) on syntax errors or
-    duplicate keys; callers convert it into a domain-specific error.
+    Raises ``yaml.YAMLError`` (with file position) on syntax errors, duplicate keys or
+    text that is not UTF-8; callers convert it into a domain-specific error.
     """
-    with open(path, encoding="utf-8") as handle:
-        return yaml.load(handle, Loader=StrictLoader)  # noqa: S506 - SafeLoader subclass
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return yaml.load(handle, Loader=StrictLoader)  # noqa: S506 - SafeLoader subclass
+    except UnicodeDecodeError as error:
+        raise yaml.YAMLError(f"the file is not UTF-8 text ({error}); save it as UTF-8") from None
 
 
 def dump_yaml(data: Any, path: Path) -> None:

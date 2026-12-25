@@ -43,11 +43,10 @@ from typing import Any
 import emcee
 import numpy as np
 
+from .config import AVERAGING_WALKERS as MIN_WALKERS
 from .config import AveragingSettings
 from .errors import PocketknifeError
 
-#: Walkers of a chain; 2 (dimension + 1) where that is more, so that half of them span every direction.
-MIN_WALKERS = 32
 #: Prior variance of the normalized score's mean, integrated out.
 MEAN_VARIANCE = 1.0
 #: weak prior: mean and sd of ln(length scale).
@@ -264,7 +263,7 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         return out
 
     rng = np.random.default_rng(seed)
-    walkers = max(MIN_WALKERS, 2 * (model.dimension + 1))
+    walkers = max(MIN_WALKERS, 2 * (model.dimension + 1))  # so that half of them span every direction
     start = model.start(rng, walkers)
     sampler = emcee.EnsembleSampler(
         walkers, start.shape[1], log_posterior, vectorize=True,

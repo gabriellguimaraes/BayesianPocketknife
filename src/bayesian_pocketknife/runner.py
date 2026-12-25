@@ -1038,6 +1038,9 @@ def _extend(source: Path, nsteps: int | None, discard: int | None, progress: boo
                     raise ConfigError(f"discard ({new['discard']}) must satisfy 0 <= discard < nsteps "
                                       f"({new['nsteps']})")
                 sampling.update(new)
+                closure = resolved.get("closure", {}).get("inference", {})  # what a closure study changes in them
+                if {**new, **closure}["discard"] >= {**new, **closure}["nsteps"]:
+                    closure.update({**old, **closure})  # its chains keep the lengths they had
                 for name in ("emulator_validation", "emulator"):  # refuse now, naming this run and not its copy
                     try:
                         load_emulator(source / name)

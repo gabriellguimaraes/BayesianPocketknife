@@ -21,7 +21,7 @@ from bayesian_pocketknife.data import load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator
 from bayesian_pocketknife.jsonio import json_text
 from bayesian_pocketknife.likelihood import Problem, UniformPrior, gaussian_loglike
-from bayesian_pocketknife.report import _describe_initialization, _section_emulator, write_summary
+from bayesian_pocketknife.report import _describe_initialization, _section_emulator, markdown_table, write_summary
 from bayesian_pocketknife.runner import run_analysis
 
 from .conftest import EXAMPLE, edit_yaml
@@ -274,6 +274,12 @@ def test_json_text_writes_no_number_that_json_lacks():
     assert json.loads(text) == {"a": None, "b": [None, None, 1.5], "c": [1.0, None], "d": None, "e": [3, True],
                                 "f": "x", "g": None}
     assert json.loads(json_text({"a": object()}, default=lambda value: float("nan"))) == {"a": None}
+
+
+def test_names_stay_in_their_cell_of_a_table():
+    table = markdown_table(pd.DataFrame({"observable": ["dN/d|eta|", "<pT>"], "0.2 < |y| < 1": ["<0.01", 1.0]}))
+    assert table.splitlines() == [r"| observable | 0.2 < \|y\| < 1 |", "| --- | --- |", r"| dN/d\|eta\| | <0.01 |",
+                                  r"| \<pT> | 1 |"]
 
 
 def test_the_summary_says_when_the_emulator_covariance_is_left_out(first_run, tmp_path):

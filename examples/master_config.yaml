@@ -379,7 +379,8 @@ inference:
 
 # ============================================================================ predictions
 predictions:
-  # Posterior samples whose predictions are compared with the data in the report (figures and predictions/).
+  # Posterior samples, at least 2, whose predictions are compared with the data in the report (figures and
+  # predictions/).
   posterior_draws: 500
 
 
@@ -392,8 +393,8 @@ sensitivity:
   #   false    No. "bpk sensitivity" still works.
   enabled: true
 
-  # Which parameters drive each observable (Sobol indices): number of base samples, a power of 2. The emulator is
-  # evaluated about (parameters + 2) times as often.
+  # Which parameters drive each observable (Sobol indices): number of base samples, a power of 2 and at least 32.
+  # The emulator is evaluated about (parameters + 2) times as often.
   samples: 4096
 
   # Whether to compute the effect of each pair of parameters too.
@@ -405,10 +406,11 @@ sensitivity:
   bootstrap: 200
 
   # Repeat the indices for this many random functions that the emulator allows, to see how much its uncertainty
-  # matters. 0: do not. 20 are enough for a band. Not with backend: surmise or the nonlinear multifidelity model.
+  # matters. 0: do not. 20 are enough for a band, and 1 gives none. Not with backend: surmise or the nonlinear
+  # multifidelity model.
   emulator_draws: 0
 
-  # Base samples for each of those functions, a power of 2.
+  # Base samples for each of those functions, a power of 2 and at least 32.
   draw_samples: 256
 
   # Which observables constrain each parameter: how much wider the posterior is without each group of them.

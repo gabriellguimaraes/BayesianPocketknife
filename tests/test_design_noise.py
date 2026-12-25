@@ -20,7 +20,12 @@ from bayesian_pocketknife.data import TrainingData, load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator, ignored_noise_error
 from bayesian_pocketknife.errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning
 from bayesian_pocketknife.runner import resume_run, run_analysis
-from bayesian_pocketknife.validation import ValidationResult, cross_validate, validate_holdout
+from bayesian_pocketknife.validation import (
+    ValidationResult,
+    cross_validate,
+    cross_validated_inflation,
+    validate_holdout,
+)
 
 from .conftest import ROOT, edit_yaml
 
@@ -471,6 +476,9 @@ def test_validation_of_runs_that_share_no_noise(crn, dataset):
             assert "expected_from_target_noise" in holdout.metrics["error_vs_measurement"]
             metrics, table = cross_validate(data, _settings(mode=mode), folds=4, split_seed=1, fit_seed=2,
                                             measurement_cov=C)
+            nested = cross_validated_inflation(data, _settings(mode=mode), folds=4, split_seed=1, fit_seed=2,
+                                               measurement_cov=C)  # closure's, for each mock's emulator
+            assert nested == metrics["emulator_inflation"]["factor"]
             results.append((holdout, metrics, table))
     (a, a_cv, a_table), (b, b_cv, b_table) = results
     np.testing.assert_allclose(a.comparison_sd, b.comparison_sd, rtol=1e-4)

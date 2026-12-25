@@ -304,9 +304,6 @@ def test_a_new_burn_in_needs_no_sampling(setup):
     assert samples["step"].min() == 80
 
 
-# --------------------------------------------------------------------------- refusals
-
-
 def _copy_run(source: Path, destination: Path, **status_changes) -> Path:
     shutil.copytree(source, destination)
     if status_changes:
@@ -318,6 +315,23 @@ def _copy_run(source: Path, destination: Path, **status_changes) -> Path:
 
 INTERRUPTED = {"status": "interrupted", "failed_stage": "inference", "error": "RunInterrupted: SIGTERM received",
                "error_type": "RunInterrupted"}
+
+
+@pytest.mark.parametrize("closure, expected", [
+    ({"nsteps": 60}, {"nsteps": 60, "discard": 40}),  # with the new burn-in of 80 nothing would be left of its chains
+    ({"nsteps": 60, "thin": 2}, {"nsteps": 60, "discard": 40, "thin": 2}),
+    ({"nsteps": 100}, {"nsteps": 100}),
+    ({"nsteps": 60, "discard": 10}, {"nsteps": 60, "discard": 10}),
+])
+def test_a_longer_burn_in_leaves_the_closure_studys_chains_alone(setup, tmp_path, closure, expected):
+    source = _copy_run(setup.reference.run_dir, tmp_path / "source")
+    edit_yaml(source / "config" / "resolved.yaml", lambda c: c["closure"].update(inference=closure))
+    record = _quiet(resume_run, source, discard=80, output_root=tmp_path / "results")
+    assert record.config.inference.settings.discard == 80
+    assert load_config(record.run_dir / "config" / "resolved.yaml").closure.inference == expected
+
+
+# --------------------------------------------------------------------------- refusals
 
 
 def test_resume_refusals_leave_the_run_unchanged(setup, tmp_path):

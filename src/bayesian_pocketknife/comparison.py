@@ -194,7 +194,8 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
     rows, entries = [], []
     todo = _entries(config)
     with_source_run = None  # validation points on whose source runs some of the emulators are trained
-    if points is not None and any(s is not None and s.multifidelity is not None for _, s, _ in todo):
+    if points is not None and dataset.source_design is not None and any(
+            s is not None and s.multifidelity is not None for _, s, _ in todo):
         with_source_run = nested_fraction(points.design, dataset.source_design)[0]
         if with_source_run and config.validation.source_counterparts == "drop":
             warnings.warn(
@@ -261,6 +262,7 @@ def plot_comparison(result: EmulatorComparison, path: Path) -> str:
     import matplotlib.pyplot as plt
 
     from .report import _save
+    from .validation import short_inflation_text
 
     table = result.table[result.table["failed"].isna()].reset_index(drop=True)
     y = np.arange(len(table))
@@ -278,8 +280,8 @@ def plot_comparison(result: EmulatorComparison, path: Path) -> str:
     right.plot(factor, y, "o", color="#257de0", ms=8, mec="white")
     for i, value in enumerate(factor):
         if np.isfinite(value):
-            right.annotate(f"{value:.2g}", (value, i), xytext=(0, 7), textcoords="offset points", fontsize=8,
-                           color="0.25", ha="center")
+            right.annotate(short_inflation_text(value, ".2g"), (value, i), xytext=(0, 7), textcoords="offset points",
+                           fontsize=8, color="0.25", ha="center")
     right.set_xscale("log")
     known = factor[np.isfinite(factor)]
     if len(known):
@@ -298,7 +300,7 @@ def plot_comparison(result: EmulatorComparison, path: Path) -> str:
 
 def summary_lines(result: EmulatorComparison) -> list[str]:
     from .report import markdown_table
-    from .validation import inflation_text
+    from .validation import inflation_text, interval_text
 
     info = result.info
     if info["judged_by"] == "validation_points":
@@ -319,7 +321,8 @@ def summary_lines(result: EmulatorComparison) -> list[str]:
         if info["judged_by"] == "validation_points":
             row["factor needed, jointly (95 % interval)"] = (
                 "no covariance between points" if pd.isna(r["factor_joint"]) else
-                f"{inflation_text(r['factor_joint'], '.2f')} ({r['factor_joint_low']:.2f} to {r['factor_joint_high']:.2f})")
+                f"{inflation_text(r['factor_joint'], '.2f')} "
+                f"({interval_text(r['factor_joint_low'], r['factor_joint_high'])})")
         rows.append({**row, "components": int(r["components"]), "fit (s)": f"{r['fit_seconds']:.2g}",
                      "prediction (ms)": f"{r['predict_milliseconds']:.2g}"})
     lines = [how, "", markdown_table(pd.DataFrame(rows)), "",

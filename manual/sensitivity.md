@@ -28,6 +28,8 @@ Sobol indices answer this:
 - **Emulator uncertainty.** With `emulator_draws: 20`, the indices are recomputed on joint
   draws of the emulator's GP functions, giving emulator-uncertainty bands. This costs about
   10 s per 20 draws at 2,000 points on TRENTo.
+- **How many samples.** The default of 4096 (`samples`) makes the indices' own error small. With fewer
+  than 32 the confidence intervals are too narrow, so BPK refuses that.
 
 ## Which observables constrain which parameters?
 
@@ -81,7 +83,8 @@ The files are in `sensitivity/` ([Outputs](outputs.md#sensitivity)), and the fig
   the observables, with bootstrap bands), `sensitivity_constraints_observables.png` and
   `sensitivity_derivatives.png` (the responses).
 
-Observables without a `group` count as their own group.
+Observables without a `group` count as their own group. `all` stands for all the observables, so no group
+of some of them can have that name.
 
 - **In `bpk run` the stage is best effort.** If it fails, the run still completes with a
   warning, and `bpk sensitivity --run` can retry it.

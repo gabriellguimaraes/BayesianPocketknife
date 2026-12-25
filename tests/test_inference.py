@@ -16,6 +16,7 @@ from bayesian_pocketknife.inference import (
     OptimizedStart,
     SamplerResult,
     _peaks,
+    build_moves,
     emcee_diagnostics,
     optimized_start,
     run_emcee,
@@ -513,6 +514,11 @@ def test_move_mixture_is_reproducible(linear_reference):
     runs = [run_emcee(problem, nwalkers=8, nsteps=200, discard=50, init_seed=4, sampler_seed=5,
                       moves=[("stretch", 0.5), ("de", 0.5)]) for _ in range(2)]
     np.testing.assert_array_equal(runs[0].chain, runs[1].chain)
+
+
+def test_move_weights_are_relative_whatever_their_size():
+    _, info = build_moves([("stretch", 1.5e308), ("de", 0.5e308)])  # their sum is beyond a float
+    assert [m["probability"] for m in info] == [0.75, 0.25]
 
 
 @pytest.mark.parametrize("moves, nwalkers, message", [

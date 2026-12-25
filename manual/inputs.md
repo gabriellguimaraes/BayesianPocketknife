@@ -4,6 +4,10 @@ A configuration names its input files under `inputs`. The paths are relative to 
 file, and the files can have any name. Tables are joined by identifier, so their row order does not
 matter: parameters follow the order of `parameters.yaml`, and observables that of `observables.csv`.
 
+CSV files start with the column names, have commas between the columns and write numbers with a decimal
+point. A text with a comma in it, such as a label, needs quotes: `"Yield, 0-5 %"`. CSV and YAML files must
+be UTF-8 text.
+
 `bpk validate config.yaml` checks all files and writes nothing.
 
 ## Needed in every analysis

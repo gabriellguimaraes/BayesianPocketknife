@@ -442,11 +442,15 @@ def inflation_text(factor: float | None, spec: str = ".3g") -> str:
     return f"{factor:{spec}}" if prefix is None else f"{prefix}{factor:g}"
 
 
-def interval_text(interval: Mapping[str, Any]) -> tuple[str, str]:
-    """The ends of :func:`factor_interval` for a report; an end at a search limit is '<0.01' or '>100'."""
-    return tuple(f"{interval[end]:.2f}" if not interval[f"{end}_at_bracket_edge"] else
-                 ("<" if inflation_limit(interval[end]) == "lower" else ">") + f"{interval[end]:g}"
-                 for end in ("lower", "upper"))
+def short_inflation_text(factor: float, spec: str = ".2f") -> str:
+    """As :func:`inflation_text`, for a figure or the end of an interval: a search limit is '>100' or '<0.01'."""
+    prefix = {"lower": "<", "upper": ">"}.get(inflation_limit(factor))
+    return f"{factor:{spec}}" if prefix is None else f"{prefix}{factor:g}"
+
+
+def interval_text(lower: float, upper: float) -> str:
+    """The interval of :func:`factor_interval` for a report."""
+    return f"{short_inflation_text(lower)} to {short_inflation_text(upper)}"
 
 
 def inflation_estimate(terms: Sequence[DirectionTerms], term_folds: np.ndarray, measurement_cov: np.ndarray,
@@ -837,10 +841,10 @@ def _inflation_metrics(terms, term_folds, C, folds, emulator_uncertainty, inflat
 def cross_validated_inflation(training: TrainingData, settings: PCAGPSettings, folds: int, split_seed: int,
                               fit_seed: int, measurement_cov: np.ndarray,
                               scale_powers: Mapping[str, np.ndarray] | None = None) -> float | None:
-    """The cross-validated inflation factor alone (no other check, no warnings): closure's nested estimate
+    """The factor of :func:`cross_validate` alone (no other check, no warnings): closure's nested estimate
     for each mock emulator, from that emulator's own training points."""
-    _, terms, _, _, _ = _cross_validation_pass(training, settings, folds, split_seed, fit_seed, measurement_cov,
-                                            True, dict(scale_powers or {}))
+    _, terms, _, _, _ = _cross_validation_pass(_with_noise_as_treated(training, settings), settings, folds, split_seed,
+                                               fit_seed, measurement_cov, True, dict(scale_powers or {}))
     return solve_inflation(terms, measurement_cov)
 
 
@@ -941,9 +945,8 @@ def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_fa
     if interval is not None and (too_small or too_large):
         flags.append(
             f"validation points: the emulator's errors along the parameter directions need a factor of "
-            f"{inflation_text(factor, '.2f')} (95 % interval {' to '.join(interval_text(interval))}) on its "
-            f"covariance, but the likelihood "
-            f"applies {applied_factor:.3g}: posteriors are likely "
+            f"{inflation_text(factor, '.2f')} (95 % interval {interval_text(interval['lower'], interval['upper'])}) "
+            f"on its covariance, but the likelihood applies {applied_factor:.3g}: posteriors are likely "
             + ("wider than needed" if not too_small else "overconfident (see likelihood.emulator_inflation)"
                if applied_factor > 0 else "overconfident (set likelihood.emulator_uncertainty: true)")
         )

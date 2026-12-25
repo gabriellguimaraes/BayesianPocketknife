@@ -50,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 from .config import Config, SensitivityConfig, load_config
+from .data import ALL_OBSERVABLES as ALL
 from .data import Dataset, load_dataset, read_saved_table
 from .errors import ConfigError, PocketknifeWarning
 from .jsonio import json_text
@@ -58,7 +59,8 @@ logger = logging.getLogger("bayesian_pocketknife")
 
 #: Central finite-difference step for the Jacobian, relative to each parameter's range.
 FD_STEP = 1e-4
-ALL = "all"
+_EXACT_NEEDS_POSTERIOR = ("exact constraints rerun the inference and need a posterior: use them in `bpk run` or with "
+                          "`bpk sensitivity --run <run directory>`")
 
 
 # --------------------------------------------------------------------------- helpers
@@ -569,8 +571,7 @@ def analyse(
         exact = settings.constraints in ("exact", "both")
     if exact and samples is None:
         if requested:
-            raise ConfigError("exact constraints rerun the inference and need a posterior: use them in `bpk run` "
-                              "or with `bpk sensitivity --run <run directory>`")
+            raise ConfigError(_EXACT_NEEDS_POSTERIOR)
         warnings.warn(f"sensitivity.constraints is {settings.constraints!r}, but exact constraints need a posterior; "
                       "this prior-based analysis computes the linearized constraints only", PocketknifeWarning,
                       stacklevel=2)
@@ -1029,6 +1030,8 @@ def run_sensitivity(
 
     if (config is None) == (run_dir is None):
         raise ConfigError("give either a configuration or --run <run directory>")
+    if exact and run_dir is None:
+        raise ConfigError(_EXACT_NEEDS_POSTERIOR)
     SensitivityRecord = _sensitivity_record_class()
     started = _now()
     with warnings.catch_warnings(record=True) as caught:

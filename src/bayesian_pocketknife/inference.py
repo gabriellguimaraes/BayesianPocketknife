@@ -608,7 +608,8 @@ def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[d
     weights = np.array([float(w) for _, w in moves])
     if not np.all(np.isfinite(weights) & (weights > 0)):
         raise PocketknifeError("move weights must be finite and positive")
-    probabilities = weights / weights.sum()
+    probabilities = weights / weights.max()  # first, as the sum of very large ones overflows
+    probabilities /= probabilities.sum()
     built = [(MOVES[t][1](), float(p)) for t, p in zip(types, probabilities)]
     info = [{"type": t, "probability": float(p), "emcee": MOVES[t][0]} for t, p in zip(types, probabilities)]
     return built, info
