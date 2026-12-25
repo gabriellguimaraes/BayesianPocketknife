@@ -38,6 +38,8 @@ What they check:
 - **Repeating and resuming:** a repeated, resumed or extended run equals an uninterrupted one bit for bit.
 - **Documentation:** links, configuration snippets, the listed output files and the Python examples. The master
   configuration is compared with the code, so it is complete.
+- **Compatibility:** everything that version 1.0 promised is still there, and its stored configurations still give the
+  same results.
 
 ## Structure
 
@@ -59,5 +61,8 @@ The code is in `src/bayesian_pocketknife`:
 - A new option goes into `config.py` and, explained, into `examples/master_config.yaml`; a test fails otherwise.
 - Changes that users notice go into `CHANGELOG.md`.
 - What the [README promises](../README.md#compatibility) must keep working: configurations, defaults, commands,
-  documented outputs and Python names. `tests/test_documentation.py` lists the files, columns and keys: add to the
-  list, but do not remove or rename anything in it.
+  documented outputs and Python names. [`tests/compatibility`](../tests/compatibility/README.md) stores the promises
+  of each version, with configurations and their results. Later versions are tested against them, so the folder of a
+  released version never changes. A version that adds something gets a folder of its own.
+- New output files, columns and keys go into the lists in `tests/test_documentation.py` and on the page
+  [Outputs](outputs.md).

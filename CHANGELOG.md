@@ -22,6 +22,7 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
 - `bpk.SamplerResult`: what the result of every sampler has, so that code need not depend on emcee.
 - Tested on Python 3.10 to 3.14, with the oldest and the newest versions of the libraries. The oldest scikit-learn is
   1.4.2, matplotlib 3.8.4 and corner 2.2.1.
+- Every later version is tested with [stored configurations](tests/compatibility/README.md) of this one.
 
 **Changed**
 - The mean acceptance is flagged below 0.02 instead of 0.1, which was a false alarm for healthy chains with

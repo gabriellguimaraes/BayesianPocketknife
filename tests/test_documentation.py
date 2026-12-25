@@ -29,7 +29,7 @@ from .conftest import EXAMPLE, ROOT, edit_yaml
 
 MANUAL = sorted((ROOT / "manual").glob("*.md"))
 PAGES = [ROOT / "README.md", ROOT / "CHANGELOG.md", ROOT / "AGENT_GUIDE.md", *MANUAL,
-         *sorted((ROOT / "examples").glob("*/README.md"))]
+         *sorted((ROOT / "examples").glob("*/README.md")), ROOT / "tests" / "compatibility" / "README.md"]
 
 
 def name(path: Path) -> str:
@@ -140,11 +140,16 @@ def test_the_commands_shown_are_valid():
 # --------------------------------------------------------------------------- Python
 
 
-def test_python_functions_have_the_documented_arguments():
+def documented_functions() -> dict[str, str]:
+    """The commands as functions, with their arguments as documented."""
     text = (ROOT / "manual" / "python_api.md").read_text(encoding="utf-8")
-    documented = re.findall(r"^\| `(\w+)\((.*?)\)` \|", text[:text.index("## Step by step")], re.M)
+    return dict(re.findall(r"^\| `(\w+)\((.*?)\)` \|", text[:text.index("## Step by step")], re.M))
+
+
+def test_python_functions_have_the_documented_arguments():
+    documented = documented_functions()
     assert len(documented) == 6
-    for function, arguments in documented:
+    for function, arguments in documented.items():
         signature = [f"{p.name}" + ("" if p.default is p.empty else f"={p.default!r}")
                      for p in inspect.signature(getattr(bpk, function)).parameters.values()]
         assert ", ".join(signature) == arguments, function
@@ -205,12 +210,22 @@ def test_noise_files_written_as_documented(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- outputs
 
 QUANTILES = ["q025", "q050", "q160", "q500", "q840", "q950", "q975"]
-#: The files, columns and keys (dotted) that every 1.x version writes.  Add to this list, never remove or rename.
-RUN = {
+#: The files, columns and keys (dotted; <name>: one per parameter) that every 1.x version writes.  Add to these lists,
+#: never remove or rename.
+COMMON = {
     "status.json": ["status", "failed_stage", "error", "warnings", "timings_seconds"],
     "summary.md": [],
     "run.log": [],
-    "inference/posterior_samples.csv": ["theta_1", "log_prob", "log_likelihood", "step", "walker"],
+    "figures/": [],
+    "config/original.yaml": [],
+    "config/resolved.yaml": [],
+    "inputs/": [],
+    "data/ordering.json": ["parameters", "observables", "design_ids"],
+    "data/observables.csv": [],
+    "provenance.json": ["inputs", "packages", "seeds", "command", "python", "platform"],
+}
+RUN = {
+    "inference/posterior_samples.csv": ["<name>", "log_prob", "log_likelihood", "step", "walker"],
     "inference/posterior_summary.csv": ["parameter", "mean", "sd", *QUANTILES, "truth", "truth_percentile",
                                         "truth_in_68", "truth_in_95"],
     "inference/diagnostics.json": ["flags", "effective_sample_size", "autocorrelation_time", "acceptance_fraction",
@@ -237,13 +252,6 @@ RUN = {
     "validation/metrics_by_observable.csv": ["observable_id", "rmse", "rmse_over_training_sd",
                                              "rmse_over_measurement_sd", "mean_predicted_sd", "rms_z"],
     "validation/cross_validation.csv": ["design_id", "fold", "likelihood_chi2_per_observable"],
-    "figures/": [],
-    "config/original.yaml": [],
-    "config/resolved.yaml": [],
-    "inputs/": [],
-    "data/ordering.json": ["parameters", "observables", "design_ids"],
-    "data/observables.csv": [],
-    "provenance.json": ["inputs", "packages", "seeds", "command", "python", "platform"],
 }
 SENSITIVITY = {
     "sensitivity/sobol_indices.csv": ["kind", "output", "parameter", "S1", "ST", "S1_conf", "ST_conf", "S1_draws_low",
@@ -257,8 +265,9 @@ SENSITIVITY = {
 CLOSURE = {
     "closure/calibration.json": ["quantities", "binomial_band_95", "n_mocks", "effective_mocks",
                                  "mocks_with_sampler_flags", "flags", "linear"],
-    "closure/mocks.csv": ["mock", "design_id", "fold", "hpd_level", "prior_weight", "emulator_inflation", "n_flags",
-                          "flags", "tau_max", "walker_gap_max", "acceptance_mean"],
+    "closure/mocks.csv": ["mock", "design_id", "fold", "truth_<name>", "mean_<name>", "sd_<name>", "quantile_<name>",
+                          "hpd_level", "prior_weight", "emulator_inflation", "n_flags", "flags", "tau_max",
+                          "walker_gap_max", "acceptance_mean"],
     "closure/folds.csv": ["design_id", "fold", "inside_prior", "mock"],
 }
 #: Written only with an option; the tests of that option read them.
@@ -272,6 +281,13 @@ COMPARISON = {
                       "factor_joint_high", "components", "fit_seconds", "predict_milliseconds", "failed"],
     "comparison.json": [],
     "figures/emulators.png": [],
+}
+#: By command; the lists of a run also hold for `bpk resume`.
+OUTPUTS = {
+    "run": {**COMMON, **RUN, **SENSITIVITY},
+    "closure": {**COMMON, **CLOSURE, **CONDITIONAL},
+    "sensitivity": {**COMMON, "emulator/": [], **SENSITIVITY},
+    "compare-emulators": {**COMMON, **COMPARISON},
 }
 
 
@@ -294,20 +310,25 @@ def names_in(path: Path) -> set[str]:
 
 
 def missing(run_dir: Path, promised: dict[str, list[str]]) -> list[str]:
+    """The promised files, columns and keys that a run directory does not have."""
+    parameters = json.loads((run_dir / "data" / "ordering.json").read_text())["parameters"]
     out = [file for file in promised if not (run_dir / file).exists()]
-    return out + [f"{file}: {n}" for file, names in promised.items() if names and file not in out
-                  for n in names if n not in names_in(run_dir / file)]
+    for file, names in promised.items():
+        if names and file not in out:
+            found = names_in(run_dir / file)
+            out += [f"{file}: {n}" for n in names if not {n.replace("<name>", p) for p in parameters} <= found]
+    return out
 
 
 def test_the_documented_outputs_are_the_promised_ones():
     text = (ROOT / "manual" / "outputs.md").read_text(encoding="utf-8")
-    promised = {**RUN, **SENSITIVITY, **CLOSURE, **CONDITIONAL, **COMPARISON}
+    promised = {file: names for files in OUTPUTS.values() for file, names in files.items()}
     in_tables = {n for cell in re.findall(r"^\| ([^|]*) \|", text, re.M) for n in re.findall(r"`([^`]+)`", cell)
                  if re.search(r"/$|\.\w+$", n) and not n.startswith(("<", "bpk", *promised["validation/metrics.json"]))}
     assert in_tables == set(promised)
     code = set(re.findall(r"`([^`]+)`", text))
     undocumented = [f"{file}: {n}" for file, names in promised.items() for n in names
-                    if n not in code and n != "theta_1"]
+                    if n not in code and n != "<name>"]
     assert not undocumented
 
 
@@ -325,15 +346,14 @@ def finished(small):
 @pytest.mark.slow
 def test_a_run_writes_the_promised_outputs(finished):
     record, study, comparison = finished
-    assert missing(record.run_dir, {**RUN, **SENSITIVITY}) == []
-    columns = [f"{c}_{p}" for c in ("truth", "mean", "sd", "quantile") for p in record.dataset.parameter_names]
-    assert missing(study.run_dir, {**CLOSURE, "closure/mocks.csv": CLOSURE["closure/mocks.csv"] + columns}) == []
+    assert missing(record.run_dir, OUTPUTS["run"]) == []
+    assert missing(study.run_dir, OUTPUTS["closure"]) == list(CONDITIONAL)
     quantities = json.loads((study.run_dir / "closure" / "calibration.json").read_text())["quantities"]
     assert set(quantities) == {*record.dataset.parameter_names, "joint"}
     for quantity, entry in quantities.items():
         assert {"coverage", "uniformity_p_value", "verdict"} <= set(entry)
         assert quantity == "joint" or "mean_standardized_bias" in entry
-    assert missing(comparison.run_dir, COMPARISON) == []
+    assert missing(comparison.run_dir, OUTPUTS["compare-emulators"]) == []
 
 
 @pytest.mark.slow

@@ -1,0 +1,142 @@
+{
+  "defaults": {
+    "bpk validate defaults.yaml": {
+      "exit": 0
+    },
+    "bpk run defaults.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35833, 0.020779], "theta_2": [1.2268, 0.069873]}
+    },
+    "bpk resume RUN --nsteps 1500 --discard 300 --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35842, 0.021116], "theta_2": [1.2253, 0.070265]}
+    },
+    "bpk sensitivity --run RUN --exact --output-root OUT": {
+      "exit": 0,
+      "absent": ["emulator/", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"]
+    }
+  },
+  "exact_runs": {
+    "bpk run exact_runs.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": [],
+      "posterior": {"theta_1": [0.31906, 0.025499], "theta_2": [1.151, 0.065201], "norm": [1.0691, 0.035594]}
+    },
+    "bpk closure exact_runs.yaml --mocks 3 --jobs 2 --output-root OUT": {
+      "exit": 0,
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"]
+    },
+    "bpk compare-emulators exact_runs.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": []
+    }
+  },
+  "independent_errors": {
+    "bpk run independent_errors.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "validation/cross_validation.csv", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/derivatives.csv", "sensitivity/observables.csv", "sensitivity/sobol_bounds.csv", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.likelihood_chi2_per_observable", "validation/metrics.json: cross_validation.excess_z", "validation/metrics.json: cross_validation.emulator_inflation.factor", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "validation/metrics.json: cross_validation.emulator_inflation.applied"],
+      "posterior": {"theta_1": [0.36016, 0.060291], "theta_2": [1.175, 0.11178]}
+    },
+    "bpk sensitivity independent_errors.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"]
+    }
+  },
+  "correlated_errors": {
+    "bpk run correlated_errors.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.39131, 0.095996], "theta_2": [1.2481, 0.1238]}
+    },
+    "bpk closure correlated_errors.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/ignored_shared_noise_error.json"]
+    }
+  },
+  "shared_noise_factor": {
+    "bpk run shared_noise_factor.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35463, 0.018804], "theta_2": [1.172, 0.052732]}
+    },
+    "bpk closure shared_noise_factor.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/emulator_inflation.json"]
+    }
+  },
+  "shared_noise_banks": {
+    "bpk run shared_noise_banks.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.34362, 0.034286], "theta_2": [1.2071, 0.077264]}
+    },
+    "bpk closure shared_noise_banks.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["closure/folds.csv", "closure/held_out_banks.json", "closure/emulator_inflation.json", "closure/ignored_shared_noise_error.json"]
+    }
+  },
+  "source_runs": {
+    "bpk run source_runs.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.36119, 0.026846], "theta_2": [1.2335, 0.087503]}
+    }
+  },
+  "source_runs_shared_noise": {
+    "bpk run source_runs_shared_noise.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.34137, 0.026667], "theta_2": [1.2496, 0.080677]}
+    }
+  },
+  "too_short": {
+    "bpk run too_short.yaml --output-root OUT": {
+      "exit": 3,
+      "absent": ["inference/extrapolation.json", "inference/closure.json", "predictions/posterior_predictive.csv", "predictions/posterior_predictive_draws.npz", "validation/cross_validation.csv", "sensitivity/sobol_indices.csv", "sensitivity/constraints.csv", "sensitivity/derivatives.csv", "sensitivity/observables.csv", "sensitivity/sobol_bounds.csv", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "validation/metrics.json: cross_validation.likelihood_chi2_per_observable", "validation/metrics.json: cross_validation.excess_z", "validation/metrics.json: cross_validation.emulator_inflation.factor", "validation/metrics.json: cross_validation.emulator_inflation.factor_se", "validation/metrics.json: cross_validation.emulator_inflation.applied"]
+    },
+    "bpk closure too_short.yaml --output-root OUT": {
+      "exit": 3,
+      "absent": ["closure/validation_check.json", "closure/validation_points.csv", "closure/held_out_banks.json", "closure/emulator_inflation.json", "closure/ignored_shared_noise_error.json"]
+    },
+    "bpk validate no_such_file.yaml": {
+      "exit": 2
+    }
+  },
+  "gpy": {
+    "bpk run gpy.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35818, 0.022158], "theta_2": [1.2263, 0.070076]}
+    }
+  },
+  "surmise_pcsk": {
+    "bpk run surmise_pcsk.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.37119, 0.045491], "theta_2": [1.2117, 0.076855]}
+    }
+  },
+  "surmise_pcgp": {
+    "bpk run surmise_pcgp.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.38419, 0.053688], "theta_2": [1.2324, 0.085025]}
+    }
+  },
+  "emukit_linear": {
+    "bpk run emukit_linear.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35615, 0.018623], "theta_2": [1.2172, 0.068303]}
+    }
+  },
+  "emukit_nonlinear": {
+    "bpk run emukit_nonlinear.yaml --output-root OUT": {
+      "exit": 0,
+      "absent": ["inference/closure.json", "inference/posterior_summary.csv: truth", "inference/posterior_summary.csv: truth_percentile", "inference/posterior_summary.csv: truth_in_68", "inference/posterior_summary.csv: truth_in_95", "sensitivity/sobol_indices.csv: S1_draws_low", "sensitivity/sobol_indices.csv: S1_draws_high", "sensitivity/sobol_indices.csv: ST_draws_low", "sensitivity/sobol_indices.csv: ST_draws_high"],
+      "posterior": {"theta_1": [0.35788, 0.018977], "theta_2": [1.2163, 0.068921]}
+    }
+  }
+}

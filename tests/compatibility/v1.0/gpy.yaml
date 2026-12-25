@@ -1,0 +1,17 @@
+# The emulator fitted by GPy.
+schema_version: 1
+run: {name: gpy, seed: 17}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations.csv
+  measurements: inputs/measurements.csv
+emulator:
+  backend: gpy
+  settings: {pca_components: 3, optimizer_restarts: 1}
+validation: {fraction: 0.2, seed: 18}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
+inference:
+  settings: {nwalkers: 16, nsteps: 600, discard: 100, optimization: {candidates: 64, starts: 2}}
+sensitivity: {samples: 64, bootstrap: 10}

@@ -1,0 +1,26 @@
+# Runs whose errors are correlated between the observables, with a matrix per run. The emulator is the one without the
+# held-out runs, and the cross-validation corrects its covariance.
+schema_version: 1
+run: {name: correlated_errors, seed: 7}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations_noisy.csv
+  simulation_correlation: inputs/correlation_per_run.csv
+  measurements: inputs/measurements.csv
+emulator:
+  settings:
+    output_scaling: standard
+    pca_components: 3
+    optimizer_restarts: 1
+    training_noise: correlated_standard_errors
+    hyperparameters: optimized
+validation: {fraction: 0.2, seed: 8, refit_on_all_data: false, cross_validation_folds: 4}
+likelihood:
+  measurement_covariance: diagonal_from_standard_errors
+  emulator_inflation: cross_validated
+inference:
+  settings: {nwalkers: 16, nsteps: 1000, discard: 200}
+sensitivity: {samples: 64, bootstrap: 10, constraints: exact, second_order: false, by_observable: true}
+closure: {mocks: 2, folds: 2, inference: {nsteps: 400, discard: 100}}

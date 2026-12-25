@@ -124,19 +124,24 @@ def choices(annotation: Any) -> list[str | bool]:
     return [value for inner in get_args(annotation) for value in choices(inner)]
 
 
-def limits(field: FieldInfo) -> list[str]:
-    """How an explanation words the limits of a field's numbers (those of a count, 0 or 1, are not needed)."""
+def constraints(field: FieldInfo) -> list[Any]:
+    """The limits of a field's numbers and lengths, also those inside its type."""
 
-    def constraints(annotation):
+    def inside(annotation):
         inner = get_args(annotation)
         if get_origin(annotation) is Annotated:
             for extra in inner[1:]:
                 yield from extra.metadata if isinstance(extra, FieldInfo) else [extra]
         for arg in inner[:1] if get_origin(annotation) is Annotated else inner:
-            yield from constraints(arg)
+            yield from inside(arg)
 
+    return [*field.metadata, *inside(field.annotation)]
+
+
+def limits(field: FieldInfo) -> list[str]:
+    """How an explanation words the limits of a field's numbers (those of a count, 0 or 1, are not needed)."""
     words = []
-    for limit in [*field.metadata, *constraints(field.annotation)]:
+    for limit in constraints(field):
         if isinstance(limit, annotated_types.Ge) and (limit.ge > 1 or isinstance(limit.ge, float)):
             words.append(f"at least {limit.ge:g}")
         elif isinstance(limit, annotated_types.Gt):
@@ -157,6 +162,25 @@ def options(model: type[BaseModel], prefix: str = "") -> list[tuple[str, FieldIn
         out.append((prefix + name, field))
         for inner in models(field.annotation):
             out += options(inner, f"{prefix}{name}.")
+    return out
+
+
+def configuration_options() -> dict[str, FieldInfo]:
+    """Every option of a configuration, with the emulator settings of BPK's own emulator."""
+    out = {path: field for path, field in options(Config) if not path.startswith("emulator.")}
+    out.update(options(EmulatorConfig, "emulator."))
+    # The schema has a class per library.
+    out["emulator.backend"] = FieldInfo.from_annotated_attribute(Literal[tuple(SETTINGS_CLASSES)], "sklearn")
+    return out
+
+
+def parameter_file_options() -> dict[str, FieldInfo]:
+    """Every option of a parameter file, with the shape of the prior in the names of its options."""
+    out, shape = {}, ""
+    for path, field in options(_ParameterFile):  # three priors, which share option names
+        if path == "parameters.prior.distribution":
+            shape, = get_args(field.annotation)
+        out[path.replace("prior.", f"prior({shape}).")] = field
     return out
 
 
@@ -202,11 +226,7 @@ def test_the_master_configuration_is_valid():
 
 def test_every_option_of_the_configuration_is_explained():
     found = shown(CONFIG)
-    expected = {path: field for path, field in options(Config) if not path.startswith("emulator.")}
-    expected.update(options(EmulatorConfig, "emulator."))
-    # The schema has a class per library.
-    expected["emulator.backend"] = FieldInfo.from_annotated_attribute(Literal[tuple(SETTINGS_CLASSES)], "sklearn")
-    check_explained(list(expected.items()), [option for option in found if option.off != "emulator"])
+    check_explained(list(configuration_options().items()), [option for option in found if option.off != "emulator"])
 
     # surmise's settings
     surmise = [o for o in found if o.off == "emulator" and o.path.startswith("emulator.settings.")]

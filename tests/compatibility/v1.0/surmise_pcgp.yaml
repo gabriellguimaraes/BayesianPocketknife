@@ -1,0 +1,25 @@
+# surmise's emulator for exact runs, used for noisy ones.
+schema_version: 1
+run: {name: surmise_pcgp, seed: 21}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations_noisy.csv
+  measurements: inputs/measurements.csv
+emulator:
+  backend: surmise
+  method: pca_gp
+  settings:
+    method: PCGP
+    pca_components: auto
+    training_noise: independent_standard_errors
+    ignore_training_noise: true
+    truncation_error: library
+    input_scaling: training_bounds
+    kernel: matern52
+validation: {fraction: 0.2, seed: 18}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
+inference:
+  settings: {nwalkers: 16, nsteps: 600, discard: 100, optimization: {candidates: 64, starts: 2}}
+sensitivity: {samples: 64, bootstrap: 10}

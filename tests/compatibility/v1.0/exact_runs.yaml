@@ -1,0 +1,74 @@
+# Every option for exact runs, most of them not at their default: priors of three shapes, a scale parameter, correlated
+# measurement errors, averaged hyperparameters.
+schema_version: 1
+run: {name: exact_runs, seed: 3, output_root: results}
+inputs:
+  parameters: inputs/parameters_scaled.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations.csv
+  measurements: inputs/measurements_full.csv
+  measurement_covariance: inputs/measurement_covariance.csv
+  truth: inputs/truth_scaled.yaml
+emulator:
+  backend: sklearn
+  method: pca_gp
+  settings:
+    input_scaling: training_bounds
+    output_scaling: measurement_sd
+    pca_components: 3
+    kernel: matern52
+    training_noise: deterministic
+    truncation_error: training_residual
+    jitter: 1.0e-7
+    hyperparameters: averaged
+    averaging: {prior: saas, draws: 24, steps: 1000}
+validation:
+  method: holdout
+  fraction: 0.25
+  seed: 4
+  refit_on_all_data: true
+  cross_validation_folds: 2
+likelihood:
+  family: gaussian
+  measurement_covariance: full
+  emulator_uncertainty: true
+  emulator_inflation: 1.5
+  discrepancy: none
+inference:
+  engine: direct
+  sampler: emcee
+  settings:
+    nwalkers: 32
+    nsteps: 2000
+    discard: 400
+    thin: 2
+    initialization: optimized
+    optimization: {candidates: 256, starts: 4, window: 15.0, initial_scale: 0.05}
+    on_diagnostic_flags: fail
+    moves:
+      - {type: de, weight: 0.8}
+      - {type: stretch, weight: 0.2}
+predictions: {posterior_draws: 100}
+sensitivity:
+  enabled: true
+  samples: 64
+  second_order: true
+  bootstrap: 10
+  emulator_draws: 4
+  draw_samples: 32
+  constraints: both
+  constraint_points: 10
+  by_observable: false
+closure:
+  truths: design_points
+  mocks: 4
+  folds: 2
+  inference: {nsteps: 400, discard: 100, thin: 1}
+  on_diagnostic_flags: warn
+comparison:
+  emulators:
+    - {name: as configured}
+    - {name: two components, backend: sklearn, settings: {pca_components: 2, hyperparameters: optimized}}
+    - {name: GPy, backend: gpy, settings: {optimizer_restarts: 1}}
+    - {name: surmise, backend: surmise, settings: {method: PCGP}}

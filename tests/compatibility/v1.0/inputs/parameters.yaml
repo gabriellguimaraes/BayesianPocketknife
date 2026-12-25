@@ -1,0 +1,6 @@
+schema_version: 1
+parameters:
+  - name: theta_1
+    prior: {distribution: uniform, minimum: 0, maximum: 1}
+  - name: theta_2
+    prior: {distribution: uniform, minimum: 0, maximum: 2}

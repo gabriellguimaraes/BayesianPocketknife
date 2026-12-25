@@ -1,0 +1,24 @@
+# Runs of a cheaper model, and errors correlated between the observables.
+schema_version: 1
+run: {name: source_runs, seed: 13}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations_noisy.csv
+  simulation_correlation: inputs/correlation_per_run.csv
+  source_design: inputs/source_design.csv
+  source_simulations: inputs/source_simulations_noisy.csv
+  source_simulation_correlation: inputs/source_correlation.csv
+  measurements: inputs/measurements.csv
+emulator:
+  settings:
+    pca_components: 3
+    optimizer_restarts: 1
+    training_noise: correlated_standard_errors
+    multifidelity: {model: linear, implementation: builtin}
+validation: {fraction: 0.2, seed: 14, source_counterparts: keep}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
+inference:
+  settings: {nwalkers: 16, nsteps: 1000, discard: 200}
+sensitivity: {samples: 64, bootstrap: 10}

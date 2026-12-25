@@ -1,0 +1,41 @@
+# The commands for each configuration, in this order. OUT stands for the folder of the results, and RUN for the
+# directory that the configuration's first run wrote. results.json has the exit status and the results of each.
+defaults:
+  - bpk validate defaults.yaml
+  - bpk run defaults.yaml --output-root OUT
+  - bpk resume RUN --nsteps 1500 --discard 300 --output-root OUT
+  - bpk sensitivity --run RUN --exact --output-root OUT
+exact_runs:
+  - bpk run exact_runs.yaml --output-root OUT
+  - bpk closure exact_runs.yaml --mocks 3 --jobs 2 --output-root OUT
+  - bpk compare-emulators exact_runs.yaml --output-root OUT
+independent_errors:
+  - bpk run independent_errors.yaml --output-root OUT
+  - bpk sensitivity independent_errors.yaml --output-root OUT
+correlated_errors:
+  - bpk run correlated_errors.yaml --output-root OUT
+  - bpk closure correlated_errors.yaml --output-root OUT
+shared_noise_factor:
+  - bpk run shared_noise_factor.yaml --output-root OUT
+  - bpk closure shared_noise_factor.yaml --output-root OUT
+shared_noise_banks:
+  - bpk run shared_noise_banks.yaml --output-root OUT
+  - bpk closure shared_noise_banks.yaml --output-root OUT
+source_runs:
+  - bpk run source_runs.yaml --output-root OUT
+source_runs_shared_noise:
+  - bpk run source_runs_shared_noise.yaml --output-root OUT
+too_short:
+  - bpk run too_short.yaml --output-root OUT
+  - bpk closure too_short.yaml --output-root OUT
+  - bpk validate no_such_file.yaml
+gpy:
+  - bpk run gpy.yaml --output-root OUT
+surmise_pcsk:
+  - bpk run surmise_pcsk.yaml --output-root OUT
+surmise_pcgp:
+  - bpk run surmise_pcgp.yaml --output-root OUT
+emukit_linear:
+  - bpk run emukit_linear.yaml --output-root OUT
+emukit_nonlinear:
+  - bpk run emukit_nonlinear.yaml --output-root OUT

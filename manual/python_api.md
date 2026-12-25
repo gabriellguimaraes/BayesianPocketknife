@@ -28,7 +28,8 @@ longer = bpk.resume_run(record.run_dir, nsteps=10000)          # a new run that 
 | `run_comparison(config, output_root=None)` | `bpk compare-emulators` |
 
 `config` is the path of a configuration file. `run_analysis`, `run_closure` and `run_comparison` also take the
-object that `load_config` returns.
+object that `load_config` returns. The output folder is then an argument of
+`load_config(config_path, output_root=None)`, not of the function.
 
 They return a record of the run, whose files are described in [Outputs](outputs.md):
 
@@ -116,8 +117,8 @@ print(predictive.summary_table())
 | `parameter_names`, `settings` | The parameters, and how the sampler ran |
 | `diagnostics` | `diagnostics["flags"]`: what the [checks](sampling.md#checks) found. `diagnostics["effective_sample_size"]` |
 
-Code that uses only these does not depend on emcee. An emcee result also has `chain` (step × walker × parameter),
-`log_prob` and `acceptance_fraction`.
+Code that uses only these does not depend on emcee. An emcee result also has the whole `chain`
+(step × walker × parameter), its `log_prob`, and `acceptance_fraction` (per walker).
 
 ## Your own model or prior
 

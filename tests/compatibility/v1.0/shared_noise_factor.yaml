@@ -1,0 +1,29 @@
+# Runs with the same random numbers: their noise as a factor, and their banks for closure studies. The emulator's
+# uncertainty is left out, and the walkers start from the prior.
+schema_version: 1
+run: {name: shared_noise_factor, seed: 9}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations_factor.csv
+  simulation_correlation: inputs/factor.h5
+  simulation_banks: inputs/banks.h5
+  measurements: inputs/measurements.csv
+emulator:
+  settings:
+    pca_components: 3
+    optimizer_restarts: 1
+    training_noise: design_correlated_standard_errors
+validation: {fraction: 0.2, seed: 10}
+likelihood: {measurement_covariance: diagonal_from_standard_errors, emulator_uncertainty: false, emulator_inflation: none}
+inference:
+  settings:
+    nwalkers: 12
+    nsteps: 2500
+    discard: 500
+    initialization: prior
+    on_diagnostic_flags: warn
+    moves: [{type: stretch}]
+sensitivity: {samples: 64, bootstrap: 10, constraints: fast}
+closure: {mocks: 3, folds: 2, held_out_banks: 4, inference: {nsteps: 400, discard: 100}}

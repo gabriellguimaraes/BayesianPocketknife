@@ -1,0 +1,26 @@
+# Runs of a cheaper model, and the same random numbers at every point: bootstrap replicates, and banks of events for
+# the cheaper model.
+schema_version: 1
+run: {name: source_runs_shared_noise, seed: 15}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations_bootstrap.csv
+  simulation_replicates: inputs/bootstrap.h5
+  source_design: inputs/source_design.csv
+  source_simulations: inputs/source_simulations_banks.csv
+  source_simulation_replicates: inputs/source_banks.h5
+  measurements: inputs/measurements.csv
+emulator:
+  settings:
+    pca_components: 3
+    training_noise: design_correlated_standard_errors
+    hyperparameters: averaged
+    averaging: {draws: 8, steps: 400}
+    multifidelity: {}
+validation: {fraction: 0.2, seed: 16, cross_validation_folds: 2, source_counterparts: drop}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
+inference:
+  settings: {nwalkers: 16, nsteps: 1000, discard: 200}
+sensitivity: {samples: 64, bootstrap: 10}

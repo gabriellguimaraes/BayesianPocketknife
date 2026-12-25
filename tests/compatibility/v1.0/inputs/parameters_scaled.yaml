@@ -1,0 +1,17 @@
+schema_version: 1
+parameters:
+  - name: theta_1
+    label: First parameter
+    unit: dimensionless
+    prior: {distribution: uniform, minimum: 0, maximum: 1}
+  - name: theta_2
+    label: Second parameter
+    unit: fm
+    prior: {distribution: normal, mean: 0.95, sd: 0.15, minimum: 0, maximum: 1.25}
+  - name: norm
+    label: Normalization
+    prior: {distribution: lognormal, median: 1.0, sigma: 0.05, minimum: 0.8, maximum: 1.25}
+    scales:
+      - group: curve
+      - observables: [scalar_a]
+        power: 2.0

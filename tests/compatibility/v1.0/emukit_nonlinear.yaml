@@ -1,0 +1,21 @@
+# Emukit's nonlinear model for runs of a cheaper model.
+schema_version: 1
+run: {name: emukit_nonlinear, seed: 23}
+inputs:
+  parameters: inputs/parameters.yaml
+  design: inputs/design.csv
+  observables: inputs/observables.csv
+  simulations: inputs/simulations.csv
+  source_design: inputs/source_design.csv
+  source_simulations: inputs/source_simulations.csv
+  measurements: inputs/measurements.csv
+emulator:
+  settings:
+    pca_components: 3
+    optimizer_restarts: 0
+    multifidelity: {model: nonlinear, implementation: emukit, samples: 10}
+validation: {fraction: 0.2, seed: 18, cross_validation_folds: 2}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
+inference:
+  settings: {nwalkers: 16, nsteps: 1000, discard: 100, optimization: {candidates: 64, starts: 2}}
+sensitivity: {samples: 64, bootstrap: 10}

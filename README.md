@@ -155,7 +155,7 @@ From version 1.0 on, the following keep working, with the same meaning, in every
 - the names on the page [Python API](manual/python_api.md).
 
 New versions may add to all of these. They may also correct mistakes, which can change results; the changelog
-then says so.
+then says so. [Stored configurations and their results](tests/compatibility/README.md) test every new version for this.
 
 Not promised:
 - *Identical numbers.* Another version of BPK or of a library changes rounding, and so the random path of the
