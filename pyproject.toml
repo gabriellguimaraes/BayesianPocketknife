@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bayesian-pocketknife"
-version = "0.13.0"
+version = "1.0.0"
 description = "A small, configurable toolkit for emulator-based Bayesian inference."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,9 +13,9 @@ license-files = ["LICENSE"]
 authors = [{ name = "gabriellguimaraes" }]
 keywords = ["Bayesian inference", "emulator", "Gaussian process", "PCA", "MCMC", "emcee", "heavy-ion physics"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
-    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",

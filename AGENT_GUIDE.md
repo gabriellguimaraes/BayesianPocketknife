@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.13.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 1.0.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. The pages in [`manual/`](README.md#documentation)
 are the full reference; section 9 lists them.
 
@@ -24,12 +24,12 @@ outputs, replicated design points and fixed parameters are not supported.
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
-# or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.13.0
+# or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git@v1.0.0
+bpk --version                       # bpk 1.0.0
 ```
 
-Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
-PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
+Needs Linux and Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee,
+h5py, PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
 pytest (`pip install -e '.[dev]'`), Emukit's multifidelity models `pip install 'emukit[gpy]'`, and the
 other emulator libraries `pip install GPy` or `pip install surmise` (Python 3.11 or newer).
 

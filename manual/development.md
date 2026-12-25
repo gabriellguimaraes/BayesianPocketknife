@@ -18,8 +18,8 @@ The tests of the optional libraries run only where these are installed:
 OPENBLAS_NUM_THREADS=1 pytest -q -n auto     # a few minutes; without -n auto, one test after the other
 ```
 
-GitHub runs them after every push: with Python 3.10 to 3.14, with the oldest libraries that `pyproject.toml` allows,
-and with Emukit, GPy and surmise (`.github/workflows/tests.yml`).
+GitHub runs them after every push, on Linux: with Python 3.10 to 3.14, with the oldest libraries that
+`pyproject.toml` allows, and with Emukit, GPy and surmise (`.github/workflows/tests.yml`).
 
 What they check:
 - **Inputs:** the order of the rows does not matter, and everything that should be refused is.
@@ -66,3 +66,11 @@ The code is in `src/bayesian_pocketknife`:
   released version never changes. A version that adds something gets a folder of its own.
 - New output files, columns and keys go into the lists in `tests/test_documentation.py` and on the page
   [Outputs](outputs.md).
+
+## A new version
+
+1. Set the version in `pyproject.toml`, `src/bayesian_pocketknife/__init__.py`, `CITATION.cff`, `README.md` and
+   `AGENT_GUIDE.md`, and its date in `CHANGELOG.md` and `CITATION.cff`. A test compares them.
+2. Push, and wait until the tests on GitHub have passed.
+3. Tag this state and push the tag, which is what users install: `git tag -a vX.Y.Z -m "Version X.Y.Z"` and
+   `git push origin vX.Y.Z`.

@@ -407,8 +407,13 @@ def test_results_have_the_documented_attributes(finished):
 
 
 def test_versions_agree():
-    version = re.escape(bpk.__version__)
-    assert re.search(rf'^version = "{version}"$', (ROOT / "pyproject.toml").read_text(), re.M)
-    assert str(yaml.safe_load((ROOT / "CITATION.cff").read_text())["version"]) == bpk.__version__
-    assert re.search(rf"^## {version} \(", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
-    assert re.search(rf"^Version {version}\.", (ROOT / "AGENT_GUIDE.md").read_text(encoding="utf-8"), re.M)
+    version = bpk.__version__
+    pyproject, citation, changelog, readme, guide = ((ROOT / name).read_text(encoding="utf-8") for name in (
+        "pyproject.toml", "CITATION.cff", "CHANGELOG.md", "README.md", "AGENT_GUIDE.md"))
+    citation = yaml.safe_load(citation)
+    assert f'\nversion = "{version}"\n' in pyproject
+    assert str(citation["version"]) == version
+    assert f"\n## {version} ({citation['date-released']})\n" in changelog
+    assert f"\nVersion {version}. " in guide and f"# bpk {version}\n" in guide
+    for page in (readme, guide):  # the released version that their pip commands install
+        assert set(re.findall(r"@v(\d+\.\d+\.\d+)", page)) == {version}

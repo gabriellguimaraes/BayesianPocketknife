@@ -33,14 +33,15 @@ libraries (scikit-learn, emcee, SALib) rather than replacing them.
 
 ## Install
 
-BPK needs Python 3.10 or newer.
+BPK runs on Linux with Python 3.10 or newer. It is not tested on macOS or Windows.
 
 ```bash
-pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
+pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git@v1.0.0
 ```
 
-This installs the `bpk` command and the Python package `bayesian_pocketknife`. The examples and the master
-configuration are in the repository, so for a start it is easier to clone it:
+This installs the `bpk` command and the Python package `bayesian_pocketknife`. Without `@v1.0.0` you get the newest
+state of the repository instead of the released version. The examples and the master configuration are only in the
+repository, so for a start it is easier to clone it:
 
 ```bash
 git clone https://github.com/gabriellguimaraes/BayesianPocketknife.git

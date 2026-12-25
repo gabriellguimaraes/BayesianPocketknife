@@ -4,9 +4,11 @@ type: software
 title: BayesianPocketknife
 abstract: "A small, configurable toolkit for emulator-based Bayesian inference."
 authors:
-  - alias: gabriellguimaraes
-version: 0.13.0
-date-released: "2026-12-24"
+  - family-names: Guimarães
+    given-names: Gabriel
+    orcid: "https://orcid.org/0000-0001-8383-4868"
+version: 1.0.0
+date-released: "2026-12-25"
 license: MIT
 repository-code: "https://github.com/gabriellguimaraes/BayesianPocketknife"
 keywords:

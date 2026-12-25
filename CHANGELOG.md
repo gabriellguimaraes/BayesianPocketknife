@@ -3,7 +3,9 @@
 What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the version numbers mean what the
 [README](README.md#compatibility) says. The versions before it may differ in anything.
 
-## 1.0.0 (not released yet)
+## 1.0.0 (2026-12-25)
+
+The first stable version: what works now [keeps working](README.md#compatibility) in every 1.x version.
 
 **Changed defaults.** To keep the old ones, set them in the configuration.
 - `inference.settings.initialization` is now `optimized`: the walkers start around the best point that several
@@ -60,6 +62,7 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
 - A saved emulator is refused if it cannot be read, or no longer gives the predictions it gave when it was saved, for
   example with another version of scikit-learn. The message names the versions. A version that changes nothing no
   longer causes a warning.
+- Linux is named as the only supported system. Other systems were never tested.
 - `bpk.SamplerCheckError` and `bpk.CalibrationCheckError` can be imported from the package itself.
 - Refused, because they gave an error later or numbers without meaning:
   - in `sensitivity`, fewer than 32 `samples` or `draw_samples`, and `emulator_draws: 1`;
