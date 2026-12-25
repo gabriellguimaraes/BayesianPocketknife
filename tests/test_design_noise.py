@@ -597,7 +597,7 @@ def test_independent_share_tracks_the_noise_not_shared_between_runs(crn):
     assert 0.25 < private < 0.4
 
 
-# --------------------------------------------------------------------------- averaged hyperparameters (decision 48)
+# --------------------------------------------------------------------------- averaged hyperparameters
 
 
 def _averaged(k=3, prior="saas", steps=400):
@@ -750,7 +750,7 @@ def test_emulators_from_the_previous_treatment_are_refused(dataset, tmp_path, mo
         PCAGPEmulator.load(tmp_path / "old")
 
     class SharedNoiseKernel:  # stands in for the removed class while the old emulator is saved
-        pass
+        requires_vector_input = True  # saving makes a prediction
 
     SharedNoiseKernel.__qualname__ = "SharedNoiseKernel"
     SharedNoiseKernel.__module__ = emulator_module.__name__

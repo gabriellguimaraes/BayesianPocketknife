@@ -24,12 +24,12 @@ parameters that the data cannot tell apart from the simulator.  The PCA and GPs 
 realized output g = h + F xi, each GP with a learned white-noise term for the noise not shared
 between runs (capped at its projected supplied noise, left out of predictions), and nothing is
 subtracted from the truncation covariance.  The latent prediction adds Phi(x) Phi(x)^T, the realized
-noise at x, with Phi the training factor averaged over nearby design points (decision 44).  Runs that
+noise at x, with Phi the training factor averaged over nearby design points.  Runs that
 share no noise (no two in one column of the factor) are treated as in the other noisy modes instead,
 with the correlation matrix of each run.
 
 Prediction at a parameter point returns the mean and covariance of the latent
-simulator output in original units (see "Statistical model" in the README)::
+simulator output in original units (see manual/statistical_model.md)::
 
     mean = m + s * (u W + c)
     cov  = D (W^T diag(v) W + S_trunc) D,      D = diag(s)
@@ -40,6 +40,7 @@ where u, v are the GP predictive means and variances of the scores and
 
 from __future__ import annotations
 
+import json
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -52,7 +53,7 @@ import pandas as pd
 import scipy.optimize
 import sklearn
 from sklearn.decomposition import PCA
-from sklearn.exceptions import ConvergenceWarning
+from sklearn.exceptions import ConvergenceWarning, InconsistentVersionWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Matern, Sum, WhiteKernel
 
@@ -86,7 +87,7 @@ PLUG_IN_SEMANTICS = "hyperparameters are plug-in point estimates (their uncertai
 AVERAGED_SEMANTICS = ("hyperparameters are averaged over draws from their posterior: the mean and covariance are those of "
                       "the mixture, which include their uncertainty.")
 #: The noise not shared between runs, with noise correlated between design points: a best fit learns it; with averaged
-#: hyperparameters it is set from the noise factor (decision 48).
+#: hyperparameters it is set from the noise factor.
 LEARNED_NOISE_SEMANTICS = "with a learned noise term independent between design points that is left out of the prediction"
 SET_NOISE_SEMANTICS = ("with a noise term independent between design points that is left out of the prediction, set to the "
                        "share of the supplied noise that the other runs' noise does not predict")
@@ -389,7 +390,7 @@ class PCAGPEmulator:
         if noisy:
             A = np.asarray(training.output_se, dtype=float) / y_scale  # (n, m) standardized standard errors
             if shared:
-                # Realized-output model (decision 44): noise shared between design points is a smooth
+                # Realized-output model: noise shared between design points is a smooth
                 # function of the parameters that the data cannot tell apart from the simulator, so the
                 # emulated function is the realized output, h + F xi.  Nothing is subtracted from the
                 # truncation covariance; the projected run noise only caps each component's learned
@@ -429,7 +430,7 @@ class PCAGPEmulator:
             interpolation = _factor_length_scales(unit_X, F)
             # Averaged hyperparameters: the noise not shared between runs is set to the share that the other runs'
             # noise does not predict.  Learned from few runs it is uncertain, and mostly wrong: near 0 at the best
-            # fit, too large under a flat prior; set, the averaged GPs were calibrated best (decision 48).
+            # fit, too large under a flat prior; set, the averaged GPs were calibrated best.
             set_share = _private_share_of(interpolation[1], 0.0)
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
         gps, fit_info, score_sds, independent = [], [], [], []
@@ -688,7 +689,7 @@ class PCAGPEmulator:
 
     def _shared_terms(self, unit_X: np.ndarray, noise_factor, output: str = "cov"):
         """Per-component predictions and the noise term, with noise correlated between design points
-        (the realized-output model, decision 44).
+        (the realized-output model).
 
         The GPs emulate the realized output g = h + F xi: the simulator plus this realization of the
         noise shared between runs, a smooth function of the parameters.  Each GP's learned
@@ -1109,6 +1110,7 @@ class PCAGPEmulator:
             "seed": self.seed,
             "state": state,
             "versions": self._versions(),
+            "reference": self._reference_prediction(),
         }
         joblib.dump(payload, model_path)
         (directory / "metadata.json").write_text(json_text(self.metadata()))
@@ -1116,42 +1118,74 @@ class PCAGPEmulator:
 
     @classmethod
     def _versions(cls) -> dict[str, str]:
-        """Library versions the fitted objects depend on (saved, and compared on load)."""
-        return {"scikit-learn": sklearn.__version__, "numpy": np.__version__}
+        """Versions the fitted objects and their predictions depend on (saved, and named if loading fails)."""
+        from . import __version__
+
+        return {"bayesian-pocketknife": __version__, "scikit-learn": sklearn.__version__, "numpy": np.__version__}
+
+    def _reference_prediction(self) -> dict[str, np.ndarray]:
+        """The prediction at the centre of the training runs: saved, and compared on load."""
+        prediction = self.predict(np.mean(self.training_bounds, axis=0)[None])
+        return {"mean": prediction.mean[0], "sd": prediction.sd[0]}
+
+    @classmethod
+    def _unusable(cls, directory: Path, problem: str) -> PocketknifeError:
+        """The error for a saved emulator that does not work here, with the versions it was saved with."""
+        try:
+            saved = json.loads((directory / "metadata.json").read_text()).get("versions", {})
+        except (OSError, ValueError):
+            saved = {}
+
+        def text(versions: dict[str, str]) -> str:
+            return ", ".join(f"{name} {version}" for name, version in versions.items()) or "unknown versions"
+
+        return PocketknifeError(f"{directory}: the saved emulator {problem}. It was saved with {text(saved)}; installed "
+                                f"are {text(cls._versions())}. Fit it again, or install the versions it was saved with")
 
     @classmethod
     def load(cls, directory: str | Path) -> PCAGPEmulator:
         """Load an emulator saved by :meth:`save`.
 
-        The model file is a pickle: load only files from trusted sources.
+        The model file is a pickle: load only files from trusted sources.  It is refused if this installation cannot
+        read it, or if it no longer predicts what it predicted when it was saved.
         """
-        model_path = Path(directory) / "model.joblib"
+        directory = Path(directory)
+        model_path = directory / "model.joblib"
         if not model_path.is_file():
             raise PocketknifeError(f"no saved emulator at {model_path}")
         refused = PocketknifeError(
             f"{model_path}: fitted by BayesianPocketknife before 0.9 with training noise correlated between "
-            "design points, whose treatment has changed (the realized-output model, decision 44); fit it again"
+            "design points, whose treatment has changed; fit it again"
         )
         try:
-            payload = joblib.load(model_path)
-        except AttributeError as error:  # its GPs reference SharedNoiseKernel, removed in 0.9
-            if "SharedNoiseKernel" in str(error):
+            with warnings.catch_warnings():  # scikit-learn's, for every object: the prediction is compared below
+                warnings.simplefilter("ignore", InconsistentVersionWarning)
+                payload = joblib.load(model_path)
+        except Exception as error:  # objects of another version can fail in any way
+            if "SharedNoiseKernel" in str(error):  # in its GPs, removed in 0.9
                 raise refused from None
-            raise
+            raise cls._unusable(directory, f"cannot be read ({type(error).__name__}: {error})") from error
         if payload.get("format_version") != FORMAT_VERSION or payload.get("method") != cls.method:
             raise PocketknifeError(f"{model_path}: unsupported emulator format")
         if "noise_KinvG" in payload["state"]:
             raise refused
-        saved = payload["versions"]
-        current = cls._versions()
-        if saved != current:
-            warnings.warn(
-                f"emulator saved with {saved}, loaded with {current}; predictions may differ",
-                PocketknifeWarning,
-                stacklevel=2,
-            )
-        emulator = cls(cls.settings_class.model_validate(payload["settings"]), seed=payload["seed"])
-        emulator._state = payload["state"]
+        reference = payload.get("reference")
+        try:
+            emulator = cls(cls.settings_class.model_validate(payload["settings"]), seed=payload["seed"])
+            emulator._state = payload["state"]
+            now = None if reference is None else emulator._reference_prediction()
+        except Exception as error:
+            raise cls._unusable(directory, f"cannot be used ({type(error).__name__}: {error})") from error
+        if reference is None:  # saved before 1.0
+            saved, current = payload["versions"], cls._versions()
+            if any(current.get(name) != version for name, version in saved.items()):
+                warnings.warn(f"emulator saved with {saved}, loaded with {current}; predictions may differ",
+                              PocketknifeWarning, stacklevel=2)
+            return emulator
+        # Rounding is far below 1 % of the error bar, or 1e-5 of the outputs' scale where that is smaller.
+        tolerance = 0.01 * reference["sd"] + 1e-5 * emulator._state["output_scale"]
+        if not all(np.all(np.abs(now[key] - reference[key]) <= tolerance) for key in reference):
+            raise cls._unusable(directory, "gives other predictions than when it was saved")
         return emulator
 
 
@@ -1349,14 +1383,14 @@ def _private_share_of(leave_one_out_error: float | None, otherwise: float) -> fl
 def _realized_noise_state(unit_X: np.ndarray, F: np.ndarray, W: np.ndarray, score_noise: np.ndarray,
                           independent: np.ndarray, interpolation: tuple[np.ndarray, float | None] | None = None
                           ) -> dict[str, Any]:
-    """State of the realized-output model (design_correlated_standard_errors, decision 44): the
+    """State of the realized-output model (design_correlated_standard_errors): the
     standardized training factor F (n, m, r) and its interpolation, and two estimates of the share of the
     noise not shared between runs:
 
     * ``private_noise_share``, pi, used for simulations that share the training random numbers: the
       factor's leave-one-out error, the part of each run's noise that its neighbours' noise does not
       predict.  On the CRN example (32 training points) it was 0.067 for 5% private noise and 0.34 for 30%,
-      and held-out runs gave full chi2/m 0.96-1.12 (decision 44).
+      and held-out runs gave full chi2/m 0.96-1.12.
     * ``learned_independent_share``: the GPs' learned independent noise over the projected run noise
       (retained scores, score units), reported only: maximum-likelihood levels on few points ran low
       (0.034 and 0.13 there), and held-out runs gave full chi2/m 1.22-1.68.  With averaged hyperparameters

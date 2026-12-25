@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import copy
 import warnings
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn
 from sklearn.decomposition import PCA
 
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
 from bayesian_pocketknife.emulator import PCAGPEmulator
-from bayesian_pocketknife.errors import ConfigError
+from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
+from bayesian_pocketknife.multifidelity import load_emulator
 
 from .conftest import EXAMPLE
 
@@ -123,6 +127,44 @@ def test_save_load_preserves_predictions(fitted, dataset, tmp_path):
     assert loaded.observable_ids == emulator.observable_ids
     with pytest.raises(Exception, match="refusing to overwrite"):
         emulator.save(tmp_path / "emulator")
+
+
+def test_a_saved_emulator_that_does_not_work_here_is_refused(fitted, dataset, tmp_path, monkeypatch):
+    """Unreadable, failing or predicting something else: refused, with the versions it was saved with."""
+    emulator, _ = fitted
+    with monkeypatch.context() as patch:
+        patch.setattr(sklearn, "__version__", "0.0.1")
+        emulator.save(tmp_path / "e")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # another version alone: the reference prediction is the same, so all is well
+        PCAGPEmulator.load(tmp_path / "e")
+    expected = r"saved with .*scikit-learn 0\.0\.1.*installed are .*Fit it again"
+    model = tmp_path / "e" / "model.joblib"
+    payload = joblib.load(model)
+
+    joblib.dump({**payload, "reference": {**payload["reference"], "mean": payload["reference"]["mean"] * 1.1}}, model)
+    with pytest.raises(PocketknifeError, match=f"gives other predictions .*{expected}"):
+        load_emulator(tmp_path / "e")
+    broken = copy.deepcopy(payload)
+    del broken["state"]["gps"][0].kernel_
+    joblib.dump(broken, model)
+    with pytest.raises(PocketknifeError, match=f"cannot be used .*{expected}"):
+        load_emulator(tmp_path / "e")
+    joblib.dump({**payload, "settings": {**payload["settings"], "of_a_later_version": 1}}, model)
+    with pytest.raises(PocketknifeError, match="(?s)cannot be used .*of_a_later_version"):
+        PCAGPEmulator.load(tmp_path / "e")
+    model.write_bytes(b"no pickle")
+    with pytest.raises(PocketknifeError, match=f"cannot be read .*{expected}"):
+        load_emulator(tmp_path / "e")
+    (tmp_path / "e" / "metadata.json").rename(tmp_path / "metadata.json")
+    with pytest.raises(PocketknifeError, match="saved with unknown versions"):
+        PCAGPEmulator.load(tmp_path / "e")
+    (tmp_path / "metadata.json").rename(tmp_path / "e" / "metadata.json")
+
+    # Saved before the reference existed: loaded, with a warning if the versions differ.
+    joblib.dump({key: value for key, value in payload.items() if key != "reference"}, model)
+    with pytest.warns(PocketknifeWarning, match="predictions may differ"):
+        load_emulator(tmp_path / "e")
 
 
 def test_fit_is_reproducible(dataset):
