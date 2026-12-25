@@ -1,0 +1,77 @@
+# Master parameter file: every option of the file that inputs.parameters names.
+# It is written like master_config.yaml, which uses it: "key: value" is on, "#key: value" is off, "# text" explains.
+#
+# There are two kinds of parameters:
+#   emulated    An input of the simulation. It has a column in the design.
+#   scale       A known factor on some observables, such as a normalization. It has a "scales" list and no column in
+#               the design, because its effect needs no simulation.
+# Each prior below can be used with either kind.
+
+# Required. Version of this file's format. There is only 1.
+schema_version: 1
+
+# Required. The parameters. Results list them in this order.
+parameters:
+  # ------------------------------------------------------------ an emulated parameter with a uniform prior
+  # Required. Name of the parameter, and of its column in the design and in the results. Letters, digits, "_", "."
+  # and "-", starting with a letter or "_". Not a column that the results already have, such as step or log_prob.
+  - name: theta_1
+
+    # Name shown in the figures. Left out: the name above.
+    label: Parameter 1
+
+    # Unit shown in the figures. Left out: none.
+    unit: dimensionless
+
+    # Required. What is known about the parameter before the data are used.
+    prior:
+      # Required. Shape of the prior.
+      #   uniform      Every value between minimum and maximum is equally likely.
+      #   normal       A Gaussian (next parameter).
+      #   lognormal    A Gaussian in ln(value), always positive (last parameter).
+      distribution: uniform
+
+      # Required. The range. The design should cover it.
+      minimum: 0
+      maximum: 1
+
+  # ------------------------------------------------------------ an emulated parameter with a normal prior
+  - name: theta_2
+    label: Parameter 2
+    unit: dimensionless
+    prior:
+      distribution: normal
+
+      # Required. Centre and standard deviation, before the cuts below.
+      mean: 1.0
+      sd: 0.5
+
+      # Values outside are excluded. An emulated parameter needs both, whatever its prior, so that the emulator is
+      # not used far from the simulations. A scale parameter may leave them out.
+      minimum: 0
+      maximum: 2
+
+  # ------------------------------------------------------------ a scale parameter with a lognormal prior
+  - name: norm
+    label: Normalization of the curve
+    prior:
+      distribution: lognormal
+
+      # Required. The median, and the standard deviation of ln(value): 0.05 is an uncertainty of about 5 %.
+      median: 1.0
+      sigma: 0.05
+
+      # Values outside are excluded, as above. Optional here, because this is a scale parameter.
+      #minimum: 0.8
+      #maximum: 1.25
+
+    # Makes this a scale parameter: the observables listed here are multiplied by value ** power. Its prior must be
+    # positive (lognormal, or a minimum above 0). Leave it out for an emulated parameter.
+    scales:
+      # Which observables: all of a group (the group column of the observables) ...
+      - group: curve
+        # The power. Left out: 1.
+        power: 1.0
+      # ... or a list of observables. Every entry gives one of the two, and no observable may appear twice.
+      #- observables: [scalar_a]
+      #  power: 2.0

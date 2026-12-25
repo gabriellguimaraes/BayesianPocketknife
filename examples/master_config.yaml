@@ -1,0 +1,474 @@
+# Master configuration of BayesianPocketknife: every option, its default, its other choices and what they do.
+#
+# It is a reference. Copy the lines you need into your own configuration: an option you leave out takes its
+# default, so a usual configuration is much shorter (see synthetic/config.yaml).
+# It also runs as it is, on the synthetic example:   bpk run examples/master_config.yaml
+#
+# How to read it:
+#   key: value     An option that is on. It has its default value, or is marked "Required": then there is no
+#                  default and the value is an example.
+#   #key: value    An option that is off: an example, or something that only works together with another choice
+#                  (its comment says which). To use it, delete the "#" of all its lines, and the line with the same
+#                  key that it replaces, if there is one.
+#   # text         An explanation of the option below it.
+# "emulator.settings.kernel" means the option kernel, in settings, in the section emulator.
+#
+# An unknown or misspelled key, a value that does not exist, or two options that contradict each other stop BPK
+# with a message that names the key. "bpk validate config.yaml" checks a configuration and its files without
+# running anything. Every run saves its complete configuration, defaults included, in config/resolved.yaml.
+#
+# Where to look first:
+#   the simulations have statistical errors           emulator.settings.training_noise
+#   the simulations share their random numbers        the same: design_correlated_standard_errors
+#   there are few simulations per parameter           emulator.settings.hyperparameters
+#   there are runs of a cheaper model too             emulator.settings.multifidelity
+#   the measurement errors are correlated             likelihood.measurement_covariance
+#   the data are precise, so the posterior is narrow  inference.settings.initialization and moves
+#   the run is unattended                             inference.settings.on_diagnostic_flags
+#   a normalization is uncertain                      scales, in master_parameters.yaml
+
+# Required. Version of this file's format. There is only 1.
+schema_version: 1
+
+
+# ============================================================================ run
+run:
+  # Required. The results go to <output_root>/<name>/<date and time>/. Letters, digits, ".", "_" and "-", starting
+  # with a letter or digit.
+  name: master_example
+
+  # Required. An integer, 0 or more, from which every random number of the analysis derives, except the choice of
+  # held-out points (validation.seed). The same seed, inputs and library versions give the same results.
+  seed: 12345
+
+  # Folder of the results. Like all paths in this file, it is relative to the folder this file is in.
+  output_root: results
+
+
+# ============================================================================ inputs
+# Tables are matched by their identifiers (design_id, observable_id), so the order of the rows does not matter.
+inputs:
+  # Required. The parameters and their priors. master_parameters.yaml shows every option of that file.
+  parameters: master_parameters.yaml
+
+  # Required. The simulated parameter points: design_id and one column per emulated parameter.
+  design: synthetic/design.csv
+
+  # Required. The observables: observable_id, label, unit and, optionally, group.
+  observables: synthetic/observables.csv
+
+  # Required. The simulation results: design_id, observable_id, value and, if they are noisy, standard_error.
+  # Every observable is needed at every point.
+  simulations: synthetic/simulations.csv
+
+  # Required. The data: observable_id, value and standard_error (no standard_error with a full covariance).
+  measurements: synthetic/measurements.csv
+
+  # The files below are optional (null: not given). Except truth, each belongs to another option and is only
+  # accepted with it.
+
+  # With likelihood.measurement_covariance: full. The covariance matrix of the data (CSV).
+  measurement_covariance: null
+
+  # With emulator.settings.training_noise: correlated_standard_errors (CSV) or design_correlated_standard_errors
+  # (HDF5). The correlations of the simulations' statistical errors.
+  simulation_correlation: null
+
+  # With training_noise: design_correlated_standard_errors, instead of simulation_correlation and the
+  # standard_error column. Repeated values of every result (banks of events, or bootstrap replicates; HDF5), from
+  # which BPK estimates the errors and their correlations.
+  simulation_replicates: null
+
+  # With training_noise: design_correlated_standard_errors, if the errors come from a correlation file or from
+  # bootstrap replicates. The results of each bank of events (HDF5). Only "bpk closure" uses them, for mock data
+  # whose noise the emulator has not seen.
+  simulation_banks: null
+
+  # The true parameter values, if the data are synthetic (YAML). The report then shows where they lie in the
+  # posterior.
+  truth: null
+
+  # With closure.truths: validation_points, all three. Extra points simulated apart from the design, with random
+  # numbers of their own: their parameters (CSV), their results (CSV) and repeated values of these (HDF5).
+  validation_design: null
+  validation_simulations: null
+  validation_replicates: null
+
+  # With emulator.settings.multifidelity, both. The runs of the cheaper model, in the formats of design and
+  # simulations.
+  source_design: null
+  source_simulations: null
+
+  # With emulator.settings.multifidelity and correlated errors, one of the two. The errors of the cheaper model's
+  # runs, in the formats of simulation_correlation and simulation_replicates.
+  source_simulation_correlation: null
+  source_simulation_replicates: null
+
+
+# ============================================================================ emulator
+# The emulator replaces the simulation: it predicts every observable, with an uncertainty, at any parameter point.
+emulator:
+  # The library that fits it.
+  #   sklearn    (default) BPK's own emulator, on scikit-learn. The only one that supports every option below.
+  #   gpy        The same model fitted by GPy, to cross-check the fit. No averaged hyperparameters, no
+  #              multifidelity. Needs the extra "gpy".
+  #   surmise    An independent emulator from the BAND collaboration. It has settings of its own, shown at the end
+  #              of this section. Needs the extra "surmise".
+  backend: sklearn
+
+  # Kind of emulator.
+  #   pca_gp     The only choice. Principal component analysis (PCA) turns the observables into a few independent
+  #              components, and a Gaussian process (GP) predicts each one.
+  method: pca_gp
+
+  settings:
+    # Required. How many principal components to keep: at most the number of observables, and fewer than the
+    # training points. Take the smallest number for which the validation is good (RMS z near 1, truncation ratio
+    # near 1) and the emulator's error is small next to the measurement errors.
+    pca_components: 3
+
+    # Statistical errors of the simulation results, so that the emulator does not take noise for signal.
+    #   deterministic                      (default) The results are exact.
+    #   independent_standard_errors        Every value has an error of its own (the standard_error column).
+    #   correlated_standard_errors         Also: the errors of one point's observables are correlated, as when they
+    #                                      come from the same events. Needs inputs.simulation_correlation.
+    #   design_correlated_standard_errors  Also: errors are correlated between design points, as when all of them use
+    #                                      the same random numbers. Needs inputs.simulation_correlation or
+    #                                      inputs.simulation_replicates.
+    training_noise: deterministic
+
+    # Each GP has an amplitude and, for every parameter, a length scale: how far the parameter must move for the
+    # output to change. They are learned from the simulations.
+    #   optimized    (default) Take the best-fitting values as if they were exactly known. Fast, but with few
+    #                simulations the emulator's error bars come out too small.
+    #   averaged     Average over all values that the simulations allow, so that the error bars include this
+    #                uncertainty. Recommended for few simulations (up to about 10 per parameter). The fit takes
+    #                seconds, and sampling the posterior 1.5 to 5 times as long. Only with backend: sklearn.
+    hyperparameters: optimized
+
+    # How to average, with hyperparameters: averaged. null: with the values shown here.
+    averaging: null
+    #averaging:
+    #  # What is assumed about the length scales before seeing the simulations; it matters when they are few.
+    #  #   saas     (default) Each component depends on few of the parameters, unless the simulations show more.
+    #  #   weak     All parameters may matter equally, with length scales around twice the parameter's range.
+    #  prior: saas
+    #
+    #  # Sets of values averaged in every prediction, at least 8. Predictions take longer with more of them.
+    #  draws: 32
+    #
+    #  # Length of the chain that samples those values, at least 300. Increase it if the run warns that the chain is
+    #  # too short.
+    #  steps: 1000
+
+    # Random restarts of each GP's fit, after a first one from fixed values. More of them make it more likely that
+    # the best fit is found. Not used with hyperparameters: averaged.
+    optimizer_restarts: 3
+
+    # Runs of a cheaper, possibly biased model (the "source") that help to emulate the model of interest (the
+    # "target", whose runs are inputs.design and inputs.simulations). null: none. Otherwise the options below, which
+    # need inputs.source_design and inputs.source_simulations. Only with backend: sklearn.
+    multifidelity: null
+    #multifidelity:
+    #  # How the target follows from the source, for each component.
+    #  #   linear      (default) A factor times the source, plus a smooth difference that is learned.
+    #  #   nonlinear   Any smooth function of the source and the parameters. Needs implementation: emukit.
+    #  model: linear
+    #
+    #  # The code that fits it.
+    #  #   builtin     (default) BPK's own. Works with every training_noise and with averaged hyperparameters.
+    #  #   emukit      Emukit's, as a cross-check or for the nonlinear model. Only for exact simulations and
+    #  #               optimized hyperparameters. Needs the extra "emukit".
+    #  implementation: builtin
+    #
+    #  # Random samples per prediction of the nonlinear model, at least 10. The linear model does not use them.
+    #  samples: 100
+
+    # What each observable is divided by before the PCA. It decides which observables the components favour.
+    #   standard         (default) Its spread over the design points, so all observables count the same.
+    #   measurement_sd   Its measurement error, so precisely measured observables count more. It can lower the
+    #                    emulator's error where it matters (by 10 to 25 % in heavy-ion tests). For a final analysis
+    #                    of data whose errors are settled and mostly uncorrelated: the emulator then belongs to
+    #                    these errors.
+    output_scaling: standard
+
+    # How the parameters are scaled for the GPs.
+    #   training_bounds    The only choice. The range of the training points becomes 0 to 1.
+    input_scaling: training_bounds
+
+    # Shape of the functions the GPs assume.
+    #   matern52    The only choice. Smooth functions (Matérn 5/2), with a length scale for every parameter.
+    kernel: matern52
+
+    # Error from the principal components that are not kept.
+    #   training_residual    The only choice here. Estimated from what the kept components miss at the training
+    #                        points, and added to the emulator's covariance.
+    truncation_error: training_residual
+
+    # Tiny number (above 0, below 1) that keeps the GPs' matrices invertible. It is no model of noise. Increase it
+    # only if BPK says that a matrix is ill-conditioned.
+    jitter: 1.0e-8
+
+# The whole section for surmise, in place of the one above:
+#emulator:
+#  backend: surmise
+#  method: pca_gp
+#  settings:
+#    # Required. surmise's emulation method.
+#    #   PCSK    Uses the statistical error of every run, so it needs noisy simulations.
+#    #   PCGP    Has no input for statistical errors, so it is meant for exact simulations.
+#    method: PCGP
+#
+#    # Number of principal components.
+#    #   auto        (default) surmise chooses.
+#    #   a number    With method: PCSK only.
+#    pca_components: auto
+#
+#    # Statistical errors of the simulation results, as above. PCSK needs one of the last three.
+#    #   deterministic                      (default) The results are exact.
+#    #   independent_standard_errors        Every value has an error of its own.
+#    #   correlated_standard_errors         Also correlated between observables; PCSK leaves the correlations out.
+#    #   design_correlated_standard_errors  Also correlated between design points; PCSK leaves the correlations out.
+#    training_noise: deterministic
+#
+#    # With method: PCGP and noisy simulations.
+#    #   false    (default) Stop with an error, because the noise would be ignored.
+#    #   true     Fit them as if they were exact.
+#    ignore_training_noise: false
+#
+#    # Error from the principal components that are not kept.
+#    #   training_residual    (default) Estimated from the training points, as for BPK's own emulator.
+#    #   library              Only what surmise itself includes: a variance per observable (PCGP) or nothing (PCSK).
+#    truncation_error: training_residual
+#
+#    # surmise scales and fits in its own way, so these have only one choice.
+#    input_scaling: training_bounds
+#    kernel: matern52
+
+
+# ============================================================================ validation
+# Tests of the emulator on simulations it has not seen. They do not use the measured values.
+validation:
+  # Kind of test.
+  #   holdout    The only choice. Some design points are kept out of a first fit, which then predicts them.
+  method: holdout
+
+  # Required. Share of the design points held out (above 0, below 1).
+  fraction: 0.2
+
+  # Required. An integer, 0 or more, that decides which points are held out, here and in the cross-validation. It is
+  # separate from run.seed, so that the test points stay the same when that changes.
+  seed: 24680
+
+  # The emulator used for the inference.
+  #   true     (default) Fitted again on all design points, so that no simulation is wasted.
+  #   false    The one that was tested, without the held-out points.
+  refit_on_all_data: true
+
+  # Cross-validation: the design points are split into this many groups (at least 2), and each group is predicted
+  # from the others. It checks the emulator's error bars as the likelihood uses them, and warns if they are too
+  # small. null: skip it.
+  cross_validation_folds: 5
+
+  # With emulator.settings.multifidelity only. What happens to a source run with the parameters of a held-out point.
+  #   drop    (default) It is held out too, so the test is a prediction at a new point, as in the inference.
+  #   keep    It is used, so the test shows how well the target follows from the source.
+  source_counterparts: drop
+
+
+# ============================================================================ likelihood
+likelihood:
+  # Distribution of the measurement errors.
+  #   gaussian    The only choice.
+  family: gaussian
+
+  # Required. The measurement errors.
+  #   diagonal_from_standard_errors    Independent errors: the standard_error column of the measurements.
+  #   full                             A covariance matrix: inputs.measurement_covariance.
+  measurement_covariance: diagonal_from_standard_errors
+
+  # Whether the emulator's uncertainty is added to the measurement errors.
+  #   true     (default) Yes. Keep it for any real analysis.
+  #   false    No: the emulator is taken as exact, and the posterior comes out too narrow. For tests.
+  emulator_uncertainty: true
+
+  # Factor on the emulator's covariance, for when its error bars are too small (the run warns about it).
+  #   none               (default) No factor.
+  #   cross_validated    The factor that the cross-validation finds, at least 1. Only rough with fewer than about
+  #                      10 simulations per parameter.
+  #   a number           This factor, at least 1.
+  # It widens the error bars but does not improve the emulator. More design points or hyperparameters: averaged are
+  # better cures. If you use it, report the results with and without it.
+  emulator_inflation: none
+
+  # Error of the simulation model itself.
+  #   none    The only choice. The model is assumed to describe the data, up to the errors above.
+  discrepancy: none
+
+
+# ============================================================================ inference
+inference:
+  # What is sampled.
+  #   direct    The only choice. The posterior itself: prior times likelihood, with the emulator's predictions.
+  engine: direct
+
+  # The sampler.
+  #   emcee    The only choice. Many "walkers" explore the posterior together.
+  sampler: emcee
+
+  settings:
+    # Required. Number of walkers: at least 2 x the number of parameters, or 2 x (that number + 1) with moves of
+    # type de. Scale parameters count.
+    nwalkers: 32
+
+    # Required. Number of steps of every walker.
+    nsteps: 5000
+
+    # Required. How many of the first steps are thrown away (0 or more, fewer than nsteps), while the walkers still
+    # remember where they started. The run warns if this or nsteps is too small. "bpk resume --nsteps" continues a
+    # chain that is too short.
+    discard: 1000
+
+    # Keep every n-th of the remaining steps (1: all). It makes the files smaller, not the result better.
+    thin: 1
+
+    # Where the walkers start.
+    #   prior        (default) At random points of the prior. With precise data, walkers can get stuck far from the
+    #                posterior, which then comes out too wide; the run checks for it.
+    #   optimized    Around the best point found by several optimizer runs. Recommended when the data are precise.
+    initialization: prior
+
+    # The search for that point, with initialization: optimized. Left out: as shown here.
+    #optimization:
+    #  # Random points of the prior that are tried first.
+    #  candidates: 4096
+    #
+    #  # How many of the best ones an optimizer then improves (at most candidates).
+    #  starts: 16
+    #
+    #  # How far below the best point a walker may start, in units of the log posterior (above 0). Optima further
+    #  # below it get no walkers, and the report says how many there were.
+    #  window: 20.0
+    #
+    #  # Size of the cloud of starting points, as a fraction of the prior's width (above 0, at most 0.5). BPK makes it
+    #  # smaller if it does not fit in the window.
+    #  initial_scale: 0.02
+
+    # What happens if a check of the chain fails (chain too short, stuck walkers and others).
+    #   warn    (default) A warning; the run goes on.
+    #   fail    The run stops with exit code 3 and keeps the chain for a diagnosis. For unattended runs.
+    on_diagnostic_flags: warn
+
+    # How the walkers move: a list, with each type at most once. Every step uses one of them.
+    moves:
+      # Required in every entry. Kind of move.
+      #   stretch    emcee's usual move. Alone, it is the default.
+      #   de         Differential evolution: jumps along the difference of two other walkers. It often needs fewer
+      #              steps (a third, on a posterior with 6 parameters).
+      - type: stretch
+        # How often this move is chosen, relative to the others (above 0).
+        weight: 1.0
+      #- type: de
+      #  weight: 1.0
+
+
+# ============================================================================ predictions
+predictions:
+  # Posterior samples whose predictions are compared with the data in the report (figures and predictions/).
+  posterior_draws: 500
+
+
+# ============================================================================ sensitivity
+# Which parameters drive each observable, and which observables constrain each parameter. It runs at the end of
+# "bpk run", or on its own with "bpk sensitivity".
+sensitivity:
+  # Whether "bpk run" includes it.
+  #   true     (default) Yes.
+  #   false    No. "bpk sensitivity" still works.
+  enabled: true
+
+  # Which parameters drive each observable (Sobol indices): number of base samples, a power of 2. The emulator is
+  # evaluated about (parameters + 2) times as often.
+  samples: 4096
+
+  # Whether to compute the effect of each pair of parameters too.
+  #   false    (default) No.
+  #   true     Yes, at up to twice the cost.
+  second_order: false
+
+  # Resamplings for the error bars of the indices, at least 10.
+  bootstrap: 200
+
+  # Repeat the indices for this many random functions that the emulator allows, to see how much its uncertainty
+  # matters. 0: do not. 20 are enough for a band. Not with backend: surmise or the nonlinear multifidelity model.
+  emulator_draws: 0
+
+  # Base samples for each of those functions, a power of 2.
+  draw_samples: 256
+
+  # Which observables constrain each parameter: how much wider the posterior is without each group of them.
+  #   fast     (default) From a linear approximation, which also gives the posterior with each group alone.
+  #   exact    From sampling the posterior again without each group: one more inference per group.
+  #   both     Both.
+  constraints: fast
+
+  # Points of the posterior over which the linear approximation is averaged, at least 10.
+  constraint_points: 200
+
+  # Whether the linear approximation is also made for every single observable.
+  #   true     (default) Yes.
+  #   false    Only for groups of observables.
+  by_observable: true
+
+
+# ============================================================================ closure
+# Only for "bpk closure": the analysis is repeated on mock data whose true parameters are known, to test whether
+# the posteriors contain the truth as often as they should.
+closure:
+  # Where the mock data come from.
+  #   design_points        (default) Design points, each predicted by an emulator that has not seen it.
+  #   validation_points    Points simulated apart from the design. They also test the emulator that the analysis
+  #                        uses, fitted on all design points. Needs inputs.validation_design, validation_simulations
+  #                        and validation_replicates.
+  truths: design_points
+
+  # Number of mock analyses. null: all points inside the prior, up to 100.
+  mocks: null
+
+  # With truths: design_points: the design points are split into this many groups (at least 2), and the emulator of a
+  # mock is fitted without its group.
+  folds: 5
+
+  # Changes to inference.settings for the mock analyses, for example shorter chains. {}: none.
+  inference: {}
+  #inference: {nsteps: 3000, discard: 1000}
+
+  # What happens if the posteriors turn out too narrow, too wide or biased.
+  #   warn    (default) The report says so.
+  #   fail    Also end with exit code 3.
+  on_diagnostic_flags: warn
+
+  # With the results of each bank of events (inputs.simulation_replicates or inputs.simulation_banks): how many
+  # banks are kept out of each mock's emulator and used as its data, whose noise is then new to the emulator.
+  # null: chosen from the size of the noise. 0: none, and the mock data are the design's own values.
+  held_out_banks: null
+
+
+# ============================================================================ comparison
+# Only for "bpk compare-emulators": several emulators are fitted to the same simulations and judged at the same
+# points, without any inference.
+comparison:
+  # The emulators to compare. null: the one above and every other kind that the data and the installed libraries
+  # allow.
+  emulators: null
+  #emulators:
+  #  # Required in every entry. A name for the tables, at most 60 characters.
+  #  - name: averaged
+  #    # The library. null: the one in emulator.backend.
+  #    #   sklearn    BPK's own emulator.
+  #    #   gpy        The same model fitted by GPy.
+  #    #   surmise    surmise's emulator.
+  #    backend: null
+  #    # Changes to emulator.settings. {}: none. With another library, only training_noise is taken over from there
+  #    # (between sklearn and gpy also pca_components, output_scaling, optimizer_restarts and jitter).
+  #    settings: {hyperparameters: averaged}

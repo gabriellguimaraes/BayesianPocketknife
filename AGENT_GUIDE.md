@@ -128,7 +128,10 @@ the three noisy `training_noise` modes. You still write `parameters.yaml`, `desi
 ## 4. A minimal config
 
 The common case: full measurement covariance, optimized start, DE moves, and a hard failure
-on sampler flags.
+on sampler flags. **Every option, its default, its other choices and what they do:
+[examples/master_config.yaml](examples/master_config.yaml)**, and for the parameter file
+[examples/master_parameters.yaml](examples/master_parameters.yaml). In both, `key: value` is an option
+at its default and `#key: value` one that is off. The tests keep them equal to the code.
 
 ```yaml
 schema_version: 1
@@ -694,7 +697,10 @@ pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
 
 ## 9. Where to read more
 
-[README.md](README.md) sections: [Configuration](README.md#configuration) (every key),
+Every option: [examples/master_config.yaml](examples/master_config.yaml) and
+[examples/master_parameters.yaml](examples/master_parameters.yaml).
+
+[README.md](README.md) sections: [Configuration](README.md#configuration),
 [Priors](README.md#priors), [Scale parameters](README.md#scale-parameters), [Training noise](README.md#training-noise),
 [Noise correlated between design points](README.md#noise-correlated-between-design-points-common-random-numbers),
 [From replicates](README.md#from-replicates-banks-or-bootstrap),

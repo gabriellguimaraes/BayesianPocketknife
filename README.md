@@ -120,6 +120,8 @@ less CPU.
   reduced-thickness p, nucleon width w, fluctuation k) and 35 centrality-binned
   observables. The training data have finite statistics and correlated noise. The data are
   included, so running it does not need TRENTo (about 1 min).
+- [`examples/master_config.yaml`](examples/master_config.yaml): every option there is, explained
+  ([Configuration](#configuration)).
 
 ## Inputs
 
@@ -185,112 +187,32 @@ The loader rejects:
 
 ## Configuration
 
-Every section rejects unknown keys. Options marked "only" have a single supported value.
-They are spelled out explicitly, and any other value is rejected. Each run records every
-default in `config/resolved.yaml`.
+A configuration needs only the options that have no default. This is a complete one:
 
 ```yaml
 schema_version: 1
-run:
-  name: synthetic_example     # required; letters, digits, . _ -
-  seed: 12345                 # required; all other random streams derive from it
-  output_root: results        # default "results"
-inputs:                       # parameters, design, observables, simulations, measurements required
+run: {name: synthetic_example, seed: 12345}
+inputs:
   parameters: parameters.yaml
   design: design.csv
   observables: observables.csv
   simulations: simulations.csv
   measurements: measurements.csv
-  measurement_covariance: null   # required iff likelihood.measurement_covariance is "full"
-  simulation_correlation: null   # required iff training_noise is "correlated_standard_errors" (CSV)
-                                 # or "design_correlated_standard_errors" (HDF5)
-  simulation_replicates: null    # design_correlated_standard_errors only, instead of the above:
-                                 # replicates from which BPK estimates the noise (HDF5)
-  simulation_banks: null         # optional per-bank values for closure (HDF5, kind banks)
-  truth: truth.yaml              # optional
-  validation_design: null        # with closure.truths: validation_points, and only then:
-  validation_simulations: null   #   points simulated apart from the design (CSV, CSV, HDF5)
-  validation_replicates: null
-  source_design: null            # with emulator.settings.multifidelity, and only then:
-  source_simulations: null       #   the source model's runs (CSV, CSV)
-  source_simulation_correlation: null  # their noise, as simulation_correlation
-  source_simulation_replicates: null   #   or as simulation_replicates
 emulator:
-  backend: sklearn            # or: gpy, surmise (see "Emulator libraries"; surmise has its own settings)
-  method: pca_gp              # only
-  settings:
-    pca_components: 3         # required; at most min(n_train - 1, n_observable)
-    input_scaling: training_bounds   # only
-    output_scaling: standard         # or: measurement_sd (see "Output scaling")
-    kernel: matern52                 # only
-    optimizer_restarts: 3
-    training_noise: deterministic    # or: independent_standard_errors, correlated_standard_errors,
-                                     #     design_correlated_standard_errors
-    truncation_error: training_residual   # only
-    jitter: 1.0e-8                   # numerical regularization, not noise
-    hyperparameters: optimized       # or: averaged (see "Averaging over the GP hyperparameters")
-    averaging: null                  # with averaged only; its defaults are
-    #   prior: saas                  #   or: weak
-    #   draws: 32                    #   hyperparameter sets averaged in every prediction
-    #   steps: 1000                  #   emcee steps per PCA component
-    multifidelity: null              # or a block (see "Multifidelity emulation"):
-    #   model: linear                #   or: nonlinear (implementation emukit only)
-    #   implementation: builtin      #   or: emukit (extra 'emukit'; deterministic runs only)
-    #   samples: 100                 #   Monte Carlo samples per prediction, nonlinear only
-validation:
-  method: holdout             # only
-  fraction: 0.2               # required
-  seed: 24680                 # required
-  refit_on_all_data: true     # inference uses the emulator refit on all design points
-  cross_validation_folds: 5   # emulator-error check in the likelihood's metric; null to skip
-  source_counterparts: drop   # multifidelity only: or keep (see "Multifidelity emulation")
-likelihood:
-  family: gaussian            # only
-  measurement_covariance: diagonal_from_standard_errors   # or: full
-  emulator_uncertainty: true
-  emulator_inflation: none    # or: a number >= 1, or cross_validated (see "Emulator error ...")
-  discrepancy: none           # only
+  settings: {pca_components: 3}
+validation: {fraction: 0.2, seed: 24680}
+likelihood: {measurement_covariance: diagonal_from_standard_errors}
 inference:
-  engine: direct              # only
-  sampler: emcee              # only
-  settings:
-    nwalkers: 32              # at least 2 x n_parameter
-    nsteps: 5000
-    discard: 1000
-    thin: 1
-    initialization: prior     # or: optimized (see "Sampler start and checks")
-    # optimization:           # only with initialization: optimized; these are the defaults
-    #   candidates: 4096      #   prior draws scored by the log posterior
-    #   starts: 16            #   best candidates refined by L-BFGS-B
-    #   window: 20.0          #   nats below the best optimum
-    #   initial_scale: 0.02   #   initial ball sd, as a fraction of each prior width
-    #                         #   (normal, lognormal: x sqrt(12) prior sds)
-    on_diagnostic_flags: warn # or: fail
-    moves:                    # proposal mixture (see "Proposal moves"); default: stretch only
-      - {type: stretch, weight: 1.0}   # types: stretch, de
-predictions:
-  posterior_draws: 500
-closure:                      # optional; used by `bpk closure` only
-  truths: design_points       # or: validation_points (see "Closure at validation points")
-  mocks: 100                  # default: min(100, design points inside the prior, or validation points)
-  folds: 5
-  inference: {}               # overrides of inference.settings for the mocks, e.g. {nsteps: 3000, discard: 1000}
-  on_diagnostic_flags: warn   # or: fail (exit code 3 on calibration flags)
-  held_out_banks: null        # with per-bank values: banks held out per mock (default: automatic; 0: off)
-sensitivity:                  # optional
-  enabled: true               # stage of `bpk run`
-  samples: 4096               # Sobol base sample size (power of 2)
-  second_order: false
-  bootstrap: 200
-  emulator_draws: 0           # e.g. 20: emulator-uncertainty bands for the indices
-  draw_samples: 256           # Sobol base sample size per emulator draw (power of 2)
-  constraints: fast           # fast | exact | both (exact needs a posterior: prior-based
-                              # `bpk sensitivity config.yaml` then computes fast only)
-  constraint_points: 200
-  by_observable: true         # linearized constraints per observable too, not only per group
-comparison:                   # optional; used by `bpk compare-emulators` only
-  emulators: null             # a list of {name, backend, settings}; null: a standard list
+  settings: {nwalkers: 32, nsteps: 5000, discard: 1000}
 ```
+
+**Every option is in [`examples/master_config.yaml`](examples/master_config.yaml)**, with its default, its
+other choices, what they do and when to use them. The options of the parameter file are in
+[`examples/master_parameters.yaml`](examples/master_parameters.yaml). Copy the lines you need. The two files
+run as they are, on the synthetic example, and the tests compare them with the code, so they are complete.
+
+Unknown keys, values that do not exist and options that contradict each other are rejected with a message that
+names the key. Each run records every default in `config/resolved.yaml`.
 
 **Choosing `pca_components`.** Run with a few values and compare the validation section of
 `summary.md`:
