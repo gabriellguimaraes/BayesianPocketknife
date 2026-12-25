@@ -120,7 +120,7 @@ the three noisy `training_noise` modes. You still write `parameters.yaml`, `desi
 | `design columns must be exactly 'design_id' plus the emulated parameters` | Remove scale-parameter columns from `design.csv` |
 | `parameters must match parameters.yaml exactly` | `truth.yaml` lacks a parameter, often a scale parameter |
 | `pca_components = k is too large` | k ≤ min(n_train − 1, n_observable) |
-| `nwalkers = N must be at least` | ≥ 2 n_parameter (stretch) or 2 (n_parameter + 1) (DE); scale parameters count |
+| `nwalkers = N must be at least` | ≥ 2 (n_parameter + 1), or 2 n_parameter with `stretch` moves alone; scale parameters count |
 | `multifidelity is set but` / `is given but emulator.settings.multifidelity is not set` | `source_design` and `source_simulations` go with an `emulator.settings.multifidelity` block, and only with it |
 | `is given but` / `is not given` | File entries must match modes: `full` needs `measurement_covariance`, the two correlated noise modes need `simulation_correlation` (`design_correlated_standard_errors`: or `simulation_replicates`, not both), other modes must not have them |
 | `the standard errors are estimated from the replicates` | With `simulation_replicates`, remove the `standard_error` column |
@@ -173,10 +173,9 @@ inference:
   engine: direct               # only value
   sampler: emcee               # only value
   settings:
-    nwalkers: 32               # >= 2 (n_parameter + 1) with DE
+    nwalkers: 32               # >= 2 (n_parameter + 1)
     nsteps: 5000
     discard: 1000              # burn-in, < nsteps
-    moves: [{type: de}]        # differential evolution (default: stretch)
     on_diagnostic_flags: fail  # sampler flags end the run with exit code 3 (default: warn)
 closure:                       # read only by `bpk closure`
   inference: {nsteps: 3000, discard: 1000}  # shorter chains for the mocks
@@ -187,10 +186,10 @@ closure:                       # read only by `bpk closure`
 | `pca_components` (required) | The smallest k with holdout RMS z ≈ 1, truncation ratio ≈ 1 and emulator error small against the measurement errors (recipe 5.3). At most min(n_train − 1, n_observable) |
 | `output_scaling` (`standard`) | `measurement_sd` divides each observable by its measurement error before PCA: 10–25% lower emulator error in heavy-ion tests. Use it for a final analysis of one settled, mostly uncorrelated measurement set of mixed precision. Keep `standard` if the emulator serves several datasets or the errors may still change (then refit) |
 | `training_noise` (`deterministic`) | Simulator averages over finitely many events: `independent_standard_errors`. Observables from the same events: `correlated_standard_errors`. Design points share random numbers (CRN): `design_correlated_standard_errors` |
-| `nwalkers` (required) | At least 2 (n_parameter + 1) with DE. The examples use 32 for 2 parameters and 64 for 7 |
+| `nwalkers` (required) | At least 2 (n_parameter + 1). The examples use 32 for 2 parameters and 64 for 7 |
 | `nsteps`, `discard` (required) | Need nsteps − discard ≥ 50 τ_max and discard ≥ 3 τ_max (τ in `inference/diagnostics.json`). Extend a short chain with `bpk resume --nsteps`. `thin` (1) thins the saved samples |
 | `initialization` (`optimized`) | Keep it: walkers start near the best optimum. With `prior` they start at prior draws, and with informative data some strand far from the posterior. Tuning: `optimization: {candidates: 4096, starts: 16, window: 20.0, initial_scale: 0.02}` (the defaults) |
-| `moves` (stretch) | `[{type: de}]` mixes about 3× faster. Mixtures take `weight`; each type at most once |
+| `moves` (`[{type: de}]`) | Keep it: differential evolution needs 1.4 to 5 times fewer steps than emcee's `stretch`. If walkers get stuck (20 or more parameters at their prior bounds): `[{type: de, weight: 0.8}, {type: stretch, weight: 0.2}]` |
 | `on_diagnostic_flags` (`warn`) | `fail` for final or unattended runs; `warn` for short exploratory runs |
 | `emulator.settings.multifidelity` (null) | With source runs (recipe 5.9): `{model: linear}` (builtin; `implementation: emukit` cross-checks it with Emukit's model) or `{model: nonlinear, implementation: emukit}` for a source related to the target nonlinearly. `validation.source_counterparts` (`drop`): whether a held-out target point's source run at the same parameters is held out too; keep `drop` |
 | `validation.cross_validation_folds` (5) | Folds of the emulator-error check; `null` skips it. When infeasible, the default is skipped with a warning, an explicit value is an error |
@@ -444,8 +443,7 @@ emulator = bpk.make_emulator(settings, seed=1).fit(   # PCAGPEmulator, or multif
 prediction = emulator.predict([[0.3, 1.0]])   # emulated parameters only; .mean (n, m), .cov (n, m, m)
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator, data.measurement,
                       data.measurement_cov, scale_powers=data.scale_powers)
-result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_seed=2, sampler_seed=3,
-                       moves=[("de", 1.0)])
+result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=1000, init_seed=2, sampler_seed=3)
 print(result.diagnostics["flags"], result.summary_table(data.truth))
 ```
 
@@ -675,7 +673,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 A run is good when:
 - `status.json`: `status` is `completed`, and every entry in `warnings` is understood.
 - `inference/diagnostics.json`: `flags` is empty, which means ≥ 50 τ after burn-in, burn-in
-  ≥ 3 τ, mean acceptance in [0.1, 0.9], no stuck or stranded walkers, and no missed mode.
+  ≥ 3 τ, mean acceptance in [0.02, 0.9], no stuck or stranded walkers, and no missed mode.
 - `validation/metrics.json`: `marginal.rms_z` ≈ 1 (warns if under 80% lie within 2 sd),
   `retained_components.verdict` not `too_large`, `truncation.energy_ratio` ≈ 1 (warns above
   2), `cross_validation.likelihood_chi2_per_observable` ≈ 1,

@@ -366,9 +366,9 @@ class EmceeSettings(_Section):
     initialization: Literal["prior", "optimized"] = "optimized"
     optimization: OptimizationSettings | None = None
     on_diagnostic_flags: Literal["warn", "fail"] = "warn"
-    #: Proposal mixture; the default is emcee's stretch move alone.
+    #: Proposal mixture; the default is differential evolution alone.
     moves: Annotated[list[MoveSettings], Field(min_length=1)] = Field(
-        default_factory=lambda: [MoveSettings(type="stretch")]
+        default_factory=lambda: [MoveSettings(type="de")]
     )
 
     @model_validator(mode="after")

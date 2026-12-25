@@ -20,7 +20,7 @@ def test_example_config_resolves_defaults(example_dir):
     assert resolved["inference"]["settings"]["optimization"] == {
         "candidates": 4096, "starts": 16, "window": 20.0, "initial_scale": 0.02}
     assert resolved["inference"]["settings"]["on_diagnostic_flags"] == "warn"
-    assert resolved["inference"]["settings"]["moves"] == [{"type": "stretch", "weight": 1.0}]
+    assert resolved["inference"]["settings"]["moves"] == [{"type": "de", "weight": 1.0}]
 
 
 def test_move_mixture_is_parsed(example_dir):

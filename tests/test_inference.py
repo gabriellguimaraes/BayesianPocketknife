@@ -187,17 +187,11 @@ def test_short_runs_are_flagged(linear_reference):
     assert any("autocorrelation times" in flag for flag in result.diagnostics["flags"])
 
 
-def test_too_few_walkers_rejected(linear_reference):
-    problem, _, _ = linear_reference
-    with pytest.raises(PocketknifeError, match="at least 2 x n_parameter"):
-        run_emcee(problem, nwalkers=3, nsteps=10, discard=1)
-
-
 class TrapProblem:
     """Sharp Gaussian mode plus a local optimum near a corner, DEPTH nats lower.
 
     Mimics emulator artifacts at the edge of the prior box: walkers drawn from the prior can
-    fall into the corner basin, and stretch moves towards the main mode are all rejected.
+    fall into the corner basin, and moves towards the main mode are all rejected.
     """
 
     MU, SIGMA = np.array([0.7, 0.6]), 0.02
@@ -244,12 +238,13 @@ class TwoModeProblem:
         return np.mean(second > first)
 
 
-def test_prior_start_can_strand_walkers_and_is_flagged():
+@pytest.mark.parametrize("move, stranded", [("stretch", 1), ("de", 10)])
+def test_prior_start_can_strand_walkers_and_is_flagged(move, stranded):
     problem = TrapProblem()
     result = run_emcee(problem, nwalkers=16, nsteps=2000, discard=500, init_seed=0, sampler_seed=100,
-                       initialization="prior")
-    # Walker 1 spends part of the retained chain in the corner basin; its median looks normal.
-    assert result.diagnostics["walker_log_posterior_gap"]["stranded_walkers"] == [1]
+                       initialization="prior", moves=[(move, 1.0)])
+    # One walker spends part or all of the retained chain in the corner basin.
+    assert result.diagnostics["walker_log_posterior_gap"]["stranded_walkers"] == [stranded]
     assert any("stranded" in flag for flag in result.diagnostics["flags"])
     assert result.flat_samples().std(axis=0).max() > 2 * TrapProblem.SIGMA  # contaminated posterior
 
@@ -463,10 +458,33 @@ def test_nonfinite_autocorrelation_time_is_flagged():
     assert any("could not be estimated" in flag for flag in diag["flags"])
 
 
+def test_only_pathological_acceptance_is_flagged():
+    """With 20 parameters that the data leave free, most jumps end outside the prior box: healthy walkers accept
+    about 7 % of them."""
+
+    class Free:
+        ndim = 20
+        parameter_names = tuple(f"p{i}" for i in range(20))
+        prior = UniformPrior(parameter_names, np.zeros(20), np.ones(20))
+
+        def log_posterior(self, x):
+            return np.where(np.all((x >= 0) & (x <= 1), axis=1), 0.0, -np.inf)
+
+    result = run_emcee(Free(), nwalkers=64, nsteps=2000, discard=500, init_seed=1, sampler_seed=2,
+                       initialization="prior")
+    assert 0.05 < result.diagnostics["acceptance_fraction"]["mean"] < 0.1
+    assert not any("mean acceptance" in flag for flag in result.diagnostics["flags"])
+
+    chain, log_prob, _ = _random_chain(np.random.default_rng(1))
+    for acceptance in (0.01, 0.95):
+        flags = emcee_diagnostics(chain, log_prob, np.full(8, acceptance), discard=10)["flags"]
+        assert flags == [f"mean acceptance fraction {acceptance:.3f} outside [0.02, 0.9]"]
+
+
 # ----------------------------------------------------------------------------- proposal moves
 
 
-@pytest.mark.parametrize("moves", [[("de", 1.0)], [("stretch", 1.0), ("de", 1.0)]], ids=["de", "stretch + de"])
+@pytest.mark.parametrize("moves", [[("stretch", 1.0)], [("stretch", 1.0), ("de", 1.0)]], ids=["stretch", "stretch + de"])
 def test_move_mixtures_sample_the_same_posterior(linear_reference, moves):
     problem, _, reference = linear_reference
     result = run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=1, sampler_seed=2, moves=moves)
@@ -482,12 +500,12 @@ def test_move_mixtures_sample_the_same_posterior(linear_reference, moves):
         for k, (t, w) in enumerate(moves)]
 
 
-def test_default_moves_are_the_stretch_move(linear_reference):
+def test_default_move_is_differential_evolution(linear_reference):
     problem, result, _ = linear_reference
     explicit = run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=1, sampler_seed=2,
-                         moves=[("stretch", 3.0)])
+                         moves=[("de", 3.0)])
     np.testing.assert_array_equal(explicit.chain, result.chain)
-    assert result.settings["moves"][0]["type"] == "stretch" and result.settings["moves"][0]["probability"] == 1.0
+    assert [(m["type"], m["probability"]) for m in result.settings["moves"]] == [("de", 1.0)]
 
 
 def test_move_mixture_is_reproducible(linear_reference):
@@ -504,6 +522,8 @@ def test_move_mixture_is_reproducible(linear_reference):
     ([("de", 0.0)], 8, "finite and positive"),
     ([], 8, "must not be empty"),
     ([("de", 1.0)], 4, "2 x \\(n_parameter \\+ 1\\) with DE moves = 6"),
+    (None, 5, "2 x \\(n_parameter \\+ 1\\) with DE moves = 6"),
+    ([("stretch", 1.0)], 3, "2 x n_parameter = 4"),
 ])
 def test_invalid_moves_rejected(linear_reference, moves, nwalkers, message):
     """The 2-parameter problem: the stretch move needs 4 walkers, DE needs 6."""

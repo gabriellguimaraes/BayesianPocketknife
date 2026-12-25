@@ -46,12 +46,13 @@ from .likelihood import Problem
 DIAGNOSTIC_THRESHOLDS = {
     "min_steps_per_tau_after_discard": 50,
     "min_discard_per_tau": 3,
-    # The stretch move has no step size to tune; low-dimensional near-Gaussian posteriors
-    # routinely give 0.6-0.7, so only clearly pathological values are flagged.
-    "acceptance_range": [0.1, 0.9],
+    # The moves have no step size to tune, and healthy chains range from 0.7 (stretch, near-Gaussian posterior of few
+    # parameters) to 0.04 (either move, 30 parameters that the data hardly constrain), so only clearly pathological
+    # values are flagged.  Whether the chain is long enough is judged by its autocorrelation time.
+    "acceptance_range": [0.02, 0.9],
     "stuck_walker_relative_acceptance": 0.25,
     # A walker this many nats below the ensemble median at the same step sits in another region
-    # (e.g. a local optimum the stretch move cannot leave); flagged if it happens at any retained step.
+    # (e.g. a local optimum the moves cannot leave); flagged if it happens at any retained step.
     # The limit is the (1 - tail probability) quantile of chi2(n_parameter) / 2, the log-posterior drop
     # of a Gaussian posterior: 27.6 nats for 2 parameters, 35.4 for 7, 50 for 20.  Healthy chains in
     # paired closure studies (2-7 parameters, 280 mock analyses) reached at most 18 nats; the
@@ -588,14 +589,14 @@ MOVES = {
 }
 
 
-def minimum_walkers(ndim: int, move_types: Sequence[str] = ("stretch",)) -> int:
+def minimum_walkers(ndim: int, move_types: Sequence[str]) -> int:
     """Smallest ensemble for the moves: 2 ndim for the stretch move; 2 (ndim + 1) with DE, whose
     difference vectors of the other half-ensemble must span all ndim directions."""
     return 2 * (ndim + 1) if "de" in move_types else 2 * ndim
 
 def build_moves(moves: Sequence[tuple[str, float]] | None) -> tuple[list, list[dict[str, Any]]]:
-    """emcee move mixture and its description; the default is the stretch move alone."""
-    moves = list(moves) if moves is not None else [("stretch", 1.0)]
+    """emcee move mixture and its description; the default is differential evolution alone."""
+    moves = list(moves) if moves is not None else [("de", 1.0)]
     if not moves:
         raise PocketknifeError("moves must not be empty")
     types = [t for t, _ in moves]
@@ -846,10 +847,10 @@ def run_emcee(
 ) -> EmceeResult:
     """Sample ``problem.log_posterior`` with emcee.
 
-    ``moves`` is a proposal mixture of ``(type, weight)`` pairs with type ``"stretch"`` or
-    ``"de"`` (differential evolution); each step uses one move chosen with probability
-    proportional to its weight, drawn from the sampler's random state.  The default is emcee's
-    stretch move alone.
+    ``moves`` is a proposal mixture of ``(type, weight)`` pairs with type ``"de"`` (differential
+    evolution) or ``"stretch"`` (emcee's stretch move); each step uses one move chosen with
+    probability proportional to its weight, drawn from the sampler's random state.  The default is
+    differential evolution alone.
 
     Walkers start near the best posterior optimum (``initialization="optimized"``, see
     :func:`optimized_start`) or from independent prior draws (``"prior"``); either way the starting

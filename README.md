@@ -528,7 +528,7 @@ small compared with the measurement errors.
 - **`initialization: prior`.** The walkers start from independent prior draws. That fails when
   the posterior has local optima far below its main mode. A typical case is an informative
   likelihood where the emulator extrapolates into a corner of the prior box. A walker that
-  starts in such a basin cannot leave it, because every stretch move towards the other walkers
+  starts in such a basin cannot leave it, because every move towards the other walkers
   lowers its log posterior. The posterior then comes out much too wide.
 - **Missed modes are checked (optimized start).** An optimum within the window can lie behind a
   dip of the log posterior, and no walker starts there. After the sampling, the share of the
@@ -562,22 +562,27 @@ small compared with the measurement errors.
 For unattended runs use `on_diagnostic_flags: fail`.
 
 **Proposal moves.** `moves` sets emcee's proposal mixture. Each step uses one move, chosen
-at random with probability proportional to its `weight`.
-- **`stretch` (default).** emcee's affine-invariant stretch move.
-- **`de`.** Differential evolution: a walker jumps by a scaled difference between two walkers
-  of the other half of the ensemble. It is affine-invariant too, and it often mixes much
-  faster.
-  - On a 6-parameter heavy-ion posterior it gave about 3× shorter autocorrelation times than
-    `stretch` (τ ≈ 22 against 68) at the same cost, with the same posterior.
-  - DE needs nwalkers ≥ 2 (n_parameter + 1), so that the difference vectors span every
+at random with probability proportional to its `weight`. Both moves are affine-invariant and
+sample the same posterior.
+- **`de` (default).** Differential evolution: a walker jumps by a scaled difference between two
+  walkers of the other half of the ensemble.
+  - It needed 1.4 to 5 times fewer steps than `stretch` in 40 test cases (2 to 18 parameters,
+    Gaussian and other shapes), and about 3 times fewer in two heavy-ion analyses with 6 and 7
+    parameters.
+  - It needs nwalkers ≥ 2 (n_parameter + 1), so that the difference vectors span every
     direction.
+- **`stretch`.** emcee's stretch move, its own default. It needs nwalkers ≥ 2 n_parameter.
+
+A mixture helps if walkers get stuck. That happened in tests with about 20 parameters or more
+that all had their posterior at a prior bound. With 24 of them, `de` alone left a stuck walker in
+7 of 12 chains, and this mixture in none:
 
 ```yaml
     moves:
-      - {type: de}
+      - {type: de, weight: 0.8}
+      - {type: stretch, weight: 0.2}
 ```
 
-Mixtures such as `[{type: stretch, weight: 0.5}, {type: de, weight: 0.5}]` are allowed.
 emcee's snooker move is deliberately not offered: in emcee 3.1.6 it samples a measurably
 wrong posterior (widths about 0.67× the truth on a test problem).
 
@@ -1289,7 +1294,7 @@ Limits and advice:
   - The study checks this assumption for each emulated parameter (a Kolmogorov–Smirnov test
     of evenness) and flags a clearly uneven design.
 - **Sampler flags.** Mocks whose sampler raised flags are counted and reported; stranded
-  walkers make posteriors too wide. DE moves make the mocks about 3× cheaper.
+  walkers make posteriors too wide.
 - **Cost.** It is one inference per mock, so use `--jobs`. Each mock needs fewer steps than
   a final analysis, because only its quantiles are used.
 
@@ -1552,8 +1557,7 @@ emulator.save("my_emulator")                        # bpk.load_emulator("my_emul
 
 problem = bpk.Problem(bpk.Prior.from_parameters(data.parameters), emulator,
                       data.measurement, data.measurement_cov)
-result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5,
-                       moves=[("de", 1.0)])         # default: stretch
+result = bpk.run_emcee(problem, nwalkers=32, nsteps=3000, discard=500, init_seed=4, sampler_seed=5)
 print(result.summary_table(data.truth))
 ```
 
@@ -1635,7 +1639,7 @@ The suite checks:
   error by one common, cross-validated factor; it does not model which terms are understated.
 - **Multifidelity.** There are two fidelities, and Emukit's models take deterministic runs only
   (see [Multifidelity emulation](#multifidelity-emulation)).
-- **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
+- **Sampler.** There is one emcee ensemble, with differential-evolution and/or stretch moves.
   A separated posterior mode that the walkers missed is flagged, if an optimizer run found it,
   but not sampled.
 - **Closure tests.** A closure test at one point with one noise realization is a single

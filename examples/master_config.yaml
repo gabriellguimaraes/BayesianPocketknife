@@ -318,8 +318,8 @@ inference:
   sampler: emcee
 
   settings:
-    # Required. Number of walkers: at least 2 x the number of parameters, or 2 x (that number + 1) with moves of
-    # type de. Scale parameters count.
+    # Required. Number of walkers: at least 2 x (the number of parameters + 1), or 2 x the number of parameters with
+    # moves of type stretch alone. Scale parameters count.
     nwalkers: 32
 
     # Required. Number of steps of every walker.
@@ -365,14 +365,14 @@ inference:
     # How the walkers move: a list, with each type at most once. Every step uses one of them.
     moves:
       # Required in every entry. Kind of move.
-      #   stretch    emcee's usual move. Alone, it is the default.
-      #   de         Differential evolution: jumps along the difference of two other walkers. It often needs fewer
-      #              steps (a third, on a posterior with 6 parameters).
-      - type: stretch
+      #   de         Differential evolution: jumps along the difference of two other walkers. Alone, it is the default.
+      #   stretch    emcee's usual move. It needs more steps (about three times as many on posteriors with 6 and 7
+      #              parameters). A little of it helps if walkers get stuck.
+      - type: de
         # How often this move is chosen, relative to the others (above 0).
         weight: 1.0
-      #- type: de
-      #  weight: 1.0
+      #- type: stretch
+      #  weight: 0.25
 
 
 # ============================================================================ predictions

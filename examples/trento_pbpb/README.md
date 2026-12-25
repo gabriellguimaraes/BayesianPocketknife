@@ -84,8 +84,8 @@ counted as truncation error.
 
 ## Results (seed 5021)
 
-No sampler flags (64 walkers × 10,000 steps from an optimized start, DE moves; τ ≈ 31–35,
-ESS ≈ 14,500–16,500).
+No sampler flags (64 walkers × 10,000 steps from an optimized start, DE moves; τ ≈ 31–37,
+ESS ≈ 14,000–16,500).
 
 | parameter | posterior mean ± sd | truth | posterior sd / prior sd |
 | --- | --- | --- | --- |
@@ -131,13 +131,13 @@ How it works:
 
 With 100 mocks, calibrated posteriors give 0.59–0.77 at 68% and 0.90–0.99 at 95%.
 
-The sampler settings come from this study. The earlier settings were stretch moves with
-walkers started from the prior. They were fine for the measured data, but 63 of the 100 mocks
-raised sampler flags:
+BPK's default start and moves of the walkers come partly from this study. The earlier defaults
+were stretch moves with walkers started from the prior. They were fine for the measured data, but
+63 of the 100 mocks raised sampler flags:
 - 60 had chains shorter than 50 autocorrelation times (τ ≈ 165);
 - 22 had walkers stranded at a local optimum.
 
-With the optimized start and DE moves: τ ≈ 42, and none raised flags.
+With the optimized start and DE moves, now the defaults: τ ≈ 42, and none raised flags.
 
 The cross-validation check gives likelihood χ²/m = 1.00. The emulator error is as large as
 the likelihood assumes.

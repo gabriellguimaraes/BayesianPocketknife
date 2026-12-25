@@ -33,8 +33,8 @@ bpk run examples/synthetic/config_full_covariance.yaml
   - The component GP variances are conservative (χ²/dof ≈ 0.11). This is reported as a
     note.
 
-**Diagonal example.** The posterior is θ₁ = 0.321 ± 0.014, θ₂ = 1.29 ± 0.05. The truth lies
-on the 88% joint highest-posterior-density contour (consistent), even though the marginal
+**Diagonal example.** The posterior is θ₁ = 0.321 ± 0.015, θ₂ = 1.29 ± 0.05. The truth lies
+on the 89% joint highest-posterior-density contour (consistent), even though the marginal
 95% interval of θ₁ just misses it (truth percentile 0.977).
 
 This comes from the noise realization, not from the emulator. The posterior computed on a
@@ -44,7 +44,7 @@ wider in θ₂, reflecting its own uncertainty. With noise-free data, the exact 
 centred on the truth. `tests/test_pipeline.py` checks these comparisons.
 
 **Full-covariance example.** This uses a different noise draw. The posterior is
-θ₁ = 0.350 ± 0.016, θ₂ = 1.21 ± 0.06, with the truth near the centre (2% HPD contour).
+θ₁ = 0.351 ± 0.016, θ₂ = 1.21 ± 0.06, with the truth near the centre (2% HPD contour).
 
 These are single closure checks with one noise realization each. They are not a calibration
 study.
