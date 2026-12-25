@@ -689,7 +689,7 @@ held-out banks, also read the `caveats` in `closure/held_out_banks.json`.
 Tests, from a clone with the `dev` extra:
 
 ```bash
-pytest -q                  # whole suite, several minutes
+pytest -q -n auto          # whole suite in parallel, a few minutes (set OPENBLAS_NUM_THREADS=1)
 pytest -q -m "not slow"    # without the slow end-to-end tests
 ```
 

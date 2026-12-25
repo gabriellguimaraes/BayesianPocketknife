@@ -15,8 +15,11 @@ The tests of the optional libraries run only where these are installed:
 ## Tests
 
 ```bash
-OPENBLAS_NUM_THREADS=1 pytest -q        # a few minutes
+OPENBLAS_NUM_THREADS=1 pytest -q -n auto     # a few minutes; without -n auto, one test after the other
 ```
+
+GitHub runs them after every push: with Python 3.10 to 3.14, with the oldest libraries that `pyproject.toml` allows,
+and with Emukit, GPy and surmise (`.github/workflows/tests.yml`).
 
 What they check:
 - **Inputs:** the order of the rows does not matter, and everything that should be refused is.

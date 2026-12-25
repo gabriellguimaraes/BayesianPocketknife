@@ -453,7 +453,7 @@ def test_a_run_with_each_emulator(example_dir, emulator, library):
     edit_yaml(example_dir / "config.yaml", mutate)
     record = bpk.run_analysis(example_dir / "config.yaml")
     text = (record.run_dir / "summary.md").read_text()
-    assert "unavailable" not in text
+    assert "(section " not in text  # every part of the report could be written
     assert {None: "averaged over", "GPy": "PCA-GP with GPy's GPs", "surmise": "surmise's PCGP"}[library] in text
     if library:
         assert json.loads((record.run_dir / "provenance.json").read_text())["packages"][library]
