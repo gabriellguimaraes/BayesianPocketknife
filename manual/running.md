@@ -27,7 +27,7 @@ the files.
 | 1 | An unexpected error, with a Python traceback |
 | 2 | Invalid configuration or inputs, or another problem that BPK recognizes; the message names the file, key or identifier at fault |
 | 3 | The [sampler checks](sampling.md#checks) failed, with `inference.settings.on_diagnostic_flags: fail`. For `bpk closure`: calibration flags, with `closure.on_diagnostic_flags: fail` |
-| 4 | `bpk run` or `bpk resume` was interrupted (Ctrl-C or SIGTERM). The message gives the command that continues it |
+| 4 | Interrupted (Ctrl-C or SIGTERM). For `bpk run` and `bpk resume` the message gives the command that continues the run. The other commands have to be started again |
 
 For unattended runs, set `on_diagnostic_flags: fail`.
 
@@ -71,6 +71,9 @@ to an uninterrupted one.
     with code 4.
   - A run killed outright (SIGKILL, a node failure) keeps the status `running`. It can be
     resumed too: `status.json` is updated after every stage.
+  - `bpk closure`, `bpk sensitivity` and `bpk compare-emulators` are marked and exit in the same
+    way, but cannot be resumed. A `bpk closure --jobs N` ends its worker processes too, unless it
+    is killed outright: then stop those that are left yourself.
 - **Resuming** finishes the run in its own directory:
 
   ```bash

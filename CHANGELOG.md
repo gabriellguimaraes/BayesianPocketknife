@@ -49,6 +49,9 @@ What changed for users of BayesianPocketknife, newest first. From 1.0.0 on, the 
 - `bpk closure` with `emulator_inflation: cross_validated`, for runs that share no noise but come in the format for
   common random numbers: each mock's factor is now estimated as in `bpk run`.
 - `bpk resume --discard` could be refused because of the closure study's shorter chains.
+- `bpk closure --jobs` left worker processes behind when it was stopped with SIGTERM (`kill`). Now `bpk closure`,
+  `bpk sensitivity` and `bpk compare-emulators` treat Ctrl-C and SIGTERM as `bpk run` does: status `interrupted` and
+  exit code 4.
 - `bpk sensitivity config.yaml --exact` is refused at once, not after fitting the emulator.
 - An observable called `NA` or `null` lost its name in a resumed run, and a `|` in a name broke the summary's tables.
 

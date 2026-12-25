@@ -53,7 +53,7 @@ An attribute is `None` if the run has no such result. The record of a closure st
 - `SamplerCheckError` and `CalibrationCheckError`: the checks of a run or closure study found something, and its
   `on_diagnostic_flags` is `fail`. The run directory is complete and says what.
 
-`RunInterrupted`, a `KeyboardInterrupt`, says that a run was stopped with Ctrl-C or SIGTERM. Warnings are
+`RunInterrupted`, a `KeyboardInterrupt`, says that a run or study was stopped with Ctrl-C or SIGTERM. Warnings are
 `PocketknifeWarning`s.
 
 ## Step by step

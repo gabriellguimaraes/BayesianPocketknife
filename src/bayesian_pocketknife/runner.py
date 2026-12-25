@@ -584,14 +584,13 @@ def _logging_to(run_dir: Path) -> Iterator[None]:
         handler.close()
 
 
-def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
-    """Run ``work`` on ``record`` and finalize status.json (and summary.md for a stopped run).
-
-    The caller holds the run's lock and log handler.
-    """
+@contextmanager
+def _finalized(record: RunRecord, what: str, hint: Callable[[], str]) -> Iterator[None]:
+    """Around the work of a run or study: Ctrl-C and SIGTERM raise RunInterrupted, whose message ends with ``hint()``,
+    and status.json gets its final state."""
     try:
         with _sigterm_interrupts():
-            work()
+            yield
         record.status = "completed"
     except BaseException as error:
         interrupted = isinstance(error, KeyboardInterrupt)
@@ -599,14 +598,36 @@ def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
         record.error_type = type(error).__name__
         record.error = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
         if interrupted:
-            message = f"run interrupted in stage {record.failed_stage} ({record.error}); {continue_hint(record.run_dir)}"
+            message = f"{what} interrupted in stage {record.failed_stage} ({record.error}); {hint()}"
             logger.error("%s", message)
             raise RunInterrupted(message) from error
-        logger.error("run failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
+        logger.error("%s failed in stage %s:\n%s", what, record.failed_stage, traceback.format_exc())
         raise
     finally:
         record.finished = record.finished or _now()
         record.write_status()
+
+
+@contextmanager
+def _study(record: RunRecord, what: str, input_warnings) -> Iterator[None]:
+    """Around the work of a closure study, sensitivity analysis or comparison of emulators (``what``), none of which can
+    be resumed: its log file, the warnings about its inputs and its state in status.json."""
+    with _logging_to(record.run_dir):
+        record.add_warnings("inputs", input_warnings)
+        record.write_status()
+        with _finalized(record, what, lambda: "it cannot be resumed: start it again"):
+            yield
+
+
+def _drive(record: RunRecord, work: Callable[[], None]) -> RunRecord:
+    """Run ``work`` on ``record`` and finalize status.json (and summary.md for a stopped run).
+
+    The caller holds the run's lock and log handler.
+    """
+    try:
+        with _finalized(record, "run", lambda: continue_hint(record.run_dir)):
+            work()
+    finally:
         if record.status != "completed":
             try:
                 from .report import write_summary

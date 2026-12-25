@@ -33,9 +33,7 @@ Each mock has its own seeds, derived from ``run.seed``; results do not depend on
 
 from __future__ import annotations
 
-import logging
 import time
-import traceback
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -65,6 +63,7 @@ from .runner import (
     _archive_inputs,
     _now,
     _stage,
+    _study,
     _write_json,
     create_run_directory,
     derive_seeds,
@@ -1151,33 +1150,15 @@ def run_closure(
         held_out_banks = 0 if config.closure.truths == "validation_points" else resolve_held_out_banks(config, dataset)
 
     run_dir = create_run_directory(config.output_root / f"{config.run.name}-closure")
-    handler = logging.FileHandler(run_dir / "run.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > logging.INFO:
-        logger.setLevel(logging.INFO)
     record = ClosureRecord(run_dir=run_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                            preflight=summary, started=started, n_mocks=n_mocks, jobs=jobs,
                            inference_settings=settings)
     if held_out_banks:
         record.bank_holdout = BankHoldout.plan(dataset.bank_values.replicates.shape[2], held_out_banks,
                                                record.seeds["closure"])
-    record.add_warnings("inputs", caught)
-    record.write_status()
-    logger.info("closure run directory: %s", run_dir)
-    try:
+    with _study(record, "closure study", caught):
+        logger.info("closure run directory: %s", run_dir)
         _execute(record)
-        record.status = "completed"
-    except BaseException as error:
-        record.status = "failed"
-        record.error = f"{type(error).__name__}: {error}"
-        logger.error("closure study failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
-        raise
-    finally:
-        record.finished = record.finished or _now()
-        record.write_status()
-        logger.removeHandler(handler)
-        handler.close()
     logger.info("closure study completed: %s", run_dir)
     return record
 

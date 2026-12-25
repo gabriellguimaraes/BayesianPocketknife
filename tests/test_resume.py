@@ -6,6 +6,9 @@ import json
 import os
 import shutil
 import signal
+import subprocess
+import sys
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,6 +20,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import bayesian_pocketknife.closure as closure
+import bayesian_pocketknife.comparison as comparison
 import bayesian_pocketknife.inference as inference
 import bayesian_pocketknife.runner as runner
 import bayesian_pocketknife.sensitivity as sensitivity
@@ -267,6 +272,61 @@ def test_a_run_that_failed_after_inference_is_finished(setup, monkeypatch):
     assert status["warnings"][: len(first)] == first
     inference = [w["message"] for w in status["warnings"] if w["stage"] == "inference"]
     assert inference and len(inference) == len(set(inference))
+
+
+# --------------------------------------------------------------------------- interrupted studies
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("command, module, function, stage", [
+    ("closure", closure, "_run_mock", "mocks"),
+    ("sensitivity", sensitivity, "analyse", "sensitivity"),
+    ("compare-emulators", comparison, "compare", "comparison"),
+], ids=["closure", "sensitivity", "compare-emulators"])
+def test_an_interrupted_study_says_so(setup, monkeypatch, capsys, command, module, function, stage, sig):
+    def stopped(*args, **kwargs):
+        os.kill(os.getpid(), sig)
+        raise AssertionError("the signal did not stop the study")
+
+    monkeypatch.setattr(module, function, stopped)
+    folder = setup.runs.with_name(f"{setup.runs.name}-{command.removeprefix('compare-')}")
+    before = set(folder.iterdir()) if folder.is_dir() else set()
+    previous = signal.getsignal(signal.SIGTERM)
+    assert _quiet(main, [command, str(setup.config)]) == 4
+    assert signal.getsignal(signal.SIGTERM) == previous
+    assert "it cannot be resumed: start it again" in capsys.readouterr().err
+    status = _status(_new_run(folder, before))
+    assert (status["status"], status["failed_stage"]) == ("interrupted", stage) and status["finished"]
+    assert ("SIGTERM received" in status["error"]) == (sig == signal.SIGTERM)
+
+
+def _running(group: int) -> list[str]:
+    """The processes of a process group that have not ended, as `ps` shows them."""
+    table = subprocess.run(["ps", "-A", "-ww", "-o", "pgid=,stat=,args="], capture_output=True, text=True, check=True).stdout
+    rows = [line.split(None, 2) for line in table.splitlines()]
+    return [row[-1] for row in rows if row[0] == str(group) and not row[1].startswith("Z")]
+
+
+@pytest.mark.skipif(shutil.which("ps") is None, reason="needs ps")
+def test_a_closure_stopped_by_sigterm_ends_its_workers(setup, tmp_path):
+    command = [sys.executable, "-m", "bayesian_pocketknife.cli", "closure", str(setup.long), "--jobs", "2",
+               "--output-root", str(tmp_path)]
+    study = subprocess.Popen(command, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+                             start_new_session=True, env={**os.environ, "OPENBLAS_NUM_THREADS": "1"})
+    try:
+        assert any(" done" in line for line in study.stderr)  # the first mocks: the workers exist and have more to do
+        assert sum("popen_loky" in process for process in _running(study.pid)) == 2, _running(study.pid)
+        os.kill(study.pid, signal.SIGTERM)  # to the study alone, as `kill` does
+        assert study.wait(timeout=60) == 4
+        deadline = time.monotonic() + 30
+        while _running(study.pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert _running(study.pid) == []
+    finally:
+        study.stderr.close()
+        if study.poll() is None or _running(study.pid):
+            os.killpg(study.pid, signal.SIGKILL)
+        study.wait()
 
 
 # --------------------------------------------------------------------------- extending a run

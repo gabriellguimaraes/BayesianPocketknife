@@ -359,6 +359,7 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
         _archive_inputs,
         _now,
         _stage,
+        _study,
         _write_json,
         create_run_directory,
         derive_seeds,
@@ -379,16 +380,9 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
             raise ValueError("output_root override requires a configuration path")
         dataset = load_dataset(config)
     out = create_run_directory(config.output_root / f"{config.run.name}-emulators")
-    handler = logging.FileHandler(out / "run.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > logging.INFO:
-        logger.setLevel(logging.INFO)
     record = ComparisonRecord(run_dir=out, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                               preflight={}, started=started)
-    record.add_warnings("inputs", caught)
-    record.write_status()
-    try:
+    with _study(record, "comparison", caught):
         with _stage(record, "archive"):
             _archive_inputs(record)
         with _stage(record, "comparison"):
@@ -406,18 +400,7 @@ def run_comparison(config: str | Path | Config, output_root: str | Path | None =
             if record.warnings:
                 lines += ["## Warnings", ""] + [f"- [{w['stage']}] {w['message']}" for w in record.warnings] + [""]
             (out / "summary.md").write_text("\n".join(lines))
-        record.status = "completed"
-        return record
-    except BaseException as error:
-        record.status = "failed"
-        record.error = f"{type(error).__name__}: {error}"
-        logger.error("comparison failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
-        raise
-    finally:
-        record.finished = _now()
-        record.write_status()
-        logger.removeHandler(handler)
-        handler.close()
+    return record
 
 
 __all__ = ["EmulatorComparison", "compare", "run_comparison", "standard_emulators"]

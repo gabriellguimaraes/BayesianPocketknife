@@ -80,6 +80,11 @@ the samples. The samples are then not valid, because emcee does not weight separ
   was raised.
 - **Its limit:** a mode that no optimizer run finds cannot be reported. The 6 chains above missed a mode with
   1/256 of the other's volume, in 8 dimensions.
+- **Small regions:** the share of the samples in a distant region with 1 or 2 % of the probability varies from chain
+  to chain. In one mock analysis with 1.8 % there, 24 chains of 4000 steps gave it 0.3 to 3.5 % (1.8 % on average),
+  and 4 of them gave it less than a third of its share without any flag. The means were right within about 0.1
+  standard deviations, but the widths were 0.7 to 1.2 times the true one. If the tails matter, run longer chains, or
+  compare runs with different seeds.
 - With `initialization: prior` there is no such check.
 
 ### Stranded walkers

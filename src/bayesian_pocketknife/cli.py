@@ -96,7 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="closure study: analyse held-out design points (or validation points) as mock data and check "
              "calibration",
         description="Exit status: 0 completed, 2 invalid configuration or inputs, "
-        "3 calibration flags raised (with closure.on_diagnostic_flags: fail).",
+        "3 calibration flags raised (with closure.on_diagnostic_flags: fail), "
+        "4 interrupted by Ctrl-C or SIGTERM (it cannot be resumed).",
     )
     closure.add_argument("config", help="path to config.yaml")
     closure.add_argument("--mocks", type=int, help="number of mocks (overrides closure.mocks)")

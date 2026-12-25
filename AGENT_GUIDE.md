@@ -580,7 +580,7 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 | 1 | Unexpected Python exception (traceback) |
 | 2 | Invalid configuration or inputs, or another BPK error such as a failed GP fit; the message says what |
 | 3 | Sampler flags with `inference.settings.on_diagnostic_flags: fail` (`bpk run`, `bpk resume`), or calibration flags with `closure.on_diagnostic_flags: fail` |
-| 4 | `bpk run` or `bpk resume` interrupted by Ctrl-C or SIGTERM; the message gives the command that continues it (`bpk resume`, or `bpk run` if no emulator was saved) |
+| 4 | Interrupted by Ctrl-C or SIGTERM. For `bpk run` and `bpk resume` the message gives the command that continues it (`bpk resume`, or `bpk run` if no emulator was saved); the other commands have to be started again. Never `kill -9` a `bpk closure --jobs N`: it leaves worker processes behind |
 
 ## 7. Pitfalls
 

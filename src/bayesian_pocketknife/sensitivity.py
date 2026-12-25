@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import json
 import logging
-import traceback
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1023,6 +1022,7 @@ def run_sensitivity(
         _archive_inputs,
         _now,
         _stage,
+        _study,
         create_run_directory,
         derive_seeds,
         preflight,
@@ -1056,16 +1056,9 @@ def run_sensitivity(
             config = config.model_copy(update={"sensitivity": config.sensitivity.model_copy(
                 update={"constraints": "both"})})
     out_dir = create_run_directory(config.output_root / f"{config.run.name}-sensitivity")
-    handler = logging.FileHandler(out_dir / "run.log", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    logger.addHandler(handler)
-    if logger.level == logging.NOTSET or logger.level > logging.INFO:
-        logger.setLevel(logging.INFO)
     record = SensitivityRecord(run_dir=out_dir, config=config, dataset=dataset, seeds=derive_seeds(config.run.seed),
                        preflight=summary, started=started)
-    record.add_warnings("inputs", caught)
-    record.write_status()
-    try:
+    with _study(record, "sensitivity analysis", caught):
         with _stage(record, "archive"):
             _archive_inputs(record)
         with _stage(record, "emulator"):
@@ -1082,8 +1075,6 @@ def run_sensitivity(
             result.info["source_run"] = str(run_dir) if run_dir is not None else None
             result.save(out_dir / "sensitivity")
             make_figures(result, out_dir / "figures")
-        record.status = "completed"
-        record.finished = _now()
         lines = [f"# Sensitivity analysis: {config.run.name}", ""]
         lines.append(f"Source: {'run ' + str(run_dir) + ' (its emulator and posterior)' if run_dir else 'configuration; emulator fitted on all design points; constraints at prior draws (no measured values used)'}.")
         lines += [""] + summary_lines(result)
@@ -1091,17 +1082,7 @@ def run_sensitivity(
             lines += ["## Warnings", ""] + [f"- [{w['stage']}] {w['message']}" for w in record.warnings] + [""]
         (out_dir / "summary.md").write_text("\n".join(lines))
         record.sensitivity = result
-        return record
-    except BaseException as error:
-        record.status = "failed"
-        record.error = f"{type(error).__name__}: {error}"
-        logger.error("sensitivity analysis failed in stage %s:\n%s", record.failed_stage, traceback.format_exc())
-        raise
-    finally:
-        record.finished = record.finished or _now()
-        record.write_status()
-        logger.removeHandler(handler)
-        handler.close()
+    return record
 
 
 __all__ = ["SensitivityResult", "analyse", "linearized_constraints", "run_sensitivity", "sobol_analysis"]
