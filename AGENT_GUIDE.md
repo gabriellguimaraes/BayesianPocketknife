@@ -1,6 +1,6 @@
 # BayesianPocketknife: a guide for coding agents
 
-Version 0.11.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
+Version 0.13.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
 set up, run and check an analysis without reading the source. [README.md](README.md) is the
 full reference; section 9 points into it.
 
@@ -25,7 +25,7 @@ outputs, replicated design points and fixed parameters are not supported.
 python3 -m venv .venv
 .venv/bin/pip install -e <path to your clone>/BayesianPocketknife
 # or: pip install git+https://github.com/gabriellguimaraes/BayesianPocketknife.git
-bpk --version                       # bpk 0.11.0
+bpk --version                       # bpk 0.13.0
 ```
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
@@ -483,7 +483,11 @@ Then check the run:
    bound 0.01 means the source does not inform that component, and the fit warns. The summary
    also says if the source outputs were rescaled to the target runs' spread (when some
    observable's spreads differ by more than a factor 3; `source_output_rescale` in the metadata).
-4. **Cross-check.** Optionally, refit with `implementation: emukit`, which needs the extra. Its
+   With averaged hyperparameters the summary gives rho and the source's share of the variation over the
+   target runs with 68 % ranges.
+4. **Few target runs.** Below ~10 per parameter, set `hyperparameters: averaged` (recipe 5.10): the best
+   fit is usually overconfident there, with source runs as well.
+5. **Cross-check.** Optionally, refit with `implementation: emukit`, which needs the extra. Its
    linear model is the same model in another library.
 
 Example: `examples/synthetic_multifidelity` (12 target runs, 60 source runs; about 15 s).
@@ -533,8 +537,9 @@ emulator:
 - `saas` assumes that each PCA component depends on few parameters unless the runs show otherwise.
 - Remove `optimizer_restarts` from the settings: it applies to the best fit only.
 - Warnings about short chains or stuck walkers: increase `averaging.steps`.
-- Works with noise shared between design points (CRN). Not with multifidelity: BPK stops with exit
-  code 2. Use `likelihood.emulator_inflation: cross_validated` there.
+- Works with noise shared between design points (CRN), and with source runs (recipe 5.9,
+  `implementation: builtin`; with `emukit` BPK stops with exit code 2). With source runs the standard
+  comparison fits each scikit-learn emulator with and without them.
 - Other libraries: `emulator.backend: gpy` (same model, a cross-check) or `surmise`
   (`settings: {method: PCSK}` for runs with standard errors, `{method: PCGP}` for exact runs).
   See [Emulator libraries](README.md#emulator-libraries).
@@ -582,7 +587,11 @@ banks `closure/held_out_banks.json`, with `likelihood.emulator_inflation` set
 - **Multifidelity with very few target runs is overconfident.** Source runs cut the emulator
   error several-fold when target runs are few: with 8 target runs, 0.054 against 0.26 relative
   RMSE on the toy. But the error bars are fitted to those few runs, and the predictions come
-  out overconfident (rms z ≈ 1.5). Read the cross-validation's χ²/m, not only the gain.
+  out overconfident (rms z ≈ 1.5). Read the cross-validation's χ²/m, not only the gain, and average
+  over the hyperparameters (recipe 5.10): with 15 U–U runs and 50 Pb–Pb runs that brought the factor
+  the emulator covariance needs from 8–10 to 1.0–1.4.
+- **A source with output patterns of its own makes the emulator worse,** averaged or not: it takes up
+  part of the common PCA basis. The cross-validation then says `negative transfer`; drop the source.
 
 - **Prior starts strand walkers.** With `initialization: prior`, walkers that start in an
   emulator artifact far below the main mode stay there, and the posterior comes out many times

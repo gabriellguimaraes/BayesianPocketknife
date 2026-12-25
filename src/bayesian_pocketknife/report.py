@@ -32,6 +32,9 @@ _LEARNED_NOISE = ("a learned noise term independent between design points (cappe
                   "predictions)")
 _SET_NOISE = ("a noise term independent between design points (set to the share of the supplied noise that the other runs' "
               "noise does not predict; left out of predictions)")
+_LEARNED_SOURCE_NOISE = "a learned noise term independent between runs"
+_SET_SOURCE_NOISE = ("a noise term independent between runs (set to the share of their supplied noise that the other "
+                     "source runs' noise does not predict)")
 NOISY_ASSUMPTIONS = {
     "independent_standard_errors": (
         "Simulated values = latent simulator mean + Gaussian noise with the supplied standard errors, "
@@ -58,6 +61,7 @@ NOISY_ASSUMPTIONS = {
         "covariance that the other runs' noise does not predict: the leave-one-out error fraction)."
     ),
 }
+_PLUG_IN_HYPERPARAMETERS = "plug-in (maximum marginal likelihood) hyperparameters."
 LIKELIHOOD_ASSUMPTION = (
     "Gaussian likelihood with C_total(theta) = C_measurement + C_emulator(theta): measurement and "
     "emulator errors are assumed independent; no model discrepancy term."
@@ -70,10 +74,10 @@ EXACT_EMULATOR_ASSUMPTION = (
 EMULATOR_ASSUMPTION = (
     "Emulator: per-observable output scaling (training spread, or the measurement standard errors with "
     "output_scaling: measurement_sd), PCA truncated to k components, one independent GP per "
-    "retained component (ARD Matern-5/2), plug-in (maximum marginal likelihood) hyperparameters."
+    "retained component (ARD Matern-5/2), " + _PLUG_IN_HYPERPARAMETERS
 )
 AVERAGED_HYPERPARAMETERS = (
-    "hyperparameters averaged over draws from their posterior ({prior} prior), so that the emulator covariance includes "
+    "hyperparameters{rho} averaged over draws from their posterior ({prior} prior), so that the emulator covariance includes "
     "their uncertainty.")
 SURMISE_ASSUMPTION = (
     "Emulator: surmise's {method} on outputs scaled to unit training spread: its principal components and one independent "
@@ -94,7 +98,7 @@ MULTIFIDELITY_ASSUMPTIONS = {
     "linear": _MULTIFIDELITY_BASIS + (
         "Per retained component, independently: target = rho x source + discrepancy (autoregressive model; Kennedy and "
         "O'Hagan 2000), with rho constant in the parameters, and the source and the discrepancy independent GPs (ARD "
-        "Matern-5/2), fitted jointly; plug-in (maximum marginal likelihood) hyperparameters."),
+        "Matern-5/2), fitted jointly; " + _PLUG_IN_HYPERPARAMETERS),
     "nonlinear": _MULTIFIDELITY_BASIS + (
         "Per retained component, independently: target(x) = g(x, source(x)) (nonlinear autoregressive model; Perdikaris "
         "et al. 2017), with the source and g GPs (ARD Matern-5/2), fitted one after the other, and the source's "
@@ -148,7 +152,7 @@ def _noise_assumption(record: RunRecord) -> str | None:
         return text + (
             " This describes the target runs. The source runs' noise is also correlated between runs (common random "
             "numbers): their realized output, the simulator plus this realization of the shared noise, is emulated, "
-            "with a learned noise term independent between runs."
+            "with " + _LEARNED_SOURCE_NOISE + "."
         )
     return text + (" This describes the target runs. The source runs share no noise: theirs is known noise, "
                    "independent between runs.")
@@ -164,10 +168,11 @@ def assumptions(record: RunRecord) -> list[str]:
         result[result.index(COVARIANCE_ASSUMPTION)] = MULTIFIDELITY_COVARIANCE_ASSUMPTION
     settings = record.config.emulator.settings
     if settings.hyperparameters == "averaged":
-        result = [text.replace(_LEARNED_NOISE, _SET_NOISE) for text in result]
         prior = settings.averaging.prior if settings.averaging else "saas"
-        result[result.index(EMULATOR_ASSUMPTION)] = EMULATOR_ASSUMPTION.replace(
-            "plug-in (maximum marginal likelihood) hyperparameters.", AVERAGED_HYPERPARAMETERS.format(prior=prior))
+        for learned, instead in ((_LEARNED_NOISE, _SET_NOISE), (_LEARNED_SOURCE_NOISE, _SET_SOURCE_NOISE),
+                                 (_PLUG_IN_HYPERPARAMETERS, AVERAGED_HYPERPARAMETERS.format(
+                                     prior=prior, rho="" if mf is None else " (rho among them)"))):
+            result = [text.replace(learned, instead) for text in result]
     if settings.backend == "surmise":
         result[result.index(EMULATOR_ASSUMPTION)] = SURMISE_ASSUMPTION.format(method=settings.method)
         if settings.truncation_error == "library":
@@ -513,16 +518,25 @@ def _section_emulator(record: RunRecord) -> list[str]:
     pca, trunc = meta["pca"], meta["truncation"]
     lines = ["## Emulator", ""]
     mf = meta.get("multifidelity")
+    averaged = record.config.emulator.settings.hyperparameters == "averaged"
     if mf:
         refit = record.config.validation.refit_on_all_data
+
+        def ranges(name):
+            return mf.get(name + "_68") or [None] * len(mf[name])
+
         lines.append(
             f"Multifidelity PCA-GP ({mf['implementation']}, {mf['model']} model) fitted on {mf['n_target']} target "
             f"runs ({'the design' if refit else 'the training part of the holdout split'}) and {mf['n_source']} source runs ({mf['nested_target_points']} of the target points "
             f"also have a source run); one PCA basis for both fidelities, whose {pca['n_components']} components "
             f"retain {_fmt(pca['target_retained_variance_fraction'], 6)} of the target runs' scaled variance. "
-            + ("Per component, rho (source coefficient) " + ", ".join(_fmt(r, 3) for r in mf["rho"])
-               + ("" if None in mf["source_share_of_target_variance"] else "; source share of the target variance "
-                  + ", ".join(_fmt(r, 3) for r in mf["source_share_of_target_variance"])) + "."
+            + ("Per component" + (" (median and 68 % range of the hyperparameter draws)" if averaged else "")
+               + ", rho (source coefficient) " + ", ".join(map(_with_range, mf["rho"], ranges("rho")))
+               + ("" if None in mf["source_share_of_target_variance"] else
+                  ("; source share of the variation over the target runs " if averaged else
+                   "; source share of the target variance ")
+                  + ", ".join(map(_with_range, mf["source_share_of_target_variance"],
+                                  ranges("source_share_of_target_variance")))) + "."
                if None not in mf["rho"] else "")
         )
         rescale = mf.get("source_output_rescale")
@@ -544,7 +558,7 @@ def _section_emulator(record: RunRecord) -> list[str]:
         + (f" GP jitter {_fmt(meta['jitter']['value'])} (numerical regularization)."
            if meta["jitter"]["value"] is not None else "")
     )
-    if record.config.emulator.settings.hyperparameters == "averaged":
+    if averaged:
         chains = [gp["averaging"] for gp in meta["gaussian_processes"]]
         effective = min(c["effective_draws"] or 0 for c in chains)
         lines += ["", f"GP hyperparameters averaged over {chains[0]['draws']} posterior draws per component "
@@ -629,6 +643,10 @@ def _section_emulator(record: RunRecord) -> list[str]:
     return lines + ([""] if notes else [])
 
 
+def _with_range(value: float, bounds) -> str:
+    return _fmt(value, 3) + ("" if bounds is None else f" ({_fmt(bounds[0], 3)} to {_fmt(bounds[1], 3)})")
+
+
 def _source_noise_text(record: RunRecord, noise: dict) -> str:
     """The multifidelity source runs' noise, for the emulator section (empty where it is treated as the target's
     known noise is)."""
@@ -644,8 +662,11 @@ def _source_noise_text(record: RunRecord, noise: dict) -> str:
         origin = f"a supplied factor of rank {rank}"
     how = ("emulated the same way (their realized output)" if noise["mode"] == "design_correlated_standard_errors"
            else "correlated between runs, so their realized output is emulated")
-    return (f" Source runs: noise {origin}, {how}; learned noise independent "
-            f"between runs: {_fmt(noise['source_independent_noise_share'], 3)} of their supplied noise.")
+    share = _fmt(noise["source_independent_noise_share"], 3)
+    return f" Source runs: noise {origin}, {how}; " + (
+        f"noise independent between runs: set to {share} of their supplied noise, the share that the other source runs' "
+        "noise does not predict, not learned." if noise.get("independent_noise_set") else
+        f"learned noise independent between runs: {share} of their supplied noise.")
 
 
 def _section_validation(record: RunRecord) -> list[str]:

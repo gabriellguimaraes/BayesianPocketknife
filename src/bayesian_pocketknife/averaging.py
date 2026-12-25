@@ -23,6 +23,11 @@ the kernel).  Priors on the signal variance s2 and the length scales l_d:
 * ``weak``: ln l_d ~ N(ln 2, 1), within the best fit's bounds, and s2 uniform in its logarithm within its
   bounds: no parameter is singled out.
 
+With source runs (multifidelity, decision 49) a score follows the autoregressive model of
+:mod:`.multifidelity`, target = rho source + delta, and the source's, the discrepancy's and rho's values are
+sampled together: k is then the linked kernel, with a mean and a prior as above for each of the two GPs, and
+ln rho ~ N(0, 1): positive as in the best fit, and mostly between 0.4 and 2.7.
+
 One emcee chain per component.  A walker can start next to a false optimum that no move leaves; its share of
 the draws would be far too large (one of 32, for a mode with e^-100 of the probability).  Twice in the burn-in,
 walkers whose log posterior is below any the posterior reaches (STRANDED_MARGIN under the best) are therefore
@@ -52,6 +57,8 @@ SAAS_GLOBAL_SCALE = 0.1
 SAAS_VARIANCE = (2.0, 0.15)
 #: Bound on the logs of the saas parameters: only to keep the numbers finite.
 SAAS_LOG_BOUND = 30.0
+#: Bound on |ln rho|, far beyond what its prior N(0, 1) allows: likewise only to keep the numbers finite.
+LOG_RHO_BOUND = 20.0
 #: Independent draws of the posterior (all walkers' steps kept over the autocorrelation time) below which the
 #: chain is reported as short.
 MIN_EFFECTIVE_DRAWS = 200
@@ -105,13 +112,139 @@ def _weak(q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 PRIORS = {"saas": _saas, "weak": _weak}
 
 
+class _Single:
+    """The GP of one set of runs: inputs x, hyperparameter rows (ln s2, ln l_1, ..., ln l_p).  An instance adds the
+    prior its chain samples."""
+
+    def __init__(self, prior: str, p: int) -> None:
+        self.p, self.prior, self._saas = p, PRIORS[prior], prior == "saas"
+        #: Of a chain row, which prior() maps to a hyperparameter row and its log prior.
+        self.dimension = p + (2 if self._saas else 1)
+
+    def start(self, rng: np.random.Generator, walkers: int) -> np.ndarray:
+        """Chain rows with moderate length scales and any signal variance near 1."""
+        start = WEAK_LOG_LENGTH[0] + 0.7 * rng.standard_normal((walkers, self.p + 1))
+        start[:, 0] = 0.7 * rng.standard_normal(walkers)
+        if self._saas:
+            t2 = -3.0 + 0.7 * rng.standard_normal(walkers)
+            start = np.column_stack([start[:, 0] + 1.0, -2.0 * start[:, 1:] - t2[:, None], t2])
+        return start
+
+    @staticmethod
+    def geometry(A: np.ndarray, B: np.ndarray):
+        """What :meth:`kernel` needs to know of the inputs."""
+        return _squared_differences(A, B)
+
+    @staticmethod
+    def kernel(log_theta: np.ndarray, geometry) -> np.ndarray:
+        """(S, a, b) for S hyperparameter rows."""
+        return matern52(log_theta, geometry) + MEAN_VARIANCE
+
+    @staticmethod
+    def variance(log_theta: np.ndarray, X: np.ndarray) -> np.ndarray:
+        """The kernel's diagonal at X, (S, n_point) or (S, 1)."""
+        return np.exp(log_theta[:, 0])[:, None] + MEAN_VARIANCE
+
+    def pairs(self, X: np.ndarray):
+        """What :meth:`fill` needs to know of the training inputs."""
+        return self.geometry(X, X)
+
+    def fill(self, K: np.ndarray, log_theta: np.ndarray, pairs) -> None:
+        """Write the training runs' kernel into the first n rows and columns of the matrices K (S, n + 1, n + 1)."""
+        K[:, :-1, :-1] = self.kernel(log_theta, pairs)
+
+    @staticmethod
+    def monitored(log_theta: np.ndarray) -> np.ndarray:
+        """The quantities whose autocorrelation counts: beyond the clip a length scale no longer changes the kernel."""
+        return np.concatenate([log_theta[:, :1], np.clip(log_theta[:, 1:], -10, 10)], axis=1)
+
+
+class _Linked:
+    """Source and target linked by target = rho source + delta, two GPs as :class:`_Single` describes: inputs
+    (x, fidelity), fidelity 0 (source) or 1 (target), hyperparameter rows (the source's, delta's, ln rho).  The kernel is
+    that of :class:`~.multifidelity.AutoregressiveKernel`."""
+
+    def __init__(self, prior: str, p: int) -> None:
+        self._source, self._delta = _Single(prior, p - 1), _Single(prior, p - 1)  # p counts the fidelity
+        self.dimension = self._source.dimension + self._delta.dimension + 1
+
+    def prior(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = self._source.dimension
+        source, source_prior = self._source.prior(q[:, :d])
+        delta, delta_prior = self._delta.prior(q[:, d:-1])
+        log_prior = source_prior + delta_prior - 0.5 * q[:, -1] ** 2
+        return np.column_stack([source, delta, q[:, -1]]), np.where(np.abs(q[:, -1]) < LOG_RHO_BOUND, log_prior, -np.inf)
+
+    def start(self, rng: np.random.Generator, walkers: int) -> np.ndarray:
+        source, delta = self._source.start(rng, walkers), self._delta.start(rng, walkers)
+        delta[:, 0] -= 1.5  # a discrepancy smaller than the source
+        return np.column_stack([source, delta, 0.3 * rng.standard_normal(walkers)])
+
+    @staticmethod
+    def parts(log_theta: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The source's and delta's columns, and rho (S, 1)."""
+        width = (log_theta.shape[1] - 1) // 2
+        return log_theta[:, :width], log_theta[:, width:-1], np.exp(log_theta[:, -1:])
+
+    @staticmethod
+    def geometry(A: np.ndarray, B: np.ndarray):
+        a, b = np.flatnonzero(A[:, -1] == 1), np.flatnonzero(B[:, -1] == 1)
+        return (_squared_differences(A[:, :-1], B[:, :-1]), (A[:, -1][:, None] + B[:, -1][None, :]).astype(int),
+                _squared_differences(A[a, :-1], B[b, :-1]), np.ix_(a, b))
+
+    @classmethod
+    def kernel(cls, log_theta: np.ndarray, geometry) -> np.ndarray:
+        d2, power, d2_target, target = geometry
+        source, delta, rho = cls.parts(log_theta)
+        K = matern52(source, d2) + MEAN_VARIANCE
+        K *= _powers(rho)[:, power]
+        if d2_target.size:
+            K[:, target[0], target[1]] += matern52(delta, d2_target) + MEAN_VARIANCE
+        return K
+
+    @classmethod
+    def variance(cls, log_theta: np.ndarray, X: np.ndarray) -> np.ndarray:
+        source, delta, rho = cls.parts(log_theta)
+        of_source, of_delta = (np.exp(part[:, :1]) + MEAN_VARIANCE for part in (source, delta))
+        return np.where(X[:, -1][None, :] == 1, rho**2 * of_source + of_delta, of_source)
+
+    @staticmethod
+    def pairs(X: np.ndarray):
+        # The Cholesky factorization reads the lower triangle only: with many runs the kernel costs more than it.
+        i, j = np.tril_indices(len(X))
+        d2, power = (X[i, :-1] - X[j, :-1]) ** 2, (X[i, -1] + X[j, -1]).astype(int)
+        target = np.flatnonzero(power == 2)
+        return d2[None], power, d2[target][None], target, i * (len(X) + 1) + j
+
+    @classmethod
+    def fill(cls, K: np.ndarray, log_theta: np.ndarray, pairs) -> None:
+        """As :meth:`_Single.fill`, but the lower triangle only."""
+        d2, power, d2_target, target, position = pairs
+        source, delta, rho = cls.parts(log_theta)
+        k = matern52(source, d2)[:, 0] + MEAN_VARIANCE
+        k *= _powers(rho)[:, power]
+        k[:, target] += matern52(delta, d2_target)[:, 0] + MEAN_VARIANCE
+        K.reshape(len(K), -1)[:, position] = k
+
+    @classmethod
+    def monitored(cls, log_theta: np.ndarray) -> np.ndarray:
+        source, delta, _ = cls.parts(log_theta)
+        return np.concatenate([_Single.monitored(source), _Single.monitored(delta), log_theta[:, -1:]], axis=1)
+
+
+def _powers(rho: np.ndarray) -> np.ndarray:
+    """rho^0, rho^1 and rho^2, (S, 3): the factors on the source's kernel between runs of fidelities l and l', by l + l'."""
+    return np.concatenate([np.ones_like(rho), rho, rho**2], axis=1)
+
+
 def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray, settings: AveragingSettings,
-                           seed: int) -> tuple[np.ndarray, dict[str, Any]]:
-    """Posterior draws (settings.draws, p + 1) of (ln s2, ln l) for normalized scores ``y`` with noise
-    variances ``noise``, and a record of the chain."""
-    n, p = unit_X.shape
-    prior = PRIORS[settings.prior]
-    d2 = _squared_differences(unit_X, unit_X)
+                           seed: int, linked: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
+    """Posterior draws (settings.draws, ...) of the hyperparameter rows, (ln s2, ln l), for normalized scores ``y``
+    with noise variances ``noise``, and a record of the chain.  ``linked``: source and target runs together, with
+    the fidelity as the inputs' last column (rows as :class:`_Linked` describes)."""
+    n = len(unit_X)
+    model = (_Linked if linked else _Single)(settings.prior, unit_X.shape[1])
+    prior, pairs = model.prior, model.pairs(unit_X)
     diagonal = np.arange(n)
     # The Cholesky factor of [[K, y], [y^T, big]] has (L^-1 y)^T as its last row: one batched call gives the
     # determinant and the quadratic form.  big > y^T K^-1 y, as K's eigenvalues are at least min(noise).
@@ -122,8 +255,8 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         ok = np.isfinite(out)
         if not ok.any():
             return out
-        K = np.empty((int(ok.sum()), n + 1, n + 1))
-        K[:, :n, :n] = matern52(log_theta[ok], d2) + MEAN_VARIANCE
+        K = np.zeros((int(ok.sum()), n + 1, n + 1))
+        model.fill(K, log_theta[ok], pairs)
         K[:, diagonal, diagonal] += noise
         K[:, n, :n] = K[:, :n, n] = y
         K[:, n, n] = corner
@@ -131,13 +264,8 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
         return out
 
     rng = np.random.default_rng(seed)
-    mean, _ = WEAK_LOG_LENGTH
-    walkers = max(MIN_WALKERS, 2 * (p + (3 if settings.prior == "saas" else 2)))
-    start = mean + 0.7 * rng.standard_normal((walkers, p + 1))  # moderate length scales, any signal variance near 1
-    start[:, 0] = 0.7 * rng.standard_normal(walkers)
-    if settings.prior == "saas":
-        t2 = -3.0 + 0.7 * rng.standard_normal(walkers)
-        start = np.column_stack([start[:, 0] + 1.0, -2.0 * start[:, 1:] - t2[:, None], t2])
+    walkers = max(MIN_WALKERS, 2 * (model.dimension + 1))
+    start = model.start(rng, walkers)
     sampler = emcee.EnsembleSampler(
         walkers, start.shape[1], log_posterior, vectorize=True,
         moves=[(emcee.moves.StretchMove(), 0.4), (emcee.moves.DEMove(), 0.5), (emcee.moves.DEMove(gamma0=1.0), 0.1)])
@@ -167,8 +295,7 @@ def sample_hyperparameters(unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray,
                                "ill-conditioned. Increase emulator.settings.jitter (numerical regularization)")
     kept = chain.reshape(-1, chain.shape[2])
     log_theta = prior(kept)[0]
-    lengths = np.clip(log_theta[:, 1:], -10, 10).reshape(*chain.shape[:2], p)  # beyond that the kernel no longer changes
-    monitored = np.concatenate([log_prob[..., None], chain[..., :1], lengths], axis=2)
+    monitored = np.concatenate([log_prob[..., None], model.monitored(log_theta).reshape(*chain.shape[:2], -1)], axis=2)
     tau = _autocorrelation_time(monitored)
     draws = log_theta[rng.choice(len(log_theta), settings.draws, replace=False)]
     info = {
@@ -220,36 +347,47 @@ def _log_likelihoods(K: np.ndarray, n: int) -> np.ndarray:
 
 
 class AveragedGP:
-    """One score's GP averaged over hyperparameter draws, with the ``predict`` of scikit-learn's regressor."""
+    """One score's GP averaged over hyperparameter draws, with the ``predict`` of scikit-learn's regressor.
+
+    ``linked``: fitted to source and target runs; the last column of its inputs is then the fidelity, also of the
+    points it predicts."""
+
+    #: Emulators saved before 0.13 do not have it.
+    linked = False
 
     def __init__(self, unit_X: np.ndarray, y: np.ndarray, noise: np.ndarray, log_theta: np.ndarray, y_mean: float,
-                 y_sd: float) -> None:
+                 y_sd: float, linked: bool = False) -> None:
+        self.linked = bool(linked)
         self.X = np.array(unit_X)
         self.log_theta = np.array(log_theta)
         self.y_mean, self.y_sd = float(y_mean), float(y_sd)
-        K = matern52(self.log_theta, _squared_differences(self.X, self.X)) + MEAN_VARIANCE
+        K = self._model.kernel(self.log_theta, self._model.geometry(self.X, self.X))
         index = np.arange(len(self.X))
         K[:, index, index] += noise
         # Inverses of the Cholesky factors: a prediction is then matrix products only.
         self.inverse = np.linalg.inv(np.linalg.cholesky(K))
         self.weights = np.einsum("sji,sj->si", self.inverse, self.inverse @ y)
 
+    @property
+    def _model(self) -> type:
+        return _Linked if self.linked else _Single
+
     def _moments(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Mean and variance under each draw, (S, n_point) each, normalized units."""
-        Ks = matern52(self.log_theta, _squared_differences(X, self.X)) + MEAN_VARIANCE
+        Ks = self._model.kernel(self.log_theta, self._model.geometry(X, self.X))
         mean = np.einsum("svn,sn->sv", Ks, self.weights)
         reduction = ((Ks @ np.swapaxes(self.inverse, 1, 2)) ** 2).sum(axis=2)
-        prior = np.exp(self.log_theta[:, 0])[:, None] + MEAN_VARIANCE
-        return mean, np.clip(prior - reduction, 0.0, None)
+        return mean, np.clip(self._model.variance(self.log_theta, X) - reduction, 0.0, None)
 
     def _per_draw(self, X: np.ndarray):
         """(mean, covariance between the points) under each draw in turn, normalized units."""
-        between, across = _squared_differences(X, self.X), _squared_differences(X, X)
+        kernel = self._model.kernel
+        between, across = self._model.geometry(X, self.X), self._model.geometry(X, X)
         for s in range(len(self.log_theta)):
             theta = self.log_theta[s:s + 1]
-            Ks = matern52(theta, between)[0] + MEAN_VARIANCE
+            Ks = kernel(theta, between)[0]
             half = Ks @ self.inverse[s].T
-            yield Ks @ self.weights[s], matern52(theta, across)[0] + MEAN_VARIANCE - half @ half.T
+            yield Ks @ self.weights[s], kernel(theta, across)[0] - half @ half.T
 
     def predict(self, X: np.ndarray, return_std: bool = False, return_cov: bool = False):
         X = np.asarray(X, dtype=float)
@@ -284,9 +422,26 @@ class AveragedGP:
 
 def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, parameter_names) -> dict[str, Any]:
     """The component's entry in the emulator metadata: medians and ranges of its hyperparameter draws."""
-    values = np.exp(gp.log_theta)
-    low, median, high = np.percentile(values, [16, 50, 84], axis=0)
-    messages = []
+    draws = len(gp.log_theta)
+    source, delta, rho = _Linked.parts(gp.log_theta) if gp.linked else (gp.log_theta, None, None)
+    low, median, high = _quantiles(np.exp(source))
+    messages, linked, kernel = [], {}, "Matern-5/2"
+    if gp.linked:
+        kernel = "rho x source + discrepancy, each Matern-5/2,"
+        delta_low, delta_median, delta_high = _quantiles(np.exp(delta))
+        rho_low, rho_median, rho_high = _quantiles(rho[:, 0])
+        share_low, share, share_high = _quantiles(_source_share(gp))
+        linked = {
+            "rho": float(rho_median),
+            "rho_68": [float(rho_low), float(rho_high)],
+            "discrepancy_variance_normalized": float(delta_median[0]),
+            "discrepancy_length_scales_unit_inputs": dict(zip(parameter_names, delta_median[1:].tolist())),
+            "discrepancy_length_scales_68": {name: [float(a), float(b)] for name, a, b in
+                                             zip(parameter_names, delta_low[1:], delta_high[1:])},
+            "discrepancy_variance_68": [float(delta_low[0]), float(delta_high[0])],
+            "source_share_of_target_variance": float(share),
+            "source_share_of_target_variance_68": [float(share_low), float(share_high)],
+        }
     effective = chain["effective_draws"]
     if effective is None or effective < MIN_EFFECTIVE_DRAWS:
         messages.append(
@@ -301,11 +456,12 @@ def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, p
             "increase emulator.settings.averaging.steps, or change run.seed")
     return {
         "component": component + 1,
-        "kernel": f"Matern-5/2 averaged over {len(values)} hyperparameter draws ({chain['prior']} prior)",
+        "kernel": f"{kernel} averaged over {draws} hyperparameter draws ({chain['prior']} prior)",
         "signal_variance_normalized": float(median[0]),
         "length_scales_unit_inputs": dict(zip(parameter_names, median[1:].tolist())),
         "length_scales_68": {name: [float(a), float(b)] for name, a, b in zip(parameter_names, low[1:], high[1:])},
         "signal_variance_68": [float(low[0]), float(high[0])],
+        **linked,
         "log_marginal_likelihood": None,
         "random_state": seed,
         "bound_hits": [],
@@ -313,3 +469,25 @@ def describe(gp: AveragedGP, chain: dict[str, Any], component: int, seed: int, p
         "warnings": messages,
         "notes": [],
     }
+
+
+def _quantiles(values: np.ndarray) -> np.ndarray:
+    """The 16, 50 and 84 % points over the draws."""
+    return np.percentile(values, [16, 50, 84], axis=0)
+
+
+def _source_share(gp: AveragedGP) -> np.ndarray:
+    """Per draw, the share of the target's variation over its runs that comes from rho x source.  Not of the signal
+    variances, as with a best fit: with long length scales, which the priors allow, only little of a large signal
+    variance shows over the runs."""
+    source, delta, rho = _Linked.parts(gp.log_theta)
+    X = gp.X[gp.X[:, -1] == 1, :-1]
+    d2 = _squared_differences(X, X)
+
+    def variation(log_theta):  # the expected variance of a function of the GP over the points
+        K = matern52(log_theta, d2)
+        return np.clip(np.einsum("sii->s", K) / len(X) - K.mean(axis=(1, 2)), 0.0, None)
+
+    from_source = rho[:, 0] ** 2 * variation(source)
+    total = from_source + variation(delta)
+    return np.divide(from_source, total, out=np.zeros_like(total), where=total > 0)

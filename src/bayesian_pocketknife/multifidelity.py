@@ -20,14 +20,16 @@ all source and target runs, whose kernel (:class:`AutoregressiveKernel`) on (x, 
 
 so the designs need not be nested, and per-point training noise enters as fixed observation noise.
 With noise correlated between runs (common random numbers, ``design_correlated_standard_errors``), each
-fidelity's realized output (its simulator plus that realization of its shared noise) is emulated
-instead, as in the single-fidelity emulator (decision 44): a noise term independent between runs is
-learned per fidelity (:class:`FidelityWhiteKernel`, capped at each fidelity's projected supplied noise,
-left out of predictions), and the target's latent prediction adds its realized noise from the target
-runs' factor.  A fidelity whose runs share no noise (no common column in their factor) keeps fixed
-observation noise, whatever the other's.  Whether the fidelities share random numbers needs no declaration: shared noise is part of
-both realized outputs, which the autoregressive model then links.  Each
-of k_S and k_delta is a constant plus an ARD Matern-5/2 kernel; the constant is the prior variance of that
+fidelity's realized output (its simulator plus that realization of its shared noise) is emulated instead, as
+in the single-fidelity emulator (decision 44): a noise term independent between runs is learned per fidelity
+(:class:`FidelityWhiteKernel`, capped at each fidelity's projected supplied noise, left out of predictions),
+and the target's latent prediction adds its realized noise from the target runs' factor.  With averaged
+hyperparameters (:mod:`.averaging`, decision 49) that term is not learned but set, per fidelity, to the share
+of the noise that the factor of its runs says is not shared.  A fidelity whose runs share no noise (no common
+column in their factor) keeps fixed observation noise, whatever the other's.  Whether the fidelities share
+random numbers needs no declaration: shared noise is part of both realized outputs, which the autoregressive
+model then links.
+Each of k_S and k_delta is a constant plus an ARD Matern-5/2 kernel; the constant is the prior variance of that
 level's mean (fixed, in normalized units), so predictions carry the uncertainty of the target's mean,
 which few target runs estimate poorly.  The emulator predicts the target fidelity, with the interface of
 :class:`~bayesian_pocketknife.emulator.PCAGPEmulator`.
@@ -50,7 +52,8 @@ from sklearn.exceptions import ConvergenceWarning
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import ConstantKernel, Hyperparameter, Kernel, Matern, Sum
 
-from .config import PCAGPSettings
+from .averaging import AveragedGP, describe, sample_hyperparameters
+from .config import AveragingSettings, PCAGPSettings
 from .data import TrainingData, matching_points
 from .emulator import (
     CONSTANT_BOUNDS,
@@ -65,7 +68,9 @@ from .emulator import (
     OPTIMUM_CONFIRMATION_TOLERANCE,
     PCAGPEmulator,
     RecordingLBFGSB,
+    _factor_length_scales,
     _mean_noise_covariance,
+    _private_share_of,
     _projected_noise_variance,
     _realized_noise_info,
     _realized_noise_state,
@@ -89,6 +94,11 @@ EMUKIT_MIN_JITTER = 1e-6
 #: Prior variance of each level's mean (normalized score units, where the scores have variance 1): the
 #: scores are centred on each fidelity's sample mean, so this carries the uncertainty of that estimate.
 LEVEL_MEAN_VARIANCE = 1.0
+SET_FIDELITY_NOISE_NOTE = (
+    "with averaged hyperparameters the noise independent between runs is not learned: in every component it is a share of "
+    "the supplied run noise, set for each fidelity whose runs share noise by the leave-one-out error of its noise factor: "
+    "private_noise_share (target), source_independent_noise_share (source)"
+)
 
 MULTIFIDELITY_NOTES = {model: (
     " Multifidelity: the retained components are predicted at the target fidelity from the target and source "
@@ -510,7 +520,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "truncation_cov": truncation_cov, "noise": np.vstack([noise_S, noise_T]), "noise_info": noise_info,
             "inputs": inputs, "lower": lower, "upper": upper, "mean_T": mean_T, "mean_S": mean_S,
             "y_scale": y_scale, "rescale": rescale, "varying_noise_T": varying_noise_T, "nT": nT, "nS": nS,
-            "noisy": noisy, "FT": FT, "source_shared": FS is not None, "unit_XT": unit(XT), "variance_T": variance_T,
+            "noisy": noisy, "FT": FT, "FS": FS, "source_shared": FS is not None, "unit_XT": unit(XT), "variance_T": variance_T,
             "noise_correlation": None if training.output_corr is None else np.array(training.output_corr, dtype=float),
             "training_noise": _treated_as(FT) if between else mode,
         }
@@ -525,30 +535,47 @@ class MultiFidelityEmulator(PCAGPEmulator):
         seeds = np.random.SeedSequence(self.seed).generate_state(k)
         models, infos, score_sds, independent = [], [], [], []
         FT, nS = prep["FT"], prep["nS"]
-        # The fidelities (source, target) whose runs share noise; their noise is learned, the other's is known.
-        learned = np.array([prep["source_shared"], FT is not None])
-        known_rows = np.repeat(~learned, [nS, prep["nT"]])
+        # The fidelities (source, target) whose runs share noise; the part they do not share is learned (or, averaged,
+        # set), the other fidelity's noise is known.
+        sharing = np.array([prep["source_shared"], FT is not None])
+        known_rows = np.repeat(~sharing, [nS, prep["nT"]])
+        averaged, interpolation, set_shares = settings.hyperparameters == "averaged", None, [0.0, 0.0]
+        if averaged:  # set as with one fidelity (PCAGPEmulator.fit)
+            if prep["source_shared"]:
+                set_shares[0] = _private_share_of(_factor_length_scales(prep["inputs"][:nS, :-1], prep["FS"])[1], 0.0)
+            if FT is not None:
+                interpolation = _factor_length_scales(prep["unit_XT"], FT)
+                set_shares[1] = _private_share_of(interpolation[1], 0.0)
         for j in range(k):
             y = np.concatenate([prep["tS"][:, j], prep["tT"][:, j]])
             score_var = float(np.var(y))
             score_sds.append(float(np.sqrt(score_var)))
             caps = None
-            if learned.any():
+            if sharing.any():
                 # Noise independent between runs at a fidelity whose runs share noise: a learned white-noise
-                # level, capped at its mean projected run noise (normalized units), left out of predictions.
+                # level, capped at its mean projected run noise (normalized units), or a set share of that;
+                # left out of predictions.
                 means = (prep["noise"][:nS, j].mean(), prep["noise"][nS:, j].mean())
-                caps = tuple(float(mean / score_var) if on else None for mean, on in zip(means, learned))
+                caps = tuple(float(mean / score_var) if on else None for mean, on in zip(means, sharing))
                 alpha = settings.jitter
                 if known_rows.any():
                     alpha = settings.jitter + np.where(known_rows, prep["noise"][:, j] / score_var, 0.0)
+                if averaged:
+                    levels = [0.0 if cap is None else share * cap for share, cap in zip(set_shares, caps)]
+                    alpha = alpha + np.repeat(levels, [nS, prep["nT"]])
             else:
                 alpha = settings.jitter + (prep["noise"][:, j] / score_var if prep["noisy"] else 0.0)
             model, info = self._fit_component(j, prep["inputs"], y, alpha, int(seeds[j]), p, training.parameter_names,
                                               independent_caps=caps)
             if caps is not None:
-                levels = strip_fidelity_noise(model)
+                if averaged:
+                    info["independent_noise_normalized"] = {
+                        name: None if cap is None else level
+                        for name, level, cap in zip(("source", "target"), levels, caps)}
+                else:
+                    levels = strip_fidelity_noise(model)
+                    _describe_fidelity_noise(info, j, levels, caps)
                 independent.append([level * score_var for level in levels])  # score units
-                _describe_fidelity_noise(info, j, levels, caps)
             if prep["noisy"]:
                 target_var = float(np.var(prep["tT"][:, j]))  # the target runs' own, not that of both fidelities
                 fraction = float(prep["varying_noise_T"][:, j].mean() / target_var) if target_var > 0 else None
@@ -599,15 +626,25 @@ class MultiFidelityEmulator(PCAGPEmulator):
         if FT is not None:
             # Predictions are at the target fidelity: the realized noise and the independent share are the
             # target runs'.
-            self._state.update(_realized_noise_state(prep["unit_XT"], FT, W, noise_T, independent[:, 1]))
+            self._state.update(_realized_noise_state(prep["unit_XT"], FT, W, noise_T, independent[:, 1], interpolation))
             self._state["training_noise_info"].update(_realized_noise_info(self._state, noise_T))
         if prep["source_shared"]:
             source_noise = float(noise_S.mean(axis=0).sum())
             self._state["training_noise_info"]["source_independent_noise_share"] = (
                 float(np.clip(independent[:, 0].sum() / source_noise, 0, 1)) if source_noise > 0 else 0.0)
+        if averaged and sharing.any():
+            self._state["training_noise_info"].update(independent_noise_set=True,
+                                                      independent_noise_note=SET_FIDELITY_NOISE_NOTE)
         return self
 
     def _fit_component(self, j, inputs, y, alpha, seed, p, parameter_names, independent_caps=None):
+        if self.settings.hyperparameters == "averaged":
+            y_mean, y_sd = float(y.mean()), float(y.std())
+            target, noise = (y - y_mean) / y_sd, np.broadcast_to(np.asarray(alpha, dtype=float), len(y))
+            draws, chain = sample_hyperparameters(inputs, target, noise, self.settings.averaging or AveragingSettings(),
+                                                  seed, linked=True)
+            gp = AveragedGP(inputs, target, noise, draws, y_mean, y_sd, linked=True)
+            return gp, describe(gp, chain, j, seed, parameter_names)
         kernel = AutoregressiveKernel(level_kernel(p), level_kernel(p))
         if independent_caps is not None:
             kernel = with_fidelity_noise(kernel, independent_caps)
@@ -654,7 +691,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
 
     @property
     def semantics(self) -> str:
-        return uncertainty_semantics(self.training_noise) + MULTIFIDELITY_NOTES[self.settings.multifidelity.model]
+        return super().semantics + MULTIFIDELITY_NOTES[self.settings.multifidelity.model]
 
     def transform_outputs(self, outputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Project target-fidelity outputs onto the retained components: (scores, standardized residual)."""
@@ -673,7 +710,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
         rank = int(np.sum(trunc_eigen > 1e-10 * max(trunc_eigen.max(), 1e-300)))
         nT, nS = len(state["training_design_ids"]), len(state["source_design_ids"])
         mf = self.settings.multifidelity
-        noise = self.training_noise
+        noise, averaged = self.training_noise, self.settings.hyperparameters == "averaged"
         return {
             "format_version": FORMAT_VERSION,
             "backend": self.backend,
@@ -694,12 +731,17 @@ class MultiFidelityEmulator(PCAGPEmulator):
                 "rho": [gp.get("rho") for gp in state["gp_info"]],
                 "source_share_of_target_variance": [gp.get("source_share_of_target_variance")
                                                     for gp in state["gp_info"]],
+                **({name: [gp[name] for gp in state["gp_info"]] for name in
+                    ("rho_68", "source_share_of_target_variance_68")} if averaged else {}),
                 "source_output_mean": state["source_output_mean"].tolist(),
                 "source_output_rescale": None if state.get("source_output_rescale") is None
                 else state["source_output_rescale"].tolist(),
                 "note": "the analysis is at the target fidelity (design.csv); the source runs only train the "
                 "emulator. "
-                + ("rho: the source's coefficient per component (normalized score units); source share: "
+                + ("rho: the source's coefficient per component (normalized score units); source share: the share of "
+                   "the variation of each component over the target runs that comes from rho x source. Medians and 68 % "
+                   "ranges over the hyperparameter draws. " if averaged else
+                   "rho: the source's coefficient per component (normalized score units); source share: "
                    "rho^2 var_source / (rho^2 var_source + var_delta) from the fitted amplitudes. "
                    if mf.model == "linear" else "The nonlinear model has no rho and no source share. ")
                 + "source_output_rescale: factor per observable on the source outputs before the fit (the target's spread "
@@ -738,7 +780,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             "training_noise": {
                 "mode": noise,
                 **({"model": "outputs are exact simulator evaluations"} if noise == "deterministic" else {
-                    "model": _noise_model_text(noise, state["training_noise_info"].get("source_mode", noise)),
+                    "model": _noise_model_text(noise, state["training_noise_info"].get("source_mode", noise), averaged),
                     **state["training_noise_info"]}),
             },
             "truncation": {
@@ -766,17 +808,20 @@ class MultiFidelityEmulator(PCAGPEmulator):
 
 
 
-def _noise_model_text(mode: str, source_mode: str) -> str:
-    """The metadata's description of the training-noise model at both fidelities (``mode``: the target's)."""
+def _noise_model_text(mode: str, source_mode: str, averaged: bool = False) -> str:
+    """The metadata's description of the training-noise model at both fidelities (``mode``: the target's).
+    ``averaged``: averaged hyperparameters, with which the noise independent between runs is set, not learned."""
+    term, level = (("a noise term independent between runs", "the share of its projected supplied noise that its factor "
+                    "gives as not shared") if averaged else
+                   ("a learned noise term independent between runs", "capped at its projected supplied noise"))
     text = "simulated value = latent simulator mean + Gaussian noise with the supplied standard error, "
     if mode != source_mode:
         shared, other = ("source", "target") if mode == "correlated_standard_errors" else ("target", "source")
         return text + (
             f"correlated between observables. The {shared} runs' noise is also correlated between runs (common random "
             "numbers): their realized output (the simulator plus this realization of the shared noise) is emulated, "
-            "with a learned noise term independent between runs (capped at its projected supplied noise, left out of "
-            f"predictions). The {other} runs share no noise: each run's projected noise variance is its GP observation "
-            "noise, and a simulation sharing the training random numbers adds "
+            f"with {term} ({level}, left out of predictions). The {other} runs share no noise: each run's projected noise "
+            "variance is its GP observation noise, and a simulation sharing the training random numbers adds "
             + ("all of its own noise" if shared == "source" else
                "pi F F^T (F: its factor; pi: the target factor's leave-one-out error); the target's latent prediction "
                "adds its realized noise, Phi(x) Phi(x)^T (Phi: the target runs' factor averaged over nearby target "
@@ -790,11 +835,10 @@ def _noise_model_text(mode: str, source_mode: str) -> str:
                        "component (cross-component noise correlation is neglected)")
     return text + ("correlated between observables and between runs by each fidelity's supplied factor (common "
                    "random numbers, shared between the fidelities or not). Each fidelity's realized output (its "
-                   "simulator plus that realization of its shared noise) is emulated, with a learned noise term "
-                   "independent between runs per fidelity (capped at its projected supplied noise, left out of "
-                   "predictions); the target's latent prediction adds its realized noise, Phi(x) Phi(x)^T (Phi: the "
-                   "target runs' factor averaged over nearby target runs), and a target simulation sharing the "
-                   "training random numbers, with factor F, adds pi F F^T (pi: the target factor's leave-one-out error)")
+                   f"simulator plus that realization of its shared noise) is emulated, with {term} "
+                   f"per fidelity ({level}, left out of predictions); the target's latent prediction adds its realized "
+                   "noise, Phi(x) Phi(x)^T (Phi: the target runs' factor averaged over nearby target runs), and a "
+                   "target simulation sharing the training random numbers, with factor F, adds pi F F^T (pi: the target factor's leave-one-out error)")
 
 
 def autoregressive_bound_checks(c: int, rho: float, source_amp: float, source_ell, delta_amp: float, delta_ell,

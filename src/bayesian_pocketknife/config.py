@@ -111,7 +111,8 @@ class AveragingSettings(_Section):
     prior: Literal["saas", "weak"] = "saas"
     #: Posterior draws of the hyperparameters averaged in every prediction, whose cost grows with them.
     draws: Annotated[int, Field(ge=8)] = 32
-    #: emcee steps of each component's chain (32 walkers, more from 14 parameters; the first third is discarded).
+    #: emcee steps of each component's chain (32 walkers, more from 14 parameters, or 6 with source runs; the first
+    #: third is discarded).
     steps: Annotated[int, Field(ge=300)] = 1000
 
 
@@ -153,9 +154,9 @@ class PCAGPSettings(_Section):
     @model_validator(mode="after")
     def _check_averaging(self) -> PCAGPSettings:
         if self.hyperparameters == "averaged":
-            if self.multifidelity is not None:
-                raise ValueError("hyperparameters: averaged does not support multifidelity emulation yet; use "
-                                 "hyperparameters: optimized (likelihood.emulator_inflation corrects its error bars)")
+            if self.multifidelity is not None and self.multifidelity.implementation != "builtin":
+                raise ValueError("hyperparameters: averaged goes with multifidelity implementation builtin (its linear "
+                                 "model) only: Emukit's models are best fits; use hyperparameters: optimized")
             if "optimizer_restarts" in self.model_fields_set and self.optimizer_restarts != type(
                     self).model_fields["optimizer_restarts"].default:
                 raise ValueError("optimizer_restarts applies to hyperparameters: optimized only; remove it")

@@ -966,7 +966,8 @@ class PCAGPEmulator:
             xi = rng.standard_normal((n_draws, coefficients.shape[2]))
         for j, gp in enumerate(state["gps"]):
             if isinstance(gp, AveragedGP):
-                draws[:, :, j] = gp.sample(unit_X, n_draws, rng, lambda cov, j=j: _psd_cholesky(cov, j))
+                draws[:, :, j] = gp.sample(self._gp_inputs(j, unit_X), n_draws, rng,
+                                           lambda cov, j=j: _psd_cholesky(cov, j))
                 if shared:
                     draws[:, :, j] += xi @ coefficients[:, j, :].T
                 continue
@@ -1319,13 +1320,15 @@ def _factor_length_scales(unit_X: np.ndarray, F: np.ndarray) -> tuple[np.ndarray
     G = flat @ flat.T
     total = float(np.trace(G))
     start = np.full(p, 0.3)
-    if total <= 0 or n < 3:
+    if total <= 0 or n < 2:
         return start, None
 
     def error(log_ell):
         W = _kernel_weights(unit_X, unit_X, np.exp(log_ell), leave_one_out=True)
         return float(total - 2 * np.sum(W * G) + np.sum((W @ G) * W)) / total
 
+    if n == 2:  # each run has one neighbour, whose weight is 1 at any length scale
+        return start, error(np.log(start))
     grid = [error(np.full(p, np.log(ell))) for ell in FACTOR_LENGTH_SCALE_GRID]
     x0 = np.full(p, np.log(FACTOR_LENGTH_SCALE_GRID[int(np.argmin(grid))]))
     bounds = [tuple(np.log(FACTOR_LENGTH_SCALE_BOUNDS))] * p

@@ -34,7 +34,7 @@ from .config import ComparedEmulator, Config, PCAGPSettings, load_config
 from .data import Dataset, load_dataset
 from .emulator import output_scale_for
 from .errors import PocketknifeError, PocketknifeWarning
-from .multifidelity import make_emulator
+from .multifidelity import make_emulator, nested_fraction
 
 logger = logging.getLogger("bayesian_pocketknife")
 
@@ -56,22 +56,29 @@ class EmulatorComparison:
 
 def standard_emulators(config: Config, components: int | None = None) -> list[ComparedEmulator]:
     """The emulators compared unless ``comparison.emulators`` lists others: scikit-learn's best fit and both
-    averaged forms, GPy, and surmise's two methods.  ``components``: their number of components, for a
-    configuration that leaves it to surmise."""
+    averaged forms, GPy, and surmise's two methods, all on the design's runs alone; and with source runs, the first
+    three with them too (linear model, builtin).  The averaged ones take the configured draws and steps, if any.
+    ``components``: their number of components, for a configuration that leaves it to surmise."""
     settings = config.emulator.settings
+    chain = {} if settings.averaging is None else settings.averaging.model_dump(include={"draws", "steps"})
     noisy = settings.training_noise != "deterministic"
     count = {} if components is None else {"pca_components": components}
-    common = {**count, **({"multifidelity": None} if settings.multifidelity is not None else {})}
-    entries = [
-        ("scikit-learn, best fit", "sklearn", {"hyperparameters": "optimized", **common}),
-        ("averaged, SAAS prior", "sklearn", {"hyperparameters": "averaged", "averaging": {"prior": "saas"}, **common}),
-        ("averaged, weak prior", "sklearn", {"hyperparameters": "averaged", "averaging": {"prior": "weak"}, **common}),
-        ("GPy, best fit", "gpy", count),
+    fits = [
+        ("scikit-learn, best fit", {"hyperparameters": "optimized"}),
+        ("averaged, SAAS prior", {"hyperparameters": "averaged", "averaging": {"prior": "saas", **chain}}),
+        ("averaged, weak prior", {"hyperparameters": "averaged", "averaging": {"prior": "weak", **chain}}),
     ]
+    entries, alone = [], ""
+    if settings.multifidelity is not None:
+        linked = {"multifidelity": {"model": "linear", "implementation": "builtin"}}
+        entries += [(f"{name}, with the source runs", "sklearn", {**fit, **count, **linked}) for name, fit in fits]
+        count, alone = {**count, "multifidelity": None}, ", target runs alone"
+    entries += [(name + alone, "sklearn", {**fit, **count}) for name, fit in fits]
+    entries.append(("GPy, best fit" + alone, "gpy", count))
     if noisy:
         k = settings.pca_components
-        entries.append(("surmise PCSK", "surmise", {"method": "PCSK", "pca_components": k}))
-    entries.append(("surmise PCGP" + (", noise ignored" if noisy else ""), "surmise",
+        entries.append(("surmise PCSK" + alone, "surmise", {"method": "PCSK", "pca_components": k}))
+    entries.append(("surmise PCGP" + (", noise ignored" if noisy else "") + alone, "surmise",
                     {"method": "PCGP", "pca_components": "auto", **({"ignore_training_noise": True} if noisy else {})}))
     return [ComparedEmulator(name=name, backend=backend, settings=changes) for name, backend, changes in entries]
 
@@ -186,6 +193,15 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
     n_timed = max(1, config.inference.settings.nwalkers // 2)
     rows, entries = [], []
     todo = _entries(config)
+    with_source_run = None  # validation points on whose source runs some of the emulators are trained
+    if points is not None and any(s is not None and s.multifidelity is not None for _, s, _ in todo):
+        with_source_run = nested_fraction(points.design, dataset.source_design)[0]
+        if with_source_run and config.validation.source_counterparts == "drop":
+            warnings.warn(
+                f"comparison: {with_source_run} of {points.n_point} validation points also have a source run at the same "
+                "parameters, and the emulators with the source runs are trained on it. They know more there than "
+                "elsewhere, so these points can favour them over the emulators on the target runs alone. Use validation "
+                "points without source runs", PocketknifeWarning, stacklevel=2)
     # surmise may choose the number of components: the standard list's other libraries then take the number it kept.
     left_to_surmise = config.comparison.emulators is None and config.emulator.settings.pca_components == "auto"
     for position in range(len(todo)):
@@ -225,6 +241,7 @@ def compare(config: Config, dataset: Dataset, seeds: dict[str, int]) -> Emulator
     return EmulatorComparison(table=table, entries=entries, info={
         "judged_by": "validation_points" if points is not None else "cross_validation",
         "n_points": points.n_point if points is not None else dataset.n_design,
+        "points_with_source_run": with_source_run,
         "folds": None if points is not None else folds,
         "n_design": dataset.n_design,
         "n_observable": dataset.n_observable,
@@ -287,6 +304,10 @@ def summary_lines(result: EmulatorComparison) -> list[str]:
     if info["judged_by"] == "validation_points":
         how = (f"Every emulator was fitted on the {info['n_design']} design points and compared with the simulated "
                f"values at the {info['n_points']} validation points.")
+        if info["points_with_source_run"]:
+            how += (f" {info['points_with_source_run']} of the {info['n_points']} points also have a source run at the same "
+                    "parameters, on which the emulators with the source runs are trained: their errors tend to be smaller "
+                    "there than at new parameter points.")
     else:
         how = (f"Every emulator was cross-validated on the {info['n_design']} design points, with the same "
                f"{info['folds']} folds. The fits in the folds have fewer runs than the final emulator.")

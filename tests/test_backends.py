@@ -291,8 +291,8 @@ def test_a_short_chain_warns():
 @pytest.mark.parametrize("cls, settings, message", [
     (PCAGPSettings, {"pca_components": 2, "averaging": {"prior": "weak"}}, "hyperparameters is 'optimized'"),
     (PCAGPSettings, {"pca_components": 2, "hyperparameters": "averaged", "optimizer_restarts": 9}, "optimizer_restarts"),
-    (PCAGPSettings, {"pca_components": 2, "hyperparameters": "averaged", "multifidelity": {"model": "linear"}},
-     "does not support multifidelity"),
+    (PCAGPSettings, {"pca_components": 2, "hyperparameters": "averaged",
+                     "multifidelity": {"model": "linear", "implementation": "emukit"}}, "implementation builtin"),
     (GPySettings, {"pca_components": 2, "hyperparameters": "averaged"}, "gpy fits optimized"),
     (GPySettings, {"pca_components": 2, "multifidelity": {"model": "linear"}}, "goes with backend sklearn"),
     (SurmiseSettings, {"method": "PCSK"}, "needs the runs' standard errors"),
@@ -534,6 +534,11 @@ def test_the_standard_list_names_the_configured_emulator_once(monkeypatch):
     data["emulator"]["settings"].pop("optimizer_restarts", None)
     names = [name for name, _, _ in _entries(config_from_mapping(data))]
     assert names[0] == "averaged, SAAS prior (configured)" and len(names) == 5
+    data["emulator"]["settings"]["averaging"] = {"prior": "weak", "draws": 16, "steps": 2000}
+    entries = _entries(config_from_mapping(data))
+    assert entries[0][0] == "averaged, weak prior (configured)" and len(entries) == 5
+    saas = {name: settings for name, settings, _ in entries}["averaged, SAAS prior"].averaging
+    assert (saas.prior, saas.draws, saas.steps) == ("saas", 16, 2000)
 
 
 def test_comparison_settings_are_checked_with_the_configuration():

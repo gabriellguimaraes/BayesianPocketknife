@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import json
 import shutil
 import sys
 import warnings
@@ -20,6 +21,7 @@ import bayesian_pocketknife.multifidelity as multifidelity
 import bayesian_pocketknife.runner as runner
 import bayesian_pocketknife.validation as validation
 from bayesian_pocketknife.closure import BankHoldout, _bank_info, closure_preflight, plan_folds, run_closure
+from bayesian_pocketknife.comparison import run_comparison
 from bayesian_pocketknife.config import Config, MultiFidelitySettings, PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset, read_saved_table
 from bayesian_pocketknife.emulator import PCAGPEmulator
@@ -901,10 +903,8 @@ def test_closure_at_validation_points(mf, tmp_path):
         _quiet(closure_preflight, nonlinear, load_dataset(nonlinear), None)
 
 
-def test_validation_points_with_source_runs_are_reported(mf, tmp_path):
-    """The emulator is trained on a source run at a validation point: a warning, unless counterparts are kept on
-    purpose, and the summary counts them."""
-    out = tmp_path / "mf"
+def _with_source_runs_at_validation_points(mf, out):
+    """The example with four validation points, three of which also have a source run."""
     mf.write_example(out)
     _validation_files(mf, out)
     points = read_saved_table(out / "validation_design.csv").iloc[:3, 1:].to_numpy(dtype=float)
@@ -914,6 +914,13 @@ def test_validation_points_with_source_runs_are_reported(mf, tmp_path):
     with open(out / "source_simulations.csv", "a") as handle:
         handle.writelines(f"{i},{o},{float(v)!r}\n" for i, y in zip(ids, mf.source_model(points))
                           for o, v in zip(mf.OBSERVABLE_IDS, y))
+
+
+def test_validation_points_with_source_runs_are_reported(mf, tmp_path):
+    """The emulator is trained on a source run at a validation point: a warning, unless counterparts are kept on
+    purpose, and the summary counts them."""
+    out = tmp_path / "mf"
+    _with_source_runs_at_validation_points(mf, out)
     config = _closure_config(out, tmp_path / "results")
     edit_yaml(config, _use_validation_points)
 
@@ -932,6 +939,36 @@ def test_validation_points_with_source_runs_are_reported(mf, tmp_path):
     assert record.point_check["points_with_source_run"] == 3
     assert "- 3 of the 4 points also have a source run at the same parameters, which" in (
         record.run_dir / "summary.md").read_text()
+
+
+def test_the_comparison_reports_validation_points_with_source_runs(mf, tmp_path):
+    """Emulators trained on source runs at validation points know more there than those on the target runs alone:
+    the same warning as in closure, and the summary counts the points.  Nothing if none was trained on them."""
+    out = tmp_path / "mf"
+    _with_source_runs_at_validation_points(mf, out)
+    config = _closure_config(out, tmp_path / "results")
+    alone = {"name": "without", "settings": {"multifidelity": None}}
+
+    def compared(counterparts, *emulators):
+        def change(c):
+            _use_validation_points(c)
+            c["validation"].update(source_counterparts=counterparts)
+            c["comparison"] = {"emulators": list(emulators)}
+
+        edit_yaml(config, change)
+        record = _quiet(run_comparison, config)
+        assert record.comparison.table["failed"].isna().all()
+        told = [w["message"] for w in record.warnings if "validation points also have a source run" in w["message"]]
+        counted = json.loads((record.run_dir / "comparison.json").read_text())["points_with_source_run"]
+        return told, counted, (record.run_dir / "summary.md").read_text()
+
+    told, counted, summary = compared("drop", {"name": "with"}, alone)
+    assert len(told) == 1 and "3 of 4 validation points" in told[0] and counted == 3
+    assert "3 of the 4 points also have a source run at the same parameters" in summary and told[0] in summary
+    told, counted, summary = compared("keep", {"name": "with"}, alone)
+    assert not told and counted == 3 and "3 of the 4 points also have a source run" in summary
+    told, counted, summary = compared("drop", alone)
+    assert not told and counted is None and "source run at the same parameters" not in summary
 
 
 @pytest.mark.parametrize("source_banks", [20, 10])

@@ -913,8 +913,54 @@ averaged over measurement draws, went from 0.06/0.12/0.30/0.41 to 0.50/0.64/0.80
 and from 0.41/0.59/0.85/0.92 to 0.48/0.65/0.88/0.94 at 60. At 15 runs the posterior means also came
 closer to the truth, by 9 to 26 % depending on the parameter.
 
-**Not supported yet:** multifidelity emulation. BPK stops with an error rather than fall back to
-the best fit.
+**With source runs** ([multifidelity emulation](#multifidelity-emulation), `implementation: builtin`),
+each component's model is target = ρ source + δ, and the chain samples all of it together: the
+source's hyperparameters, those of the discrepancy δ, and ρ. The source and δ each get the prior
+chosen above, and ln ρ ~ N(0, 1): ρ is positive, as in the best fit, and mostly between 0.4 and 2.7.
+With 6 parameters that is 17 numbers per component instead of 8. Common random numbers work too; the
+noise the runs do not share is then set for each fidelity from its own noise factor.
+
+U–U collisions with 50 runs of Pb–Pb as the source. Factors needed at the 30 validation points,
+jointly, for 15 / 30 / 60 U–U runs, and the emulator's rms error in units of the observables' spread:
+
+| emulator | independent runs: factor | error | with CRN: factor | error |
+| --- | --- | --- | --- | --- |
+| best fit, with Pb–Pb | 8.3 / 2.4 / 1.5 | 0.20 / 0.14 / 0.10 | 10.2 / 2.6 / 2.2 | 0.23 / 0.19 / 0.18 |
+| averaged (`saas`), U–U alone | 2.5 / 0.9 / 1.0 | 0.28 / 0.14 / 0.10 | 1.2 / 0.8 / 1.4 | 0.29 / 0.19 / 0.18 |
+| averaged (`saas`), with Pb–Pb | 1.4 / 1.0 / 0.9 | 0.18 / 0.12 / 0.09 | 1.0 / 1.1 / 1.3 | 0.21 / 0.19 / 0.18 |
+| averaged (`weak`), with Pb–Pb | 1.2 / 0.9 / 0.8 | 0.19 / 0.13 / 0.10 | 0.9 / 0.9 / 1.2 | 0.22 / 0.19 / 0.18 |
+
+(Medians over seeds of the fit: five for the best fit, three for the averages.)
+
+In closures at the 30 validation points (best fit → `saas`, both with Pb–Pb):
+
+| U–U runs | factor needed | joint coverage at 50/68/90/95 %, averaged over measurement draws |
+| --- | --- | --- |
+| 15, independent | 6.6 → 1.5 (1.1–2.3) | 0.16/0.27/0.52/0.62 → 0.48/0.63/0.83/0.89 |
+| 15, CRN | 10.2 → 0.9 (0.7–1.2) | 0.07/0.15/0.37/0.48 → 0.56/0.71/0.88/0.92 |
+| 60, independent | 1.4 → 0.9 (0.6–1.3) | 0.44/0.60/0.84/0.90 → 0.53/0.69/0.89/0.94 |
+| 60, CRN | 2.3 → 1.3 (0.9–2.0) | 0.44/0.61/0.84/0.91 → 0.48/0.65/0.87/0.93 |
+
+(95 % intervals of the averaged factors in brackets.) With 15 independent runs one of the eight
+parameters was still overconfident. In the other three averaged studies every parameter was consistent
+with calibration. With 15 CRN runs the β₂ error also fell by 38 %. At 60 runs the parameter
+errors did not change, and the posteriors widened by at most 9 %.
+
+What to know:
+- **The source helps most when target runs are few**: here at 15 runs, and little from 30 on.
+- **More optimizer restarts are no substitute.** At 15 runs the best fit with a source often misses its
+  best optimum with the default 3 restarts. With 40 it finds it, and still needs a factor of 8.5 to 9.5.
+- **An unrelated source.** If its outputs vary in the same patterns as the target's, averaging mostly
+  leaves it out. In a toy with exact runs the emulator's error grew by about 20 % with 8 or 16 target
+  runs and not at all with 30. A source whose outputs vary in *other* patterns takes over part of the
+  common PCA basis, and averaging does not prevent that: with 4 components and 16 target runs the error grew
+  about fivefold, as for the best fit. The error bars stayed right in both cases. The run's
+  cross-validation compares with the target runs alone and warns about negative transfer.
+- **Error bars a little wide.** On synthetic data drawn from GPs the averaged covariance was about 1.5
+  times too large (error bars 20 % too wide), with or without a source.
+- **Cost.** With 60 U–U and 50 Pb–Pb runs a fit takes 22 s on one core instead of 12, and a prediction,
+  hence the MCMC, 4.5 times as long.
+- **Emukit's models** are best fits only: BPK stops with an error if they are combined with averaging.
 
 ## Emulator libraries
 
@@ -980,8 +1026,10 @@ Prefer a factor near 1, then the smaller error. A factor well below 1 is safe bu
 information.
 
 By default it compares the configured emulator, scikit-learn's best fit, averaging with both
-priors, GPy, and surmise's methods. An emulator that is not installed, does not support the
-data or fails is listed with the reason, and the others continue. To choose them yourself:
+priors (and the configured `draws` and `steps`), GPy, and surmise's methods. With source runs, the
+first three are fitted both with them (the linear model) and without. An emulator that is not
+installed, does not support the data or fails is listed with the reason, and the others continue. To
+choose them yourself:
 
 ```yaml
 comparison:
@@ -1047,12 +1095,12 @@ Consequences:
     observation noise, as for a single fidelity.
   - `design_correlated_standard_errors` (common random numbers): each fidelity's realized output
     is emulated, with its own learned level of noise not shared between runs, as for a single
-    fidelity. The target's latent prediction adds its realized noise, from the target runs'
-    factor. Whether the two fidelities share random numbers needs no declaration: shared noise is
-    part of both realized outputs, and the autoregressive model links them. On a toy with 20 banks
-    per fidelity, the latent target prediction was calibrated either way (full χ²/m 0.99–1.16, RMS
-    z 0.93–1.11) and more accurate than the target runs alone (relative error 0.033 against
-    0.038).
+    fidelity (with averaged hyperparameters: its own set level). The target's latent prediction
+    adds its realized noise, from the target runs' factor. Whether the two fidelities share random
+    numbers needs no declaration: shared noise is part of both realized outputs, and the
+    autoregressive model links them. On a toy with 20 banks per fidelity, the latent target
+    prediction was calibrated either way (full χ²/m 0.99–1.16, RMS z 0.93–1.11) and more accurate
+    than the target runs alone (relative error 0.033 against 0.038).
   - Common random numbers at one fidelity only: keep `design_correlated_standard_errors`, and give
     the other fidelity's runs a factor in which every run has columns of its own (zero in the other
     runs' columns): run i's columns hold L_i, with L_i L_iᵀ its noise covariance. These runs are then
@@ -1092,7 +1140,8 @@ and held-out points outside the training bounds, and the Sobol ranges, use the t
   of the two against its standard error (|z| ≥ 2). If the target runs alone cannot be fitted in
   some fold, the comparison is skipped with a warning.
 - **Warnings.** A source that makes the emulator worse is reported as negative transfer, with a
-  warning. A fitted ρ at its lower bound (0.01) means the source does not inform that component;
+  warning. One cause is a source whose outputs vary in patterns the target does not have: they
+  take up part of the common basis. A fitted ρ at its lower bound (0.01) means the source does not inform that component;
   the fit warns about that too.
 
 **Emukit.** `implementation: emukit` uses [Emukit](https://github.com/EmuKit/emukit)'s models,
@@ -1134,17 +1183,20 @@ which need the `emukit` extra, on the same PCA basis:
   rough toy functions with 16 target and 20 other source runs, its error at such points was 0.25
   measurement sd against 0.32 elsewhere, while the factor they needed was larger (1.60 against
   1.08), because the stated covariance shrinks more than the error. With 60 other source runs both
-  differences were small (0.22 against 0.24, 1.16 against 1.03). `bpk closure` warns about such points (not with
-  `source_counterparts: keep`), and the summary counts them.
+  differences were small (0.22 against 0.24, 1.16 against 1.03). `bpk closure` and
+  `bpk compare-emulators` warn about such points (not with `source_counterparts: keep`), and their
+  summaries count them.
 - **Cost.** Emukit's `nonlinear` model is slow: about 8 minutes for 12 design-point mocks on the
   toy, against half a minute for `builtin`.
 
 **Current limits** (decisions 43 and 45):
 - **Fidelities.** Two.
 - **Training noise.** Every mode for `builtin`; `deterministic` for `emukit`.
-- **Few target runs.** Hyperparameters are plug-in estimates, as for one fidelity, so with very
-  few target runs the predictions are often overconfident. The cross-validation check says so,
-  but the factor it estimates is itself rough below about 10 target runs per parameter.
+- **Few target runs.** By default the hyperparameters are plug-in estimates, as for one fidelity, so
+  with very few target runs the predictions are often overconfident. The cross-validation check says
+  so, but the factor it estimates is itself rough below about 10 target runs per parameter.
+  [Averaging over the hyperparameters](#averaging-over-the-gp-hyperparameters) removes most of the
+  overconfidence (`builtin` only).
 
 ## Sensitivity analysis
 
@@ -1616,7 +1668,8 @@ The suite checks:
 
   The Emukit tests are skipped without the `emukit` extra.
 - **averaged hyperparameters:** the likelihood, priors and predictions against scikit-learn and
-  SciPy, chains without stuck walkers, and wider error bars where the best fit is overconfident;
+  SciPy, with and without source runs, chains without stuck walkers, and wider error bars where the
+  best fit is overconfident;
 - **emulator libraries:** GPy against scikit-learn, and surmise through BPK against surmise called
   directly. They are skipped without the `gpy` and `surmise` extras.
 - **resuming:** runs interrupted during sampling, during the optimized start, or after
@@ -1632,9 +1685,9 @@ The suite checks:
   least 20 replicates; the noise not shared between runs is learned as one level per component
   (with averaged hyperparameters: set from the factor).
 - **GP hyperparameters and discrepancy.** By default the hyperparameters are plug-in estimates;
-  averaging over them is not available with multifidelity. There is no model-discrepancy term. `likelihood.emulator_inflation` can compensate for the
-  understated emulator error by one common, cross-validated factor; it does not model which
-  terms are understated.
+  averaging over them is an option, not available with GPy, surmise or Emukit. There is no
+  model-discrepancy term. `likelihood.emulator_inflation` can compensate for the understated emulator
+  error by one common, cross-validated factor; it does not model which terms are understated.
 - **Multifidelity.** There are two fidelities, and Emukit's models take deterministic runs only
   (see [Multifidelity emulation](#multifidelity-emulation)).
 - **Sampler.** There is one emcee ensemble, using stretch and/or differential-evolution moves.
