@@ -21,7 +21,7 @@ Held-out design points serve as mock truths, so no simulator is needed:
    uniform on [0, 1] over the mocks.  Reported as coverage at fixed levels (with binomial
    bands), rank histograms, uniformity tests and the mean standardized bias.
 
-With ``closure.truths: validation_points`` (decision 42) the truths are points simulated apart from
+With ``closure.truths: validation_points`` the truths are points simulated apart from
 the design, all emulated by the emulator ``bpk run`` fits on the whole design.  That emulator is
 checked at all of them jointly (:func:`~bayesian_pocketknife.validation.validation_point_check`).
 The mocks share its error, so their verdicts come from :func:`shared_error_tests`, which take the
@@ -96,7 +96,7 @@ UNIFORMITY_ALPHA = 0.01
 #: KS p-value below which the design is taken to be unevenly spread (the prior weights assume it is even).
 DESIGN_EVENNESS_P_MIN = 1e-3
 DEFAULT_MOCKS = 100
-#: Measurement draws per mock over which the linear check averages the joint coverage (decision 40).
+#: Measurement draws per mock over which the linear check averages the joint coverage.
 LINEAR_DRAWS = 2000
 #: Finite-difference step of the linear check's Jacobian, as a fraction of each prior's central 95 % width
 #: (for a scale parameter, at most that fraction of the truth).
@@ -166,7 +166,7 @@ def plan_validation_points(dataset: Dataset, n_mocks: int, seed: int) -> pd.Data
 
 @dataclass(frozen=True)
 class BankHoldout:
-    """Closure mocks from held-out banks (noise correlated between design points; decision 38).
+    """Closure mocks from held-out banks (noise correlated between design points).
 
     The B banks are split into groups of ``size`` (seeded permutation; leftover banks are never held
     out).  A mock holding out group G at design point i:
@@ -191,7 +191,7 @@ class BankHoldout:
     independent, that costs only their share of the source statistics.  Otherwise the source runs stay as they
     are, taken as independent.  (Noise common to all source runs mostly moves the source model as a whole, which
     the discrepancy, fitted to target runs without that noise, takes out again: on the multifidelity example the
-    choice made no measurable difference, decision 45.)
+    choice made no measurable difference.)
     """
 
     groups: tuple[tuple[int, ...], ...]
@@ -270,7 +270,7 @@ def resolve_held_out_banks(config: Config, dataset: Dataset) -> int:
     ``MIN_BANK_GROUPS`` and at most B, where r is the median of the analysis's simulation variance over
     the measurement variance.  Holding out B / G banks gives the mocks G r times the measurement
     variance as simulation noise, about the measurement variance, while G independent noise
-    realizations keep the mocks from all sharing one (decision 38).  0 without per-bank values.
+    realizations keep the mocks from all sharing one.  0 without per-bank values.
     """
     size = config.closure.held_out_banks
     banks = dataset.bank_values
@@ -481,7 +481,7 @@ def mock_problem(
     ``target``: the mock's simulated data and their noise covariance, when they do not come from the
     design point's values (held-out banks, :meth:`BankHoldout.target`); their noise is independent
     of the emulator's training noise.  ``emulator_inflation`` multiplies the emulator covariance in
-    the mock's likelihood (decision 40).  ``point``: the emulated truth, when it is not design point
+    the mock's likelihood.  ``point``: the emulated truth, when it is not design point
     ``row`` (a validation point, whose ``target`` is then required).
     """
     if point is not None and target is None:
@@ -717,7 +717,7 @@ def _linearized(problem: Problem, dataset: Dataset, truth: np.ndarray) -> Linear
 def linear_check(problem: Problem, dataset: Dataset, truth: np.ndarray, simulated: np.ndarray,
                  rng: np.random.Generator) -> dict[str, float]:
     """The mock's error, linearized at the truth, split into the model's part and the measurement draw's
-    part (decision 40).
+    part.
 
     With the mock likelihood's covariance Sigma = C_meas + (the rest: emulator, and the mock's own
     simulation noise), the Jacobian J of the prediction at the truth (central differences) and
@@ -800,7 +800,7 @@ def linear_summary(mocks: pd.DataFrame, parameter_names: tuple[str, ...]) -> dic
 def shared_error_correlation(dataset: Dataset, emulator, inflation: float, emulator_uncertainty: bool,
                              mocks: list[tuple[int, np.ndarray]]) -> np.ndarray:
     """Correlation of the validation-point mocks' standardized errors, (n, D, n, D), in the linear model of
-    :func:`linear_check` with the prior added (decision 42).
+    :func:`linear_check` with the prior added.
 
     ``mocks``: (validation point row, the mock's seeds) in mock order.  One emulator predicts every mock,
     so their emulator errors are correlated (:meth:`PCAGPEmulator.joint_covariance`, times the inflation
@@ -877,7 +877,7 @@ def _shared_verdict(bias: dict, spread: dict, alpha: float) -> str:
 def shared_error_tests(z: np.ndarray, correlation: np.ndarray, weights: np.ndarray | None,
                        parameter_names: tuple[str, ...], alpha: float) -> dict[str, Any]:
     """Bias and spread of the mocks' standardized errors z = (posterior mean - truth) / sd, (n, D), when the
-    mocks share the emulator's error (decision 42).
+    mocks share the emulator's error.
 
     ``correlation`` (:func:`shared_error_correlation`) is that of z between mocks and parameters under
     calibration.  Per parameter, with the mock weights w (summing to 1) and R its (n, n) block: the mean
@@ -1266,7 +1266,7 @@ def _fold_emulators(record: ClosureRecord) -> tuple[dict, dict]:
 
 
 def _validation_emulator(record: ClosureRecord) -> tuple[dict, dict]:
-    """Validation-point mocks (decision 42): the emulator `bpk run` fits on all design points, with the same
+    """Validation-point mocks: the emulator `bpk run` fits on all design points, with the same
     seeds and factor, and the joint check at the validation points; returns the emulator and factor under
     the key (-1, -1)."""
     config, dataset, run_dir = record.config, record.dataset, record.run_dir
@@ -1563,7 +1563,7 @@ def _validation_check_lines(record: ClosureRecord) -> list[str]:
         "", "## Emulator check at the validation points", "",
         f"The residuals (simulated values - emulator prediction) projected on the {check['directions']} directions "
         "the parameters move the predictions in, over all points at once"
-        + (", with the emulator's covariance between the points (decision 42)" if with_covariance else "")
+        + (", with the emulator's covariance between the points" if with_covariance else "")
         + ". Expected if the emulator's stated covariance is right; scale parameters at 1.", "",
         *([] if with_covariance else [
             "**This emulator gives no covariance between points:** its errors at different points are taken as "

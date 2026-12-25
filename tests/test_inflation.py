@@ -1,4 +1,4 @@
-"""Emulator-covariance inflation measured along the parameter directions (decision 40)."""
+"""Emulator-covariance inflation measured along the parameter directions."""
 
 from __future__ import annotations
 

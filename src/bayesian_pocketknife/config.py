@@ -66,7 +66,7 @@ class InputsConfig(_Section):
     validation_simulations: str | None = None
     validation_replicates: str | None = None
     #: Runs of a cheaper, possibly biased model at the source fidelity, for multifidelity emulation
-    #: (emulator.settings.multifidelity, decision 43): their parameters (the columns of design.csv, their own
+    #: (emulator.settings.multifidelity): their parameters (the columns of design.csv, their own
     #: points, nested in the target design or not) and their values (the format of simulations.csv, with a
     #: standard_error column when the training noise needs one).  design.csv and simulations.csv stay the
     #: target fidelity, at which the analysis is made.
@@ -80,14 +80,14 @@ class InputsConfig(_Section):
 
 
 class MultiFidelitySettings(_Section):
-    """Multifidelity emulation (decision 43): source runs (inputs.source_*) help emulate the target."""
+    """Multifidelity emulation: source runs (inputs.source_*) help emulate the target."""
 
     #: linear: autoregressive co-kriging per PCA component, target(x) = rho source(x) + delta(x)
     #: (Kennedy and O'Hagan).  nonlinear: target(x) = g(x, source(x)) (NARGP, Perdikaris et al. 2017;
     #: implementation emukit only).
     model: Literal["linear", "nonlinear"] = "linear"
     #: builtin: BPK's own kernel on scikit-learn (every training-noise mode).  emukit: Emukit's models
-    #: (optional dependency, pip install bayesian-pocketknife[emukit]; deterministic training data only).
+    #: (optional dependency, pip install 'emukit[gpy]'; deterministic training data only).
     implementation: Literal["builtin", "emukit"] = "builtin"
     #: Monte Carlo samples per prediction of the nonlinear model (Emukit's n_samples).
     samples: Annotated[int, Field(ge=10)] = 100
@@ -103,7 +103,7 @@ class MultiFidelitySettings(_Section):
 
 
 class AveragingSettings(_Section):
-    """How ``hyperparameters: averaged`` averages each GP over its hyperparameters (decision 47)."""
+    """How ``hyperparameters: averaged`` averages each GP over its hyperparameters."""
 
     #: Prior on the length scales (inputs scaled to the unit box) and the signal variance.
     #: saas: sparse axis-aligned subspaces (Eriksson and Jankowiak 2021): each parameter is taken as irrelevant to a
@@ -311,7 +311,7 @@ class LikelihoodConfig(_Section):
     family: Literal["gaussian"] = "gaussian"
     measurement_covariance: Literal["diagonal_from_standard_errors", "full"]
     emulator_uncertainty: bool = True
-    #: Factor on the emulator covariance in the likelihood (decision 40): "none" (1), a number >= 1, or
+    #: Factor on the emulator covariance in the likelihood: "none" (1), a number >= 1, or
     #: "cross_validated": the factor at which the cross-validated emulator errors, projected on the
     #: directions the parameters move the prediction in, match the emulator covariance (at least 1).
     emulator_inflation: (
@@ -396,11 +396,11 @@ class InferenceConfig(_Section):
 
 class ClosureConfig(_Section):
     """Closure (calibration) study (``bpk closure``): held-out design points or validation points as mock truths.
-    With multifidelity emulation the design points are the target runs (decision 45)."""
+    With multifidelity emulation the design points are the target runs."""
 
     #: design_points: held-out design points, each emulated without its fold.  validation_points: the
     #: points of inputs.validation_*, simulated apart from the design, emulated by the full-design
-    #: emulator, which is also checked jointly at all of them (decision 42).
+    #: emulator, which is also checked jointly at all of them.
     truths: Literal["design_points", "validation_points"] = "design_points"
     #: Number of mock analyses; at most the number of design points inside the prior, or of validation points.
     #: Default: min(100, that number).

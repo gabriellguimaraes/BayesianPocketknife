@@ -1,4 +1,4 @@
-"""Averaged hyperparameters, the GPy and surmise back ends, and `bpk compare-emulators` (decision 47)."""
+"""Averaged hyperparameters, the GPy and surmise back ends, and `bpk compare-emulators`."""
 
 from __future__ import annotations
 
@@ -338,7 +338,7 @@ def test_noise_shared_between_runs_is_refused_by_the_other_libraries():
     shared = TrainingData(**{**training.__dict__, "output_se": np.sqrt((factor**2).sum(-1)), "output_corr": None,
                              "output_noise_factor": factor})
     mode = {"training_noise": "design_correlated_standard_errors"}
-    backends.check_backend(_averaged(**mode), shared)  # supported (decision 48)
+    backends.check_backend(_averaged(**mode), shared)  # supported
     for settings, library in ((GPySettings(pca_components=2, **mode), "GPy"),
                               (SurmiseSettings(method="PCSK", **mode), "surmise")):
         pytest.importorskip(library)
@@ -356,9 +356,9 @@ def test_a_missing_library_is_named(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "GPy", None)
     monkeypatch.setitem(sys.modules, "surmise", None)
-    with pytest.raises(PocketknifeError, match=r"bayesian-pocketknife\[gpy\]"):
+    with pytest.raises(PocketknifeError, match="pip install GPy"):
         bpk.make_emulator(GPySettings(pca_components=2)).fit(_runs())
-    with pytest.raises(PocketknifeError, match=r"bayesian-pocketknife\[surmise\]"):
+    with pytest.raises(PocketknifeError, match="pip install surmise"):
         backends.check_backend(SurmiseSettings(method="PCGP"), _runs())
 
 

@@ -1,8 +1,8 @@
 # BayesianPocketknife: a guide for coding agents
 
 Version 0.13.0. Python package `bayesian_pocketknife`, command `bpk`. This guide is enough to
-set up, run and check an analysis without reading the source. [README.md](README.md) is the
-full reference; section 9 points into it.
+set up, run and check an analysis without reading the source. The pages in [`manual/`](README.md#documentation)
+are the full reference; section 9 lists them.
 
 ## 1. What it is for
 
@@ -30,9 +30,8 @@ bpk --version                       # bpk 0.13.0
 
 Python 3.10 or newer; pip installs numpy ≥ 2, scipy, pandas, scikit-learn, emcee, h5py,
 PyYAML, pydantic 2, matplotlib, corner, joblib and SALib. `--progress` needs tqdm, the tests
-pytest (`pip install -e '.[dev]'`), Emukit's multifidelity models the `emukit` extra (Emukit
-and GPy; `pip install -e '.[emukit]'`), and the other emulator libraries the extras `gpy` and
-`surmise` (Python 3.11 or newer).
+pytest (`pip install -e '.[dev]'`), Emukit's multifidelity models `pip install 'emukit[gpy]'`, and the
+other emulator libraries `pip install GPy` or `pip install surmise` (Python 3.11 or newer).
 
 | Command | What it does | Main flags |
 | --- | --- | --- |
@@ -205,7 +204,7 @@ closure:                       # read only by `bpk closure`
 cp -r <clone>/examples/synthetic my_test && cd my_test   # runs then stay out of the clone
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 bpk validate config.yaml       # ends with "inputs and configuration are valid"
-bpk run config.yaml            # about 15 s; prints the run directory and its summary.md
+bpk run config.yaml            # less than a minute; prints the run directory and its summary.md
 ```
 
 ### 5.2 Read the posterior
@@ -296,7 +295,7 @@ extra simulation: resample the same events (proposal IDs) at every design point,
 estimates with `kind = "bootstrap"`, and keep the estimate from all events as `value`.
 Keeping per-bank values as well allows closure from held-out banks (recipe 5.6).
 
-How BPK uses it (version 0.9, decision 44): the shared noise is a smooth function of the
+How BPK uses it: the shared noise is a smooth function of the
 parameters that no design can separate from the simulator, so the emulator models the realized
 output (simulator plus this noise realization) and adds the realized noise at each point,
 Φ(θ)Φ(θ)ᵀ (the factor averaged over nearby design points), to the latent prediction. Each
@@ -428,10 +427,9 @@ interrupted run gives the command that applies.
 
 ```python
 import bayesian_pocketknife as bpk
-from bayesian_pocketknife.errors import SamplerCheckError   # exit code 3 on the CLI
 
 check = bpk.check_inputs("config.yaml")                  # bpk validate: .summary, .warnings
-record = bpk.run_analysis("config.yaml")                 # bpk run; raises SamplerCheckError with `fail`
+record = bpk.run_analysis("config.yaml")                 # bpk run; raises bpk.SamplerCheckError with `fail`
 longer = bpk.resume_run(record.run_dir, nsteps=8000)     # bpk resume --nsteps
 study = bpk.run_closure("config.yaml", mocks=20, jobs=2) # bpk closure; study.calibration
 
@@ -488,10 +486,10 @@ Then check the run:
    target runs with 68 % ranges.
 4. **Few target runs.** Below ~10 per parameter, set `hyperparameters: averaged` (recipe 5.10): the best
    fit is usually overconfident there, with source runs as well.
-5. **Cross-check.** Optionally, refit with `implementation: emukit`, which needs the extra. Its
+5. **Cross-check.** Optionally, refit with `implementation: emukit` (`pip install 'emukit[gpy]'`). Its
    linear model is the same model in another library.
 
-Example: `examples/synthetic_multifidelity` (12 target runs, 60 source runs; about 15 s).
+Example: `examples/synthetic_multifidelity` (12 target runs, 60 source runs; less than a minute).
 
 With noisy runs, both fidelities follow `training_noise`, and the source runs need their own noise
 files (`source_simulation_correlation`, or `source_simulation_replicates` for CRN). With CRN
@@ -511,7 +509,7 @@ factor is rough below 10 target runs per parameter. Do not run the source model 
 points: the emulator would know more there than elsewhere (`bpk closure` warns). With as many source
 banks as target banks, a bank study holds the same banks out of both.
 
-Limits (decisions 43 and 45):
+Limits:
 - the same training-noise mode for both fidelities (Emukit: `deterministic` only);
 - the nonlinear model needs `sensitivity.emulator_draws: 0`, and has no closure at validation points;
 - every closure fold needs at least two source runs left once those at held-out target points are dropped.
@@ -543,7 +541,7 @@ emulator:
   comparison fits each scikit-learn emulator with and without them.
 - Other libraries: `emulator.backend: gpy` (same model, a cross-check) or `surmise`
   (`settings: {method: PCSK}` for runs with standard errors, `{method: PCGP}` for exact runs).
-  See [Emulator libraries](README.md#emulator-libraries).
+  See [Other emulators](manual/emulator_libraries.md).
 
 ## 6. Outputs
 
@@ -691,8 +689,8 @@ held-out banks, also read the `caveats` in `closure/held_out_banks.json`.
 Tests, from a clone with the `dev` extra:
 
 ```bash
-pytest -q                  # whole suite, about 2 min
-pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
+pytest -q                  # whole suite, several minutes
+pytest -q -m "not slow"    # without the slow end-to-end tests
 ```
 
 ## 9. Where to read more
@@ -700,15 +698,16 @@ pytest -q -m "not slow"    # skips the 11 slow end-to-end tests, about 1 min
 Every option: [examples/master_config.yaml](examples/master_config.yaml) and
 [examples/master_parameters.yaml](examples/master_parameters.yaml).
 
-[README.md](README.md) sections: [Configuration](README.md#configuration),
-[Priors](README.md#priors), [Scale parameters](README.md#scale-parameters), [Training noise](README.md#training-noise),
-[Noise correlated between design points](README.md#noise-correlated-between-design-points-common-random-numbers),
-[From replicates](README.md#from-replicates-banks-or-bootstrap),
-[Sampler start and checks](README.md#sampler-start-and-checks), [Closure studies](README.md#closure-studies),
-[Closure with held-out banks](README.md#closure-with-noise-correlated-between-design-points-held-out-banks),
-[Interrupting, resuming and extending runs](README.md#interrupting-resuming-and-extending-runs),
-[Emulator error and small designs](README.md#emulator-error-and-small-designs),
-[Averaging over the GP hyperparameters](README.md#averaging-over-the-gp-hyperparameters),
-[Emulator libraries](README.md#emulator-libraries), [Comparing emulators](README.md#comparing-emulators), [Multifidelity emulation](README.md#multifidelity-emulation), [Sensitivity analysis](README.md#sensitivity-analysis),
-[Statistical model](README.md#statistical-model), [Python API](README.md#python-api), [Limitations](README.md#limitations).
+The manual, one page per topic:
+- [Input files](manual/inputs.md), [Running BPK](manual/running.md), [Outputs](manual/outputs.md) (every file and column that
+  stays the same within 1.x), [Python API](manual/python_api.md);
+- [The emulator](manual/emulator.md), [Averaging over the GP hyperparameters](manual/averaging.md),
+  [Other emulators, and comparing them](manual/emulator_libraries.md), [Training noise](manual/training_noise.md),
+  [Multifidelity emulation](manual/multifidelity.md);
+- [Sampling the posterior](manual/sampling.md), [Sensitivity analysis](manual/sensitivity.md),
+  [Closure studies](manual/closure.md);
+- [Statistical model](manual/statistical_model.md): the exact formulas and assumptions.
+
+[README.md](README.md): [what stays compatible](README.md#compatibility), [limitations](README.md#limitations),
+[how to cite](README.md#citing). [CHANGELOG.md](CHANGELOG.md): what changed in each version.
 Each example in [`examples/`](examples/) has its own README.

@@ -52,7 +52,9 @@ bpk = "bayesian_pocketknife.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/gabriellguimaraes/BayesianPocketknife"
+Documentation = "https://github.com/gabriellguimaraes/BayesianPocketknife/tree/main/manual"
 Repository = "https://github.com/gabriellguimaraes/BayesianPocketknife"
+Changelog = "https://github.com/gabriellguimaraes/BayesianPocketknife/blob/main/CHANGELOG.md"
 Issues = "https://github.com/gabriellguimaraes/BayesianPocketknife/issues"
 
 [tool.hatch.build.targets.wheel]

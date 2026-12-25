@@ -17,6 +17,8 @@
 # with a message that names the key. "bpk validate config.yaml" checks a configuration and its files without
 # running anything. Every run saves its complete configuration, defaults included, in config/resolved.yaml.
 #
+# The pages in ../manual explain the methods behind the options (../README.md lists them).
+#
 # Where to look first:
 #   the simulations have statistical errors           emulator.settings.training_noise
 #   the simulations share their random numbers        the same: design_correlated_standard_errors
@@ -111,9 +113,9 @@ emulator:
   # The library that fits it.
   #   sklearn    (default) BPK's own emulator, on scikit-learn. The only one that supports every option below.
   #   gpy        The same model fitted by GPy, to cross-check the fit. No averaged hyperparameters, no
-  #              multifidelity. Needs the extra "gpy".
+  #              multifidelity. Install it with: pip install GPy
   #   surmise    An independent emulator from the BAND collaboration. It has settings of its own, shown at the end
-  #              of this section. Needs the extra "surmise".
+  #              of this section. Install it with: pip install surmise
   backend: sklearn
 
   # Kind of emulator.
@@ -179,7 +181,7 @@ emulator:
     #  # The code that fits it.
     #  #   builtin     (default) BPK's own. Works with every training_noise and with averaged hyperparameters.
     #  #   emukit      Emukit's, as a cross-check or for the nonlinear model. Only for exact simulations and
-    #  #               optimized hyperparameters. Needs the extra "emukit".
+    #  #               optimized hyperparameters. Install it with: pip install 'emukit[gpy]'
     #  implementation: builtin
     #
     #  # Random samples per prediction of the nonlinear model, at least 10. The linear model does not use them.

@@ -1,4 +1,4 @@
-"""Multifidelity emulation (decision 43): runs of a cheaper, possibly biased source model help emulate
+"""Multifidelity emulation: runs of a cheaper, possibly biased source model help emulate
 the target model, at which the analysis is made.
 
 Both fidelities share one PCA basis.  Outputs are scaled with the target's mean and a common scale (the
@@ -21,10 +21,10 @@ all source and target runs, whose kernel (:class:`AutoregressiveKernel`) on (x, 
 so the designs need not be nested, and per-point training noise enters as fixed observation noise.
 With noise correlated between runs (common random numbers, ``design_correlated_standard_errors``), each
 fidelity's realized output (its simulator plus that realization of its shared noise) is emulated instead, as
-in the single-fidelity emulator (decision 44): a noise term independent between runs is learned per fidelity
+in the single-fidelity emulator: a noise term independent between runs is learned per fidelity
 (:class:`FidelityWhiteKernel`, capped at each fidelity's projected supplied noise, left out of predictions),
 and the target's latent prediction adds its realized noise from the target runs' factor.  With averaged
-hyperparameters (:mod:`.averaging`, decision 49) that term is not learned but set, per fidelity, to the share
+hyperparameters (:mod:`.averaging`) that term is not learned but set, per fidelity, to the share
 of the noise that the factor of its runs says is not shared.  A fidelity whose runs share no noise (no common
 column in their factor) keeps fixed observation noise, whatever the other's.  Whether the fidelities share
 random numbers needs no declaration: shared noise is part of both realized outputs, which the autoregressive
@@ -230,8 +230,8 @@ def level_kernel(n_inputs: int) -> Kernel:
 class FidelityWhiteKernel(Kernel):
     """White noise with its own level at each fidelity (the last input column: 0 source, 1 target).
 
-    The noise of the realized outputs that is independent between runs (design_correlated_standard_errors,
-    decision 44).  A level whose bounds are "fixed" is not fitted.
+    The noise of the realized outputs that is independent between runs (design_correlated_standard_errors).
+    A level whose bounds are "fixed" is not fitted.
     """
 
     def __init__(self, source_noise_level=1.0, target_noise_level=1.0, source_noise_level_bounds=(1e-5, 1e5),
@@ -474,7 +474,7 @@ class MultiFidelityEmulator(PCAGPEmulator):
             AT, AS = np.asarray(training.output_se) / y_scale, np.asarray(source.output_se) / source_scale
             RT = None if training.output_corr is None else np.asarray(training.output_corr, dtype=float)
             RS = None if source.output_corr is None else np.asarray(source.output_corr, dtype=float)
-            # Noise shared between runs: the realized-output model (decision 44).  A fidelity's shared noise is
+            # Noise shared between runs: the realized-output model.  A fidelity's shared noise is
             # part of its emulated function; its projected run noise only caps its learned independent noise.
             # Otherwise each run's projected noise is its observation noise.
             if source.output_noise_factor is not None:
@@ -941,7 +941,7 @@ def _require_emukit():
         import emukit  # noqa: F401
     except ImportError:
         raise PocketknifeError("emulator.settings.multifidelity.implementation 'emukit' needs Emukit with GPy: "
-                               "pip install 'bayesian-pocketknife[emukit]'") from None
+                               "pip install 'emukit[gpy]'") from None
 
 
 @contextlib.contextmanager

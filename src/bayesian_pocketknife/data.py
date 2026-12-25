@@ -59,10 +59,10 @@ NOISE_MODES = (
 NOISE_FACTOR_DATASETS = ("design_id", "observable_id", "factor")
 NOISE_REPLICATE_DATASETS = ("design_id", "observable_id", "replicates")
 REPLICATE_KINDS = ("banks", "bootstrap")
-#: Replicates below which the noise factor is estimated too poorly (decision 44, realized-output model:
+#: Replicates below which the noise factor is estimated too poorly (realized-output model:
 #: on the synthetic CRN example with 40 design points, full chi2/m 1.9 with 10 banks, 1.0-1.1 from 20;
-#: the toy of decision 43 agreed at 40 and 120 points).  Unlike decision 37's rule for the previous
-#: treatment (3 per design point), it does not grow with the design.
+#: a multifidelity toy agreed at 40 and 120 points).  It does not grow with the design, unlike the rule for the
+#: treatment before version 0.9 (3 per design point).
 MIN_REPLICATES = 20
 #: A simulated value further than this many standard errors from its replicates' mean is reported.
 REPLICATE_VALUE_Z_MAX = 4.0
@@ -156,8 +156,8 @@ class TrainingData:
     #: value (i, l) is F[i, l] . xi with xi ~ N(0, I_r) shared by all design points, so
     #: Cov(noise_il, noise_jq) = F[i, l] . F[j, q] and |F[i, l]| = output_se[i, l].  None otherwise.
     output_noise_factor: np.ndarray | None = None
-    #: Runs of a cheaper, possibly biased model at the source fidelity (multifidelity emulation, decision
-    #: 43): same parameters and observables, their own design.  These rows are then the target fidelity.
+    #: Runs of a cheaper, possibly biased model at the source fidelity (multifidelity emulation):
+    #: same parameters and observables, their own design.  These rows are then the target fidelity.
     source: TrainingData | None = None
     #: With a source, :meth:`subset` drops the source runs at the parameters of the target points it leaves
     #: out (validation.source_counterparts: drop), so that held-out points are predicted as new points.
@@ -1377,7 +1377,7 @@ def load_simulation_replicates(
 
     The standard errors are the lengths of the factor rows; ``simulations.csv`` must not repeat them.
     The factor is estimated from R - 1 deviations: fewer than ``MIN_REPLICATES`` replicates give a
-    warning (decision 44).
+    warning.
 
     With ``banks_only`` (``inputs.simulation_banks``: per-bank values for closure mocks, the noise
     coming from elsewhere) the kind must be ``banks``, there must be at least 2 of them, and the
@@ -1431,7 +1431,7 @@ def load_simulation_replicates(
 @dataclass(frozen=True, eq=False)
 class ValidationPoints:
     """Points simulated apart from the design, with random numbers of their own: mock truths for
-    ``closure.truths: validation_points`` (decision 42).  Canonical order: sorted by ``design_id``."""
+    ``closure.truths: validation_points``.  Canonical order: sorted by ``design_id``."""
 
     ids: tuple[str, ...]
     design: np.ndarray  # (n, d) emulated parameters, parameters.yaml order

@@ -1,6 +1,6 @@
 """Emulator validation on a reproducible holdout split, a cross-validated check of the emulator
 error in the likelihood's metric, the cross-validated emulator-covariance inflation factor along the
-parameter directions (decision 40), and design-coverage diagnostics.
+parameter directions, and design-coverage diagnostics.
 
 All preprocessing and hyperparameters are fitted on the training subset only.
 Warnings raised here rest on explicit heuristic thresholds (module constants)
@@ -48,7 +48,7 @@ THRESHOLDS = {
     "cv_likelihood_chi2_excess_z_min": 3.0,
     "cv_inflation_factor_max": 1.2,
     # Below this many (target) runs per emulated parameter the cross-validated factor is a rough estimate, more
-    # often too large than too small (decision 45).
+    # often too large than too small.
     "cv_inflation_runs_per_parameter_min": 10,
     # Multifidelity against target-only cross-validated errors: |z| of the paired difference for a verdict.
     "multifidelity_difference_z": 2.0,
@@ -347,7 +347,7 @@ def _fold_assignment(n: int, folds: int, split_seed: int) -> np.ndarray:
 
 @dataclass(frozen=True)
 class DirectionTerms:
-    """One cross-validated point's ingredients of the parameter-direction statistic (decision 40)."""
+    """One cross-validated point's ingredients of the parameter-direction statistic."""
 
     residual: np.ndarray  # (m,) simulated value - prediction
     emulator_cov: np.ndarray  # (m, m) the covariance an inflation factor multiplies
@@ -592,7 +592,7 @@ def _cross_validation_pass(training, settings, folds, split_seed, fit_seed, meas
 
 def _target_only_comparison(training, settings, folds, split_seed, fit_seed, measurement_cov, emulator_uncertainty,
                             table: pd.DataFrame) -> dict[str, Any]:
-    """Multifidelity emulation against the target runs alone, on the same folds (decision 43).
+    """Multifidelity emulation against the target runs alone, on the same folds.
 
     Paired over design points: the log ratio of their squared errors (over the training variance, mean
     over observables), whose mean over points, over its standard error, is the test statistic; the
@@ -660,7 +660,7 @@ def _noise_share(cov: np.ndarray, noise_cov: np.ndarray, jacobian: np.ndarray, C
 
 
 def _noise_model_split(split: dict[str, list], term_folds: np.ndarray, C: np.ndarray, folds: int) -> dict[str, Any]:
-    """With noise shared between design points: the factor if the noise model were exact (decision 40)."""
+    """With noise shared between design points: the factor if the noise model were exact."""
     exact = inflation_estimate(split["terms"], term_folds, C, folds)
     share_targets = float(np.nanmedian(split["share_targets"]))
     share_latent = float(np.nanmedian(split["share_latent"]))
@@ -702,8 +702,8 @@ def cross_validate(
     calibrated emulator its mean over points is m (chi2/m = 1); an excess means the likelihood is too
     narrow there and the posterior is likely overconfident.  Scale parameters are taken at 1.
 
-    The same predictions also give the emulator-covariance inflation factor (decision 40,
-    ``metrics["emulator_inflation"]``): the factor a on the emulator covariance at which the errors,
+    The same predictions also give the emulator-covariance inflation factor
+    (``metrics["emulator_inflation"]``): the factor a on the emulator covariance at which the errors,
     projected on the directions the parameters (``scale_powers``: the scale parameters, at 1) move the
     prediction in, match their expected chi2.  chi2/m averages over all m observables and hides an
     excess in those few directions, which is what makes posteriors overconfident.  ``inflation`` is
@@ -846,7 +846,7 @@ def cross_validated_inflation(training: TrainingData, settings: PCAGPSettings, f
 
 def validation_point_terms(emulator: PCAGPEmulator, points: ValidationPoints, scale_powers: Mapping[str, np.ndarray],
                            jointly: bool = True) -> tuple[DirectionTerms | None, list[DirectionTerms]]:
-    """The parameter-direction terms at validation points (decision 42): jointly, with the emulator's
+    """The parameter-direction terms at validation points: jointly, with the emulator's
     covariance between the points (:meth:`PCAGPEmulator.joint_covariance`) and the Jacobians block
     diagonal, and per point.  Residual: simulated values - latent prediction; the points' own noise is
     not inflated.  Scale parameters at 1, as in the cross-validation.  ``jointly=False``: the terms per point
@@ -899,7 +899,7 @@ def factor_interval(terms: DirectionTerms, measurement_cov: np.ndarray,
 
 
 def validation_point_check(emulator: PCAGPEmulator, dataset: Dataset, applied_factor: float) -> dict[str, Any]:
-    """The emulator at the validation points, jointly (decision 42): the parameter-direction chi2 at
+    """The emulator at the validation points, jointly: the parameter-direction chi2 at
     factor 1 and at the factor the likelihood applies, the factor the points need with its interval,
     the same treating the points as independent (which overstates the evidence when their errors are
     correlated, as with noise shared between design points), and per point."""

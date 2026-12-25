@@ -1,4 +1,4 @@
-"""Closure at validation points (decision 42): points simulated apart from the design, with random
+"""Closure at validation points: points simulated apart from the design, with random
 numbers of their own, as mock truths for the full-design emulator, and the joint check of that
 emulator at all of them (``closure.truths: validation_points``)."""
 

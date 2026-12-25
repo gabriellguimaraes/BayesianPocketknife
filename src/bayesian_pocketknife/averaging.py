@@ -1,4 +1,4 @@
-"""GP predictions averaged over the hyperparameters (``emulator.settings.hyperparameters: averaged``, decision 47).
+"""GP predictions averaged over the hyperparameters (``emulator.settings.hyperparameters: averaged``).
 
 A best fit (``optimized``) takes one amplitude and one length scale per parameter as if they were known.
 From few runs they are not, and the emulator's error bars come out too small.  Here each retained score's
@@ -8,7 +8,7 @@ the variance of their means.
 
 The model of a score, normalized to zero mean and unit variance over the training runs, with inputs x in the
 unit box and known noise variances a_i (each run's projected noise, plus the jitter; with noise shared between
-runs, the part of it that is not shared, decision 48), is
+runs, the part of it that is not shared), is
 
     y_i = m + f(x_i) + noise_i,   f ~ GP(0, s2 k),   m ~ N(0, 1),   noise_i ~ N(0, a_i),
 
@@ -23,7 +23,7 @@ the kernel).  Priors on the signal variance s2 and the length scales l_d:
 * ``weak``: ln l_d ~ N(ln 2, 1), within the best fit's bounds, and s2 uniform in its logarithm within its
   bounds: no parameter is singled out.
 
-With source runs (multifidelity, decision 49) a score follows the autoregressive model of
+With source runs (multifidelity) a score follows the autoregressive model of
 :mod:`.multifidelity`, target = rho source + delta, and the source's, the discrepancy's and rho's values are
 sampled together: k is then the linked kernel, with a mean and a prior as above for each of the two GPs, and
 ln rho ~ N(0, 1): positive as in the best fit, and mostly between 0.4 and 2.7.

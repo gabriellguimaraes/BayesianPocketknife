@@ -1,4 +1,4 @@
-"""Multifidelity emulation (decision 43): the autoregressive kernel, the emulator, its validation and runs."""
+"""Multifidelity emulation: the autoregressive kernel, the emulator, its validation and runs."""
 
 from __future__ import annotations
 
@@ -484,7 +484,7 @@ def test_an_analysis_with_common_random_numbers_at_the_source_only(mf, tmp_path)
 def test_common_random_numbers_at_both_fidelities(mf):
     """Each fidelity's realized output is emulated with its own learned independent noise; the latent target
     prediction adds the target runs' realized noise, a target simulation sharing the training random numbers
-    its independent share (decision 44)."""
+    its independent share."""
     training = _bank_runs(mf, 20, shared=True, rep=0)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -799,7 +799,7 @@ def test_the_summary_names_the_runs_it_is_about(mf_run):
     assert any("target(x) = g(x, source(x))" in t for t in texts) and not any("rho x source" in t for t in texts)
 
 
-# --------------------------------------------------------------------------- closure studies (decision 45)
+# --------------------------------------------------------------------------- closure studies
 
 
 def _closure_config(directory, results, **closure):

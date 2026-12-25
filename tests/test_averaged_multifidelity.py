@@ -1,4 +1,4 @@
-"""Averaged hyperparameters with source runs (multifidelity, decision 49)."""
+"""Averaged hyperparameters with source runs (multifidelity)."""
 
 from __future__ import annotations
 
@@ -314,7 +314,7 @@ def test_few_target_runs_get_wider_error_bars_and_keep_the_gain(mf):  # noqa: F8
 
 def test_an_unrelated_source_does_little_harm(mf):  # noqa: F811
     """If its outputs vary in the target's patterns: rho and the discrepancy then leave it out.  One with patterns of
-    its own takes over part of the common PCA basis, with averaged hyperparameters as with the best fit (README)."""
+    its own takes over part of the common PCA basis, with averaged hyperparameters as with the best fit (manual/averaging.md)."""
     ratios, z2 = [], []
     for seed in range(3):
         target, source = mf.latin_hypercube(16, 300 + seed), mf.latin_hypercube(60, 400 + seed)

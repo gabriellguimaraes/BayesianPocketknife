@@ -1,4 +1,4 @@
-"""Emulators of other libraries behind BPK's interface: GPy and surmise (``emulator.backend``, decision 47).
+"""Emulators of other libraries behind BPK's interface: GPy and surmise (``emulator.backend``).
 
 Both keep BPK's inputs, output scaling, truncation covariance, validation and saved format, so that what
 differs between two back ends is the fit itself:
@@ -47,7 +47,7 @@ def _require_gpy() -> None:
     try:
         import GPy  # noqa: F401
     except ImportError:
-        raise PocketknifeError("emulator.backend 'gpy' needs GPy: pip install 'bayesian-pocketknife[gpy]'") from None
+        raise PocketknifeError("emulator.backend 'gpy' needs GPy: pip install GPy") from None
 
 
 class GPyComponent:
@@ -135,7 +135,7 @@ def _require_surmise() -> None:
             import surmise  # noqa: F401
     except ImportError:
         raise PocketknifeError("emulator.backend 'surmise' needs surmise (Python 3.11 or newer): "
-                               "pip install 'bayesian-pocketknife[surmise]'") from None
+                               "pip install surmise") from None
 
 
 CORRELATIONS_DROPPED = (

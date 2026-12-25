@@ -4,7 +4,7 @@ The toy simulator of [`examples/synthetic`](../synthetic/README.md) is the *targ
 only 12 design points, as an expensive model would be. A cheaper *source* model approximates it
 with a bias that varies with the parameters, and is run at 60 points of its own. The analysis is at
 the target model: the source runs only help emulate it (see
-[Multifidelity emulation](../../README.md#multifidelity-emulation)). The run takes about 15 seconds.
+[Multifidelity emulation](../../manual/multifidelity.md)). The run takes less than a minute.
 
 | | |
 | --- | --- |

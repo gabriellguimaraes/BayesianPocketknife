@@ -1,4 +1,4 @@
-"""``bpk compare-emulators``: several emulators on one dataset, judged at the same points (decision 47).
+"""``bpk compare-emulators``: several emulators on one dataset, judged at the same points.
 
 With validation points (``inputs.validation_*``) every emulator is fitted on the whole design and compared with
 their simulated values.  Otherwise every emulator is cross-validated on the same folds, those of ``bpk run``.
@@ -8,7 +8,7 @@ Per emulator:
   spread over the design, with the simulations' own noise variance subtracted;
 * stated error: rms of the emulator's standard deviations, in the same units;
 * factor needed: on the emulator covariance, for its errors along the directions the parameters move the
-  prediction in to be as large as stated (the factor of ``likelihood.emulator_inflation``, decision 40), before
+  prediction in to be as large as stated (the factor of ``likelihood.emulator_inflation``), before
   any inflation: above 1, overconfident;
 * time to fit the whole design, and to predict as many points as half the walkers (one emcee call).
 

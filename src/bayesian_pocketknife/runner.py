@@ -720,7 +720,7 @@ def _prepare(record: RunRecord) -> None:
 
 
 def emulator_inflation(record: RunRecord) -> float:
-    """The factor the run's likelihood multiplies the emulator covariance by (decision 40)."""
+    """The factor the run's likelihood multiplies the emulator covariance by."""
     return applied_emulator_inflation(record.config.likelihood.emulator_inflation,
                                       record.validation.metrics.get("cross_validation"))
 

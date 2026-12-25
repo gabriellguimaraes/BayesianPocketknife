@@ -58,8 +58,11 @@ EXIT_STATUS = ("Exit status: 0 completed, 2 invalid configuration or inputs, 3 s
                "emulator is saved).")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bpk", description="BayesianPocketknife: emulator-based Bayesian inference")
+def build_parser() -> argparse.ArgumentParser:
+    """The `bpk` command with all its options."""
+    parser = argparse.ArgumentParser(
+        prog="bpk", description="BayesianPocketknife: emulator-based Bayesian inference",
+        epilog="Documentation: https://github.com/gabriellguimaraes/BayesianPocketknife/tree/main/manual")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("validate", help="check the configuration and inputs; writes nothing")
@@ -122,6 +125,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     comparison.add_argument("config", help="path to config.yaml")
     comparison.add_argument("--output-root", help="override run.output_root (relative to the current directory)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

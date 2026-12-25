@@ -4,8 +4,8 @@ The toy simulator of [`examples/synthetic`](../synthetic/README.md), but with no
 data simulated with common random numbers (CRN): every design point uses the same random
 numbers, so the training noise is correlated between design points, not only between
 observables. It exercises `training_noise: design_correlated_standard_errors`
-(see [the README](../../README.md#noise-correlated-between-design-points-common-random-numbers)).
-It runs in about 15 seconds.
+(see [Common random numbers](../../manual/training_noise.md#common-random-numbers)).
+It runs in less than a minute.
 
 | | |
 | --- | --- |
@@ -31,7 +31,7 @@ bpk closure examples/synthetic_crn/config.yaml --jobs 4  # 40 mocks
 
 **Emulator (k = 3).** The noise of the retained scores is correlated 0.74–0.94 between design
 points (`noise correlation between points` in the summary). The emulator models the realized
-output (version 0.9, decision 44). The factor's leave-one-out error is 0.004: the noise is
+output. The factor's leave-one-out error is 0.004: the noise is
 almost entirely shared, and the GPs learn no independent noise.
 
 **Validation.** It compares the held-out simulations with predictions of their noisy values,
@@ -44,7 +44,7 @@ given the training values whose noise they share:
 highest-posterior-density contour.
 
 **Calibration.** With the same generator and 150 design points (`generate.py --out DIR
---n-design 150`), `bpk closure` with 100 mocks gives joint coverage 0.54 / 0.67 / 0.90 / 0.97 at
+--n-design 150`), `bpk closure` with 100 mocks gives joint coverage 0.54 / 0.67 / 0.90 / 0.98 at
 50 / 68 / 90 / 95%, consistent with calibration for both parameters and the joint posterior. With
 `likelihood.emulator_uncertainty: false` the same study reports the joint posterior as
 overconfident (95% coverage 0.82), as it should: the emulator's error matters here.
@@ -74,5 +74,5 @@ overconfident (95% coverage 0.82), as it should: the emulator's error matters he
   they look *better* than real data would. In the 150-point study it reports the joint
   posterior as underconfident (95% coverage 1.00).
 - **More components.** `pca_components: 5` makes the truncation error negligible. With CRN the
-  in-sample truncation estimate is optimistic (see the README's caveat), so prefer enough
+  in-sample truncation estimate is optimistic (see the [caveat](../../manual/training_noise.md#what-to-expect)), so prefer enough
   components.

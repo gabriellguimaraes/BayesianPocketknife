@@ -26,7 +26,15 @@ from .config import Config, load_config
 from .sensitivity import SensitivityResult, run_sensitivity
 from .data import Dataset, Parameter, TrainingData, load_dataset
 from .emulator import PCAGPEmulator, Prediction, output_scale_for
-from .errors import ConfigError, InputError, PocketknifeError, PocketknifeWarning, RunInterrupted
+from .errors import (
+    CalibrationCheckError,
+    ConfigError,
+    InputError,
+    PocketknifeError,
+    PocketknifeWarning,
+    RunInterrupted,
+    SamplerCheckError,
+)
 from .inference import EmceeResult, SamplerResult, run_emcee
 from .likelihood import Problem, gaussian_loglike
 from .multifidelity import EmukitMultiFidelityEmulator, MultiFidelityEmulator, load_emulator, make_emulator
@@ -36,6 +44,7 @@ from .runner import RunRecord, check_inputs, resume_run, run_analysis
 from .validation import ValidationResult, design_coverage, holdout_split, validate_holdout
 
 __all__ = [
+    "CalibrationCheckError",
     "ClosureRecord",
     "Config",
     "SensitivityResult",
@@ -57,6 +66,7 @@ __all__ = [
     "RunRecord",
     "SurmiseEmulator",
     "RunInterrupted",
+    "SamplerCheckError",
     "SamplerResult",
     "TrainingData",
     "UniformPrior",

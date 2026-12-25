@@ -60,8 +60,8 @@ class Problem:
     ``emulator_uncertainty=False`` drops the whole emulator covariance (GP and
     PCA truncation terms) and treats the emulator mean as exact.
 
-    ``emulator_inflation`` multiplies the emulator covariance (likelihood.emulator_inflation,
-    decision 40); it must be 1 when the emulator uncertainty is off.
+    ``emulator_inflation`` multiplies the emulator covariance (likelihood.emulator_inflation);
+    it must be 1 when the emulator uncertainty is off.
 
     ``scale_powers`` maps the names of *scale parameters* to their power per
     observable.  Scale parameters are sampled like the others but not passed to

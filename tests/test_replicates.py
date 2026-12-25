@@ -288,8 +288,8 @@ def test_run_from_replicates(rep_dir, tmp_path):
 @pytest.mark.slow
 def test_twenty_banks_suffice(crn, tmp_path):
     """Monte Carlo over bank realizations: the latent emulator is calibrated against the true simulator with
-    20 banks for 40 design points, and its covariance overconfident with 10 (decision 44; the previous
-    treatment needed 3 banks per design point, decision 37)."""
+    20 banks for 40 design points, and its covariance overconfident with 10 (the treatment before
+    0.9 needed 3 banks per design point)."""
     design = crn.design_points()
     n = len(design)
     test = crn.design_points(30, seed=5)
@@ -476,7 +476,7 @@ def test_closure_study_from_held_out_banks(rep_dir, tmp_path):
     assert record.ignored_noise["n_points"] == 4
     assert (record.run_dir / "closure" / "ignored_shared_noise_error.json").is_file()
     assert "The held-out-bank mocks contain this error" in summary and "cannot show the error" not in summary
-    # 4 groups (< 5); each mock's noise estimate has 90 banks, enough (decision 44):
+    # 4 groups (< 5); each mock's noise estimate has 90 banks, enough:
     assert "only 4 groups" in summary and "the study is pessimistic" not in summary
 
 
