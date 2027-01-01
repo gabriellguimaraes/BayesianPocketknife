@@ -235,7 +235,8 @@ def test_chunked_predictions_agree(monkeypatch):
     X = _runs(40, seed=5).design
     whole = emulator.predict(X).cov
     monkeypatch.setattr(averaging, "CHUNK_ELEMENTS", 16 * 24 * 3)
-    np.testing.assert_allclose(emulator.predict(X).cov, whole, rtol=1e-10)
+    # Covariances near zero are differences of larger numbers: their rounding error has the size of those.
+    np.testing.assert_allclose(emulator.predict(X).cov, whole, rtol=1e-10, atol=1e-10 * np.abs(whole).max())
 
 
 @pytest.mark.parametrize("prior", ["saas", "weak"])

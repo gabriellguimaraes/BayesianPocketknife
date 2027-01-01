@@ -89,7 +89,7 @@ def test_generator_reproduces_checked_in_files(tmp_path, crn):
         assert (tmp_path / name).read_text() == (CRN / name).read_text(), name
     new, old = _read_factor(tmp_path / "simulation_correlation.h5"), _read_factor(CRN / "simulation_correlation.h5")
     assert new[:2] == old[:2]
-    np.testing.assert_array_equal(new[2], old[2])
+    np.testing.assert_allclose(new[2], old[2], rtol=1e-12, atol=0)  # the last digit depends on the processor
 
 
 def test_factor_is_scaled_by_the_standard_errors_and_order_invariant(crn_dir, dataset):
