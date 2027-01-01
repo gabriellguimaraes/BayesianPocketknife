@@ -82,6 +82,9 @@ The first stable version: what works now [keeps working](README.md#compatibility
   says so.
 
 **Fixed**
+- No more false warning "no converged L-BFGS-B run reached the selected hyperparameter optimum" on some processors: a run
+  that rounding errors stop at the optimum (`ABNORMAL`, with a slope of almost zero) counts as converged. The fits
+  themselves are the same.
 - `bpk compare-emulators` at validation points stopped if one of the emulators needs source runs that the
   configuration does not have. Now that one is listed as not compared. A joint factor's interval that ends at a limit
   of the search is shown as `<0.01` or `>100`.

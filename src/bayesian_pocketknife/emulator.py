@@ -79,6 +79,9 @@ LENGTH_SCALE_BOUNDS = (1e-2, 1e2)
 INITIAL_LENGTH_SCALE = 0.3
 #: A converged optimizer run within this many nats of the selected optimum confirms it.
 OPTIMUM_CONFIRMATION_TOLERANCE = 1e-3
+#: An L-BFGS-B run whose line search failed still counts as converged if no slope inside the bounds is larger (nats per
+#: unit of a log-hyperparameter): rounding then hides what is left to gain.
+OPTIMUM_GRADIENT_TOLERANCE = 1e-2
 #: Optimizer runs whose log marginal likelihoods differ by at most this found equally good hyperparameters
 #: (single_best_run).
 EQUAL_FIT_TOLERANCE = 0.1
@@ -214,6 +217,20 @@ def output_scale_for(settings: PCAGPSettings, measurement_cov: np.ndarray | None
     return np.sqrt(np.diag(np.asarray(measurement_cov, dtype=float)))
 
 
+def _stopped_by_rounding(result, bounds) -> bool:
+    """Whether L-BFGS-B stopped at an optimum although it reports a failed line search ("ABNORMAL").
+
+    Near the optimum the likelihood changes by less than its rounding error, so the line search can find no better
+    point. Whether that happens depends on the processor and the library versions.
+    """
+    if result.status != 2:  # 0: converged, 1: too many iterations or evaluations
+        return False
+    x, slope = np.asarray(result.x), np.asarray(result.jac)
+    lower, upper = np.asarray(bounds, dtype=float).T
+    blocked = ((x <= lower) & (slope > 0)) | ((x >= upper) & (slope < 0))
+    return bool(np.all(np.abs(slope[~blocked]) <= OPTIMUM_GRADIENT_TOLERANCE))  # False if a slope is NaN
+
+
 class RecordingLBFGSB:
     """The L-BFGS-B call scikit-learn makes by default, recording each run's outcome.
 
@@ -229,7 +246,7 @@ class RecordingLBFGSB:
         result = scipy.optimize.minimize(obj_func, initial_theta, method="L-BFGS-B", jac=True, bounds=bounds)
         self.runs.append(
             {
-                "converged": bool(result.success),
+                "converged": bool(result.success) or _stopped_by_rounding(result, bounds),
                 "message": str(result.message),
                 "negative_log_marginal_likelihood": float(result.fun),
                 "iterations": int(result.nit),

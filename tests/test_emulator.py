@@ -7,12 +7,13 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
+import scipy.optimize
 import sklearn
 from sklearn.decomposition import PCA
 
 from bayesian_pocketknife.config import PCAGPSettings, load_config
 from bayesian_pocketknife.data import TrainingData, load_dataset
-from bayesian_pocketknife.emulator import PCAGPEmulator, _covariance_root
+from bayesian_pocketknife.emulator import PCAGPEmulator, RecordingLBFGSB, _covariance_root
 from bayesian_pocketknife.errors import ConfigError, PocketknifeError, PocketknifeWarning
 from bayesian_pocketknife.multifidelity import load_emulator
 
@@ -251,3 +252,23 @@ def test_draws_of_a_nearly_linear_output():
     indefinite = np.diag([1.0, 0.5, -0.2])
     root = _covariance_root(indefinite)
     np.testing.assert_allclose(root @ root.T, np.diag([1.0, 0.5, 0.0]), atol=1e-12)
+
+
+@pytest.mark.parametrize("status, x, slope, converged", [
+    (0, [0.5, 0.5], [0.3, 0.0], True),  # L-BFGS-B's own verdict stays
+    (2, [0.5, 0.5], [2e-3, -4e-3], True),  # only rounding is left
+    (2, [0.5, 0.5], [0.3, 0.0], False),
+    (2, [0.0, 1.0], [7.0, -7.0], True),  # the slopes lead out of the bounds
+    (2, [0.0, 1.0], [-7.0, 0.0], False),  # and this one back inside
+    (2, [0.5, 0.5], [np.nan, 0.0], False),
+    (1, [0.5, 0.5], [0.0, 0.0], False),  # out of iterations
+])
+def test_a_line_search_that_fails_at_the_optimum_has_converged(monkeypatch, status, x, slope, converged):
+    """With the same data, some processors gave "no converged L-BFGS-B run reached the selected optimum"."""
+    message = {0: "CONVERGENCE", 1: "STOP", 2: "ABNORMAL: "}[status]
+    result = scipy.optimize.OptimizeResult(x=np.array(x), fun=-3.0, jac=np.array(slope), nit=5, status=status,
+                                           success=status == 0, message=message)
+    monkeypatch.setattr(scipy.optimize, "minimize", lambda *args, **kwargs: result)
+    optimizer = RecordingLBFGSB()
+    optimizer(None, np.array([0.2, 0.2]), np.array([[0.0, 1.0], [0.0, 1.0]]))
+    assert optimizer.runs[0]["converged"] is converged and optimizer.runs[0]["message"] == message
